@@ -18,12 +18,13 @@ defmodule RetrievalNode.Chunking.Grammars do
 
   Every function that ultimately calls the NIF (`download/1` via
   `downloaded_languages/0` and `download/1`) goes through the configurable
-  `:grammar_pack_mod` (defaults to `TreeSitterLanguagePack`), so tests can swap
+  `:grammar_pack_mod` (defaults to `RetrievalNode.Chunking.GrammarPack`, the
+  adapter over `TreeSitterLanguagePack.Pack`), so tests can swap
   in a stub and stay NIF-free — mirroring the `:chunking_impl` /
   `:embedding_impl` seam pattern already used elsewhere in this app.
   """
 
-  alias RetrievalNode.Chunking.TreeSitterImpl
+  alias RetrievalNode.Chunking.{GrammarPack, TreeSitterImpl}
 
   require Logger
 
@@ -66,5 +67,5 @@ defmodule RetrievalNode.Chunking.Grammars do
   end
 
   defp pack_mod,
-    do: Application.get_env(:retrieval_node, :grammar_pack_mod, TreeSitterLanguagePack)
+    do: Application.get_env(:retrieval_node, :grammar_pack_mod, GrammarPack)
 end

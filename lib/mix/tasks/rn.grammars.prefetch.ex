@@ -34,13 +34,13 @@ defmodule Mix.Tasks.Rn.Grammars.Prefetch do
 
   use Mix.Task
 
-  alias RetrievalNode.Chunking.Grammars
+  alias RetrievalNode.Chunking.{GrammarPack, Grammars}
 
   @impl Mix.Task
   def run(_args) do
     Mix.Task.run("app.config")
 
-    {:ok, cache_dir} = TreeSitterLanguagePack.cache_dir()
+    {:ok, cache_dir} = GrammarPack.cache_dir()
     Mix.shell().info("Grammar cache dir: #{cache_dir}")
 
     Grammars.prefetch()

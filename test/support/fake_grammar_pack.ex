@@ -1,6 +1,6 @@
 defmodule RetrievalNode.Chunking.FakeGrammarPack do
   @moduledoc """
-  Test-only stand-in for `TreeSitterLanguagePack` behind `:grammar_pack_mod`
+  Test-only stand-in for `RetrievalNode.Chunking.GrammarPack` behind `:grammar_pack_mod`
   (see `RetrievalNode.Chunking.Grammars`), so `missing/0`, `all_cached?/0` and
   `prefetch/1` are testable without ever calling the NIF. Driven by
   `:fake_downloaded_languages` and `:fake_download_result` application env,

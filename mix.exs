@@ -113,7 +113,7 @@ defmodule RetrievalNode.MixProject do
       # once an exla release builds against fine 0.2. This also holds
       # lazy_html (test-only) on 0.1.13, since 0.1.14 needs fine ~> 0.2.0.
       {:fine, "~> 0.1.6", runtime: false},
-      {:tree_sitter_language_pack, "~> 1.12"},
+      {:tree_sitter_language_pack, "~> 2.0"},
       {:req, "~> 0.5"},
       # Explicit dep: we start Finch ourselves in the supervision tree (shared
       # Jira/Drive HTTP pool) rather than relying on it being started implicitly
