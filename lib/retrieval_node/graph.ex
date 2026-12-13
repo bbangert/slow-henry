@@ -740,7 +740,7 @@ defmodule RetrievalNode.Graph do
       on:
         e.qualified_name == t.name and e.language == t.language and
           e.source_id == fragment("?::uuid", t.source_id),
-      where: not exists(definition_mention_of(:entity)),
+      where: not exists(definition_mention_of()),
       select: %{id: e.id},
       order_by: [asc: e.id],
       limit: @alias_limit
@@ -774,7 +774,7 @@ defmodule RetrievalNode.Graph do
         e.language == t.language and e.source_id == fragment("?::uuid", t.source_id) and
           (e.qualified_name == t.name or
              fragment("? LIKE ? ESCAPE '\\'", e.qualified_name, t.pattern)),
-      where: exists(definition_mention_of(:entity)),
+      where: exists(definition_mention_of()),
       distinct: true,
       select: %{
         id: e.id,
@@ -788,9 +788,10 @@ defmodule RetrievalNode.Graph do
     |> Repo.all()
   end
 
-  defp definition_mention_of(binding) do
+  # Correlated on the outer query's `:entity` binding.
+  defp definition_mention_of do
     from(m in EntityMention,
-      where: m.entity_id == parent_as(^binding).id and m.kind == :definition,
+      where: m.entity_id == parent_as(:entity).id and m.kind == :definition,
       select: 1
     )
   end
@@ -875,7 +876,7 @@ defmodule RetrievalNode.Graph do
       join: d in EntityMention,
       on: d.chunk_id == m.chunk_id and d.kind == :definition,
       where: m.kind == :import and m.entity_id in ^ids and d.entity_id not in ^excluded,
-      where: not exists(import_edge_on_chunk(:imp)),
+      where: not exists(import_edge_on_chunk()),
       group_by: [m.entity_id, d.entity_id],
       where: not_eq_key(d.entity_id, ^es, ^el, ^en),
       having: ^ref_filter,
@@ -900,7 +901,7 @@ defmodule RetrievalNode.Graph do
       as: :imp,
       on: i.chunk_id == m.chunk_id and i.kind == :import,
       where: m.kind == :definition and m.entity_id in ^ids and i.entity_id not in ^excluded,
-      where: not exists(import_edge_on_chunk(:imp)),
+      where: not exists(import_edge_on_chunk()),
       group_by: [m.entity_id, i.entity_id],
       where: not_eq_key(i.entity_id, ^es, ^el, ^en),
       having: ^ref_filter,
@@ -915,12 +916,13 @@ defmodule RetrievalNode.Graph do
   # scoped import (reference with a `from`) writes both, and the edge leg
   # already attributes it to the right definition. The mention leg must only
   # count what no edge explains (file-level imports), or every other
-  # definition sharing the chunk would be misreported.
-  defp import_edge_on_chunk(binding) do
+  # definition sharing the chunk would be misreported. Correlated on the outer
+  # query's `:imp` (import mention) binding.
+  defp import_edge_on_chunk do
     from(e in EntityEdge,
       where:
-        e.kind == :imports and e.target_entity_id == parent_as(^binding).entity_id and
-          e.chunk_id == parent_as(^binding).chunk_id,
+        e.kind == :imports and e.target_entity_id == parent_as(:imp).entity_id and
+          e.chunk_id == parent_as(:imp).chunk_id,
       select: 1
     )
   end

@@ -250,7 +250,7 @@ defmodule RetrievalNode.Chunking.BindingNames do
   # --- rust ---
 
   defp bindings("rust", kind, node, source) when kind in ~w(const_item static_item type_item),
-    do: field_name(node, "name", source)
+    do: name_field(node, source)
 
   # --- ruby ---
 
@@ -259,14 +259,14 @@ defmodule RetrievalNode.Chunking.BindingNames do
 
   # --- java ---
 
-  defp bindings("java", "enum_constant", node, source), do: field_name(node, "name", source)
+  defp bindings("java", "enum_constant", node, source), do: name_field(node, source)
 
   defp bindings("java", kind, node, source)
        when kind in ~w(field_declaration constant_declaration) do
     node
     |> named_children()
     |> Enum.filter(&(TS.node_kind(&1) == "variable_declarator"))
-    |> Enum.flat_map(&field_name(&1, "name", source))
+    |> Enum.flat_map(&name_field(&1, source))
   end
 
   # --- elixir ---
@@ -462,8 +462,8 @@ defmodule RetrievalNode.Chunking.BindingNames do
     end
   end
 
-  defp field_name(node, field, source) do
-    case TS.node_child_by_field_name(node, field) do
+  defp name_field(node, source) do
+    case TS.node_child_by_field_name(node, "name") do
       nil -> []
       name -> [named(name, source)]
     end
