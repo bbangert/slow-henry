@@ -47,9 +47,9 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # and a caller that traps exits never gets a stray {:EXIT, pid, :normal}.
   @task_supervisor RetrievalNode.GitTaskSupervisor
 
-  @doc "Root directory holding the `<slug>.git` bare mirrors."
+  # Root directory holding the `<slug>.git` bare mirrors.
   @spec mirror_root() :: String.t()
-  def mirror_root do
+  defp mirror_root do
     Application.get_env(
       :retrieval_node,
       :git_mirror_root,

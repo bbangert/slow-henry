@@ -215,16 +215,14 @@ defmodule RetrievalNode.Ingest.Scrubber do
   defp high_confidence?(%{detector: :gitleaks}), do: true
   defp high_confidence?(%{secret_type: type}), do: type in @high_confidence_types
 
-  @doc """
-  Run gitleaks over `content`. Returns `{:ok, findings}` (empty on a clean exit 0,
-  populated on exit 1) or `{:error, reason}` when the binary is missing/broken or
-  exits unexpectedly (→ caller degrades to regex). Uses a temp file, not stdin
-  (`System.cmd` has no stdin option); the file lives in a private 0700 directory
-  with an unguessable name so its plaintext secrets aren't readable by other local
-  users. The binary is skipped (no temp file written) if it isn't on PATH.
-  """
+  # Run gitleaks over `content`. Returns `{:ok, findings}` (empty on a clean exit 0,
+  # populated on exit 1) or `{:error, reason}` when the binary is missing/broken or
+  # exits unexpectedly (→ caller degrades to regex). Uses a temp file, not stdin
+  # (`System.cmd` has no stdin option); the file lives in a private 0700 directory
+  # with an unguessable name so its plaintext secrets aren't readable by other local
+  # users. The binary is skipped (no temp file written) if it isn't on PATH.
   @spec gitleaks_scan(String.t()) :: {:ok, [finding]} | {:error, term()}
-  def gitleaks_scan(content) when is_binary(content) do
+  defp gitleaks_scan(content) when is_binary(content) do
     case System.find_executable(gitleaks_cmd()) do
       nil -> {:error, :gitleaks_not_found}
       path -> run_gitleaks(path, content)
