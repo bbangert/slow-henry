@@ -1,0 +1,34 @@
+#!/bin/sh
+# Runs llama.cpp's llama-server as the embedding sidecar for retrieval_node.
+#
+#   LLAMA_SERVER  path to the llama-server binary (required)
+#   EMBED_MODEL   path to the nomic-embed-text-v1.5 GGUF (required)
+#   EMBED_DEVICE  optional, passed as --device (e.g. Vulkan0)
+#   PORT          listen port, default 8089
+#
+# Per-slot context is -c / -np = 8192 / 4 = 2048 tokens. It must be >= the
+# client's token limit (default 512), or oversized inputs fail the whole request.
+set -eu
+
+: "${LLAMA_SERVER:?set LLAMA_SERVER to the llama-server binary}"
+: "${EMBED_MODEL:?set EMBED_MODEL to the nomic-embed-text-v1.5 GGUF file}"
+
+if [ ! -x "$LLAMA_SERVER" ]; then
+  echo "embed-server: llama-server binary not found or not executable: $LLAMA_SERVER" >&2
+  exit 1
+fi
+
+if [ ! -f "$EMBED_MODEL" ]; then
+  echo "embed-server: model file not found: $EMBED_MODEL" >&2
+  exit 1
+fi
+
+if [ -n "${EMBED_DEVICE:-}" ]; then
+  set -- --device "$EMBED_DEVICE"
+else
+  set --
+fi
+
+exec "$LLAMA_SERVER" -m "$EMBED_MODEL" --embedding --pooling mean \
+  -ngl 99 -c 8192 -b 8192 -ub 8192 -np 4 \
+  --host 127.0.0.1 --port "${PORT:-8089}" "$@"

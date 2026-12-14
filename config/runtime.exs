@@ -20,6 +20,20 @@ if System.get_env("PHX_SERVER") do
   config :retrieval_node, RetrievalNodeWeb.Endpoint, server: true
 end
 
+# Embedding through an external llama.cpp llama-server instead of the in-process
+# Bumblebee serving. Setting the endpoint also keeps the serving sub-tree from
+# starting, so the model is never loaded here. Unset: nothing changes.
+embedding_endpoint = System.get_env("EMBEDDING_ENDPOINT")
+
+if config_env() != :test and embedding_endpoint not in [nil, ""] do
+  config :retrieval_node,
+    embedding_impl: RetrievalNode.Embedding.LlamaCppSidecarImpl,
+    embedding_serving_start: false
+
+  config :retrieval_node, RetrievalNode.Embedding.LlamaCppSidecarImpl,
+    endpoint: embedding_endpoint
+end
+
 if config_env() == :prod do
   # DATABASE_URL, or the same libpq PG* variables dev uses (see .env.example).
   connection =

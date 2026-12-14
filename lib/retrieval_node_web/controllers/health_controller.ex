@@ -14,7 +14,9 @@ defmodule RetrievalNodeWeb.HealthController do
       a silent fallback to `Nx.BinaryBackend` (10-100x slower, see
       `design-build.md` §4 step 2).
     * `embedding_warm` — `RetrievalNode.Embedding.Serving.ready?/0`, i.e. the
-      warmup dummy inference (JIT compile) has completed.
+      warmup dummy inference (JIT compile) has completed. When the configured
+      embedding impl is `LlamaCppSidecarImpl`, it is instead a real probe of the
+      llama-server (`RetrievalNode.Embedding.Health`, cached ~10 s, 2 s overall deadline).
     * `reranking_warm` — `RetrievalNode.Reranking.Serving.ready?/0`, same
       warmup-readiness check as `embedding_warm`, for the cross-encoder
       reranking serving.
@@ -35,6 +37,9 @@ defmodule RetrievalNodeWeb.HealthController do
 
   alias RetrievalNode.Chunking
   alias RetrievalNode.Chunking.Grammars
+  alias RetrievalNode.Embedding
+  alias RetrievalNode.Embedding.Health, as: EmbeddingHealth
+  alias RetrievalNode.Embedding.LlamaCppSidecarImpl
   alias RetrievalNode.Embedding.Serving, as: EmbeddingServing
   alias RetrievalNode.Repo
   alias RetrievalNode.Reranking.Serving, as: RerankingServing
@@ -105,10 +110,18 @@ defmodule RetrievalNodeWeb.HealthController do
   # --- Gate: embedding_warm ------------------------------------------------
 
   defp embedding_warm_check do
-    if embedding_serving_start?() do
-      if EmbeddingServing.ready?(), do: ok(), else: error(%{ready: false})
-    else
-      skipped()
+    cond do
+      Embedding.impl() == LlamaCppSidecarImpl ->
+        case EmbeddingHealth.check() do
+          :ok -> ok()
+          {:error, reason} -> error(%{reason: reason})
+        end
+
+      embedding_serving_start?() ->
+        if EmbeddingServing.ready?(), do: ok(), else: error(%{ready: false})
+
+      true ->
+        skipped()
     end
   end
 

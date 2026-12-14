@@ -19,7 +19,7 @@ config :retrieval_node, RetrievalNode.Repo, types: RetrievalNode.PostgrexTypes
 # Swappable subsystem implementations (behaviours defined in later phases).
 # Selected at runtime via Application.get_env/2 so the two changeable seams —
 # chunking (tree-sitter NIF vs pure-Elixir heuristic) and embedding (in-process
-# Nx.Serving vs llama.cpp sidecar) — can be swapped per environment without
+# Nx.Serving vs llama.cpp llama-server over HTTP, see runtime.exs EMBEDDING_ENDPOINT) — can be swapped per environment without
 # touching call sites. `:test` overrides `chunking_impl` to keep tests NIF-free.
 config :retrieval_node,
   chunking_impl: RetrievalNode.Chunking.TreeSitterImpl,
