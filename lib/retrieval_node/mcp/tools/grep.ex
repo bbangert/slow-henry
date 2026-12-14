@@ -17,7 +17,7 @@ defmodule RetrievalNode.MCP.Tools.Grep do
 
   # Concurrent repo greps per call. Each is one git process.
   @max_concurrency 8
-  @git_task_supervisor RetrievalNode.GitTaskSupervisor
+  @task_supervisor RetrievalNode.GrepTaskSupervisor
 
   # Match-everything patterns that would dump the codebase — rejected outright.
   @blocked_patterns ["", ".", ".*", ".+", ".*.*"]
@@ -68,7 +68,10 @@ defmodule RetrievalNode.MCP.Tools.Grep do
   # started one by one rather than with `async_stream_nolink`, whose exit when the
   # supervisor is absent arrives over a link and cannot be turned into an error.
   # If the caller itself dies mid-walk the workers run on, bounded by GitMirror's
-  # own git timeout. Workers only run git — no DB connections.
+  # own git timeout. Workers only run git — no DB connections. They run under
+  # their own supervisor, not GitMirror's: a worker is the caller that SIGKILLs
+  # git when its git task dies, so a restart of either supervisor must leave the
+  # other side alive to clean up.
   #
   # Per-repo lists are prepended (O(1)) with a running count and flattened once at
   # the end. `truncated?` is true iff we halted at the cap, or GitMirror.grep/3
@@ -105,7 +108,7 @@ defmodule RetrievalNode.MCP.Tools.Grep do
   # process before any task exists. Same boundary as GitMirror.start_git_task/1.
   defp start_grep(slug, pattern) do
     task =
-      Task.Supervisor.async_nolink(@git_task_supervisor, fn -> GitMirror.grep(slug, pattern) end)
+      Task.Supervisor.async_nolink(@task_supervisor, fn -> GitMirror.grep(slug, pattern) end)
 
     {slug, {:ok, task}}
   catch

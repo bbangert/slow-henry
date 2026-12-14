@@ -229,14 +229,45 @@ defmodule RetrievalNode.MCP.ToolsTest do
       assert eventually(fn -> not sleepers?(marker) end)
     end
 
-    test "is an error, not a crash, while the task supervisor is down", %{root: root} do
-      seed_repo(root, "acme/one", [{"a.py", "needle\n"}])
+    test "a git task supervisor restart mid-grep leaves no git process", %{root: root} do
+      marker = "41414#{System.unique_integer([:positive])}"
+      dir = Path.join(root, "fakegit")
+      File.mkdir_p!(dir)
+      fake_git(dir, marker)
+      prev_path = System.get_env("PATH")
+      System.put_env("PATH", dir <> ":" <> prev_path)
+      on_exit(fn -> System.put_env("PATH", prev_path) end)
+
+      for n <- ["slow1", "slow2"] do
+        Repo.insert!(%Source{
+          source_type: :git_repo,
+          name: "acme/#{n}",
+          identifier: "file:///#{n}"
+        })
+      end
+
+      call = Task.async(fn -> err(Grep, %{pattern: "x"}) end)
+      started = fn -> dir |> Path.join("started.*") |> Path.wildcard() |> length() == 2 end
+      assert eventually(started)
+
       sup = RetrievalNode.GitTaskSupervisor
       :ok = Supervisor.terminate_child(RetrievalNode.Supervisor, sup)
-      on_exit(fn -> {:ok, _} = Supervisor.restart_child(RetrievalNode.Supervisor, sup) end)
+      on_exit(fn -> Supervisor.restart_child(RetrievalNode.Supervisor, sup) end)
 
-      assert err(Grep, %{pattern: "needle"}) =~ "temporarily unavailable"
-      assert err(Grep, %{pattern: "needle", repo: "acme/one"}) =~ "temporarily unavailable"
+      assert Task.await(call) =~ "grep"
+      assert eventually(fn -> not sleepers?(marker) end)
+    end
+
+    for sup <- [RetrievalNode.GrepTaskSupervisor, RetrievalNode.GitTaskSupervisor] do
+      test "is an error, not a crash, while #{inspect(sup)} is down", %{root: root} do
+        seed_repo(root, "acme/one", [{"a.py", "needle\n"}])
+        sup = unquote(sup)
+        :ok = Supervisor.terminate_child(RetrievalNode.Supervisor, sup)
+        on_exit(fn -> {:ok, _} = Supervisor.restart_child(RetrievalNode.Supervisor, sup) end)
+
+        assert err(Grep, %{pattern: "needle"}) =~ "temporarily unavailable"
+        assert err(Grep, %{pattern: "needle", repo: "acme/one"}) =~ "temporarily unavailable"
+      end
     end
   end
 
