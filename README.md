@@ -71,3 +71,7 @@ no fallback. The reranker stays in-process.
 The build is sequenced in `.claude/plans/retrieval-node/plan.md` (10 phases,
 Phase 0 scaffold → Phase 9 validation). Design rationale lives under
 `.claude/plans/retrieval-node/research/`.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
