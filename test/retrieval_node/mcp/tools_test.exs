@@ -229,32 +229,27 @@ defmodule RetrievalNode.MCP.ToolsTest do
       assert eventually(fn -> not sleepers?(marker) end)
     end
 
-    test "one slow repo does not hold up starting the rest", %{root: root} do
-      marker = "51515#{System.unique_integer([:positive])}"
+    test "a blocked first repo holds up neither the other slots nor the order", %{root: root} do
       dir = Path.join(root, "fakegit")
       File.mkdir_p!(dir)
 
-      # The slow repo hangs; every other repo records that it ran and finds nothing.
+      # The gated repo waits for `release`; every other repo records that it ran
+      # and reports one match.
       File.write!(Path.join(dir, "git"), """
       #!/bin/sh
       case "$2" in
-        *slow*) exec sleep #{marker} ;;
-        *) touch "#{dir}/ran.$$"; exit 1 ;;
+        *gated*) while [ ! -e "#{dir}/release" ]; do sleep 0.05; done; exit 1 ;;
+        *) touch "#{dir}/ran.$$"; printf 'HEAD:f\\0001\\000x\\n'; exit 0 ;;
       esac
       """)
 
       File.chmod!(Path.join(dir, "git"), 0o755)
       prev_path = System.get_env("PATH")
       System.put_env("PATH", dir <> ":" <> prev_path)
-      Application.put_env(:retrieval_node, :git_timeout_ms, 1_500)
+      on_exit(fn -> System.put_env("PATH", prev_path) end)
 
-      on_exit(fn ->
-        System.put_env("PATH", prev_path)
-        Application.delete_env(:retrieval_node, :git_timeout_ms)
-      end)
-
-      # More repos behind the slow one than there are worker slots.
-      for n <- ["slow" | Enum.map(1..20, &"quick#{&1}")] do
+      # More repos behind the gated one than the lookahead (32) allows to start.
+      for n <- ["gated" | Enum.map(1..40, &"quick#{&1}")] do
         Repo.insert!(%Source{
           source_type: :git_repo,
           name: "acme/#{n}",
@@ -262,15 +257,22 @@ defmodule RetrievalNode.MCP.ToolsTest do
         })
       end
 
-      assert hd(Ingest.git_repo_slugs()) =~ "slow"
-      call = Task.async(fn -> err(Grep, %{pattern: "x"}) end)
-
+      [gated | quick] = Ingest.git_repo_slugs()
+      assert gated =~ "gated"
+      call = Task.async(fn -> ok(Grep, %{pattern: "x"}) end)
       ran = fn -> dir |> Path.join("ran.*") |> Path.wildcard() |> length() end
-      assert eventually(fn -> ran.() == 20 end)
-      assert sleepers?(marker)
 
-      assert Task.await(call) =~ "timed out"
-      assert eventually(fn -> not sleepers?(marker) end)
+      # Far more than the 7 other slots get through while the first is blocked,
+      # but no further than the lookahead: 31 successors.
+      assert eventually(fn -> ran.() == 31 end)
+      Process.sleep(300)
+      assert ran.() == 31
+
+      File.touch!(Path.join(dir, "release"))
+      %{"matches" => matches, "truncated" => false, "skipped" => []} = Task.await(call)
+
+      assert ran.() == 40
+      assert Enum.map(matches, & &1["repo"]) == quick
     end
 
     test "a git task supervisor restart mid-grep leaves no git process", %{root: root} do
