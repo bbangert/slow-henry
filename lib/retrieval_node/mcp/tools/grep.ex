@@ -101,17 +101,16 @@ defmodule RetrievalNode.MCP.Tools.Grep do
         state |> await_one() |> walk(acc, skip?)
 
       {result, done} ->
-        case grep_reduce(result, acc, skip?) do
-          {:cont, acc} ->
-            walk(%{state | done: done, next: state.next + 1}, acc, skip?)
-
-          {:halt, outcome} ->
-            for {_ref, {_index, _slug, task}} <- state.running,
-                do: Task.shutdown(task, :brutal_kill)
-
-            halted(outcome)
-        end
+        consume(grep_reduce(result, acc, skip?), %{state | done: done}, skip?)
     end
+  end
+
+  defp consume({:cont, acc}, state, skip?),
+    do: walk(%{state | next: state.next + 1}, acc, skip?)
+
+  defp consume({:halt, outcome}, state, _skip?) do
+    for {_ref, {_index, _slug, task}} <- state.running, do: Task.shutdown(task, :brutal_kill)
+    halted(outcome)
   end
 
   defp halted({:error, reason}), do: {:error, reason}
