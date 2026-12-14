@@ -416,7 +416,8 @@ defmodule RetrievalNode.Ingest.SourceOwnerTest do
       assert %{backoff_ms: nil, retry_timer: nil} = :sys.get_state(pid)
     end
 
-    test "notifies while paused run no pass and keep the one retry timer", %{source: source} do
+    test "notifies and queued self-drains while paused run no pass and keep the one retry timer",
+         %{source: source} do
       seed_three(source)
       assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
       pid = SourceOwner.whereis(source.id)
@@ -425,6 +426,8 @@ defmodule RetrievalNode.Ingest.SourceOwnerTest do
       flush_embed_attempts()
 
       for _ <- 1..20, do: GenServer.cast(pid, :notify)
+      # A self-drain continuation left in the mailbox from before the pause.
+      send(pid, :drain)
 
       assert %{retry_timer: ^ref, backoff_ms: ^backoff} = :sys.get_state(pid)
       assert is_integer(Process.read_timer(ref))

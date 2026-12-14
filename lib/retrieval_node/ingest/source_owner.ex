@@ -47,7 +47,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   PAUSES itself. A paused owner stays alive (rows are waiting on it, so it does
   not idle-stop) and retries with one timer whose delay doubles from
   `@retry_base_ms` to `@retry_max_ms`; any pass that finishes without
-  `Unavailable` resets it. `notify/1` is ignored while paused (the timer already
+  `Unavailable` resets it. `notify/1` and queued self-drains are ignored while paused (the timer already
   covers the new rows); `drain/1` still runs a pass, and returns instead of looping while paused,
   with `unavailable: true` in its stats.
 
@@ -289,7 +289,15 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   def handle_continue(:drain, state), do: run_one_pass(state)
 
   @impl GenServer
-  def handle_info(:drain, state), do: run_one_pass(state)
+  def handle_info(:drain, state) do
+    # A self-sent continuation queued by a full page can still be in the
+    # mailbox after a `drain/1` call has ended paused. While paused, passes run
+    # only on the retry timer or an explicit drain call, so drop it; the retry
+    # picks the remaining rows up.
+    if paused?(state),
+      do: {:noreply, state, idle_timeout(state)},
+      else: run_one_pass(state)
+  end
 
   # The paused owner's retry. The timer's own ref is in the message, so a
   # retry that fired just before `cancel_retry/1` and is still in the mailbox
