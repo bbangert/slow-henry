@@ -72,6 +72,11 @@ defmodule RetrievalNode.Memory.LimitsTest do
       assert {:error, :too_large} = Limits.refs(%{"refs" => [String.duplicate("a", 65_536)]})
       assert {:error, :invalid} = Limits.refs(%{"refs" => [<<255>>]})
       assert {:error, {:invalid_argument, "refs"}} = Limits.refs(%{"refs" => "x"})
+      # jsonb cannot hold a NUL in any string, however deeply nested.
+      assert {:error, :invalid} = Limits.refs(%{"refs" => ["a\0b"]})
+      assert {:error, :invalid} = Limits.refs(%{"refs" => [%{"k" => ["x", "y\0"]}]})
+      assert {:error, :invalid} = Limits.meta(%{"meta" => %{"k\0" => 1}})
+      assert {:ok, ["\\u0000"]} = Limits.refs(%{"refs" => ["\\u0000"]})
     end
   end
 

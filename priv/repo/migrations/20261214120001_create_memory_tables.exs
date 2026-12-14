@@ -42,7 +42,7 @@ defmodule RetrievalNode.Repo.Migrations.CreateMemoryTables do
       id bigserial PRIMARY KEY,
       board text NOT NULL,
       name text NOT NULL,
-      started_at timestamptz DEFAULT now(),
+      started_at timestamptz NOT NULL DEFAULT now(),
       finished_at timestamptz,
       summary text,
       UNIQUE (board, name)
@@ -53,7 +53,7 @@ defmodule RetrievalNode.Repo.Migrations.CreateMemoryTables do
     CREATE TABLE memory_journal (
       id bigserial PRIMARY KEY,
       task_id bigint NOT NULL REFERENCES memory_tasks (id),
-      at timestamptz DEFAULT now(),
+      at timestamptz NOT NULL DEFAULT now(),
       entry text NOT NULL,
       source_task text
     )
@@ -66,7 +66,7 @@ defmodule RetrievalNode.Repo.Migrations.CreateMemoryTables do
       board text NOT NULL,
       id text NOT NULL,
       notes text NOT NULL,
-      updated_at timestamptz DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
       PRIMARY KEY (board, id)
     )
     """
@@ -78,7 +78,7 @@ defmodule RetrievalNode.Repo.Migrations.CreateMemoryTables do
       task_id bigint REFERENCES memory_tasks (id),
       meta jsonb NOT NULL DEFAULT '{}',
       board text NOT NULL,
-      created_at timestamptz DEFAULT now()
+      created_at timestamptz NOT NULL DEFAULT now()
     )
     """
   end

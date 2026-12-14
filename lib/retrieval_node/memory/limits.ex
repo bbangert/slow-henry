@@ -158,13 +158,25 @@ defmodule RetrievalNode.Memory.Limits do
       else: {:error, :invalid}
   end
 
+  # Postgres jsonb cannot store a NUL inside a string (Jason happily encodes it
+  # as \\u0000 and the insert then fails), so a NUL anywhere in the value —
+  # nested strings and object keys included — is invalid here, as it is for
+  # the plain text fields.
   defp encoded_within(value) do
     case Jason.encode(value) do
-      {:ok, json} when byte_size(json) <= @max_text_bytes -> {:ok, value}
-      {:ok, _} -> {:error, :too_large}
+      {:ok, json} when byte_size(json) > @max_text_bytes -> {:error, :too_large}
+      {:ok, _} -> if nul_free?(value), do: {:ok, value}, else: {:error, :invalid}
       {:error, _} -> {:error, :invalid}
     end
   end
+
+  defp nul_free?(value) when is_binary(value), do: not String.contains?(value, <<0>>)
+  defp nul_free?(value) when is_list(value), do: Enum.all?(value, &nul_free?/1)
+
+  defp nul_free?(value) when is_map(value),
+    do: Enum.all?(value, fn {k, v} -> nul_free?(k) and nul_free?(v) end)
+
+  defp nul_free?(_other), do: true
 
   defp fetch(args, key, presence) do
     case {Map.get(args, key), presence} do
