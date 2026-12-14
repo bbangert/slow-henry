@@ -14,6 +14,7 @@ defmodule RetrievalNode.Memory.Limits do
   @max_path_bytes 4096
   @default_k 8
   @max_k 100
+  @max_bigint 9_223_372_036_854_775_807
 
   @type reason :: :invalid | :too_large | :reserved_kind | {:invalid_argument, String.t()}
 
@@ -117,7 +118,7 @@ defmodule RetrievalNode.Memory.Limits do
     end
   end
 
-  @doc "forget's arguments: `id > 0`, optional `replaced_by > 0` and different from `id`."
+  @doc "forget's arguments: ids in 1..bigint max; `replaced_by` is optional and differs from `id`."
   def forget_ids(args) do
     with {:ok, id} <- positive_int(args, "id", :required),
          {:ok, replaced_by} <- positive_int(args, "replaced_by", :optional) do
@@ -128,7 +129,7 @@ defmodule RetrievalNode.Memory.Limits do
   defp positive_int(args, key, presence) do
     case fetch(args, key, presence) do
       :absent -> {:ok, nil}
-      {:ok, n} when is_integer(n) and n > 0 -> {:ok, n}
+      {:ok, n} when is_integer(n) and n > 0 and n <= @max_bigint -> {:ok, n}
       {:ok, n} when is_integer(n) -> {:error, :invalid}
       {:ok, _} -> {:error, {:invalid_argument, key}}
       {:error, _} = error -> error

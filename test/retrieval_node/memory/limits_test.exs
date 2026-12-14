@@ -115,6 +115,15 @@ defmodule RetrievalNode.Memory.LimitsTest do
     test "rules" do
       assert {:ok, 3, nil} = Limits.forget_ids(%{"id" => 3})
       assert {:ok, 3, 4} = Limits.forget_ids(%{"id" => 3, "replaced_by" => 4})
+
+      assert {:ok, 9_223_372_036_854_775_807, nil} =
+               Limits.forget_ids(%{"id" => 9_223_372_036_854_775_807})
+
+      assert {:error, :invalid} = Limits.forget_ids(%{"id" => 9_223_372_036_854_775_808})
+
+      assert {:error, :invalid} =
+               Limits.forget_ids(%{"id" => 1, "replaced_by" => 9_223_372_036_854_775_808})
+
       assert {:error, :invalid} = Limits.forget_ids(%{"id" => 0})
       assert {:error, :invalid} = Limits.forget_ids(%{"id" => 3, "replaced_by" => 0})
       assert {:error, :invalid} = Limits.forget_ids(%{"id" => 3, "replaced_by" => 3})

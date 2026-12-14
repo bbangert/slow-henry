@@ -8,6 +8,9 @@ defmodule RetrievalNode.Memory do
   Errors are `{:error, reason}` with reason `:invalid`, `:too_large`,
   `:not_found`, `:reserved_kind`, `:secret_rejected` or
   `{:invalid_argument, name}`. Recall is keyword-only for now.
+
+  Every caller-supplied string that is stored goes through `RetrievalNode.Memory.Scrub`
+  via the `stored_*` helpers; operations never read validated values directly.
   """
   import Ecto.Query
 
@@ -26,11 +29,10 @@ defmodule RetrievalNode.Memory do
 
   @doc "Stores a memory. The embedding is filled in later, so `embedded` is false."
   def remember(%Caller{} = caller, args) do
-    with {:ok, kind} <- Limits.kind(args),
-         {:ok, scope} <- Limits.name(args, "scope", :optional),
-         {:ok, text} <- Limits.text(args, "text", :required),
-         {:ok, refs} <- Limits.refs(args),
-         {:ok, text} <- Scrub.text(text) do
+    with {:ok, kind} <- stored_kind(args),
+         {:ok, scope} <- stored_name(args, "scope", :optional),
+         {:ok, text} <- stored_text(args, "text", :required),
+         {:ok, refs} <- stored_json(Limits.refs(args)) do
       {:ok, entry} =
         Repo.insert(%Entry{
           kind: kind,
@@ -56,11 +58,9 @@ defmodule RetrievalNode.Memory do
 
   @doc "Appends an entry to the journal of the named task on the caller's board."
   def journal(%Caller{} = caller, args) do
-    with {:ok, task} <- Limits.name(args, "task", :required),
-         {:ok, entry} <- Limits.text(args, "entry", :required),
-         {:ok, summary} <- Limits.text(args, "summary", :optional),
-         {:ok, entry} <- Scrub.text(entry),
-         {:ok, summary} <- scrub_optional(summary) do
+    with {:ok, task} <- stored_name(args, "task", :required),
+         {:ok, entry} <- stored_text(args, "entry", :required),
+         {:ok, summary} <- stored_text(args, "summary", :optional) do
       {:ok, result} =
         Repo.transaction(fn ->
           task_row = upsert_task(caller.board, task, summary)
@@ -77,35 +77,60 @@ defmodule RetrievalNode.Memory do
   end
 
   @doc """
-  Appends a note to a device's notes (per board). The append and the size check
-  are one statement, so concurrent appends cannot lose notes or overshoot the cap.
+  Appends a note to a device's notes (per board). The row is locked for the
+  append, and the scrub and size check run on the combined notes, so neither
+  concurrent appends nor a secret split across notes can slip through.
   """
   def device_note(%Caller{} = caller, args) do
-    with {:ok, device_id} <- Limits.name(args, "device_id", :required),
-         {:ok, text} <- Limits.text(args, "text", :required),
-         {:ok, text} <- Scrub.text(text) do
-      # DO UPDATE ... WHERE false returns no row; a plain insert always does.
-      case Repo.query!(
-             """
-             INSERT INTO memory_devices AS d (board, id, notes, updated_at)
-             VALUES ($1, $2, $3, now())
-             ON CONFLICT (board, id) DO UPDATE
-               SET notes = d.notes || E'\\n' || EXCLUDED.notes, updated_at = now()
-               WHERE octet_length(d.notes) + 1 + octet_length(EXCLUDED.notes) <= $4
-             RETURNING id, updated_at
-             """,
-             [caller.board, device_id, text, Limits.max_text_bytes()]
-           ) do
-        %{rows: [[id, updated_at]]} -> {:ok, %{id: id, updated_at: updated_at}}
-        %{rows: []} -> {:error, :too_large}
-      end
+    with {:ok, device_id} <- stored_name(args, "device_id", :required),
+         {:ok, text} <- stored_text(args, "text", :required) do
+      Repo.transaction(fn -> append_note(caller.board, device_id, text) end)
+    end
+  end
+
+  defp append_note(board, id, text) do
+    case Repo.query!(
+           "SELECT notes FROM memory_devices WHERE board = $1 AND id = $2 FOR UPDATE",
+           [board, id]
+         ) do
+      %{rows: [[notes]]} ->
+        case Scrub.text(notes <> "\n" <> text) do
+          {:ok, combined} ->
+            %{rows: [[updated_at]]} =
+              Repo.query!(
+                """
+                UPDATE memory_devices SET notes = $3, updated_at = now()
+                WHERE board = $1 AND id = $2 RETURNING updated_at
+                """,
+                [board, id, combined]
+              )
+
+            %{id: id, updated_at: updated_at}
+
+          {:error, reason} ->
+            Repo.rollback(reason)
+        end
+
+      %{rows: []} ->
+        case Repo.query!(
+               """
+               INSERT INTO memory_devices (board, id, notes, updated_at)
+               VALUES ($1, $2, $3, now())
+               ON CONFLICT (board, id) DO NOTHING RETURNING updated_at
+               """,
+               [board, id, text]
+             ) do
+          %{rows: [[updated_at]]} -> %{id: id, updated_at: updated_at}
+          # A concurrent insert won; the row exists now, so the next pass locks it.
+          %{rows: []} -> append_note(board, id, text)
+        end
     end
   end
 
   @doc "Registers a captured file; linked to a task only when the caller has one."
   def capture_register(%Caller{} = caller, args) do
-    with {:ok, path} <- Limits.path(args),
-         {:ok, meta} <- Limits.meta(args) do
+    with {:ok, path} <- stored_path(args),
+         {:ok, meta} <- stored_json(Limits.meta(args)) do
       {:ok, capture} =
         Repo.transaction(fn ->
           task_id = caller.task && upsert_task(caller.board, caller.task, nil).id
@@ -122,17 +147,26 @@ defmodule RetrievalNode.Memory do
   """
   def forget(%Caller{} = caller, args) do
     with {:ok, id, replaced_by} <- Limits.forget_ids(args),
-         {:ok, reason} <- Limits.text(args, "reason", :required),
-         {:ok, reason} <- Scrub.text(reason) do
+         {:ok, reason} <- stored_text(args, "reason", :required) do
       Repo.transaction(fn -> do_forget(caller, id, replaced_by, reason) end)
     end
   end
 
+  # Both rows are locked in id order before liveness is checked, so competing
+  # forgets (including A->B against B->A) serialize instead of racing.
   defp do_forget(caller, id, replaced_by, reason) do
-    target = Repo.one(live(from e in Entry, where: e.id == ^id and e.board == ^caller.board))
+    ids = Enum.reject([id, replaced_by], &is_nil/1)
 
-    if is_nil(target) or (replaced_by && !replacement_live?(replaced_by)),
-      do: Repo.rollback(:not_found)
+    locked =
+      from(e in Entry, where: e.id in ^ids, order_by: e.id, lock: "FOR UPDATE")
+      |> Repo.all()
+      |> Map.new(&{&1.id, &1})
+
+    target = locked[id]
+
+    unless target && target.board == caller.board && live?(target) &&
+             (is_nil(replaced_by) || (locked[replaced_by] && live?(locked[replaced_by]))),
+           do: Repo.rollback(:not_found)
 
     tombstone =
       Repo.insert!(%Entry{
@@ -145,26 +179,27 @@ defmodule RetrievalNode.Memory do
       })
 
     superseded_by = replaced_by || tombstone.id
-
-    # Conditional on still being live: a concurrent forget that committed first
-    # leaves 0 rows here, and the rollback discards this tombstone.
-    {count, _} =
-      Repo.update_all(
-        live(from e in Entry, where: e.id == ^id and e.board == ^caller.board),
-        set: [superseded_by: superseded_by]
-      )
-
-    if count == 0, do: Repo.rollback(:not_found)
+    Repo.update_all(from(e in Entry, where: e.id == ^id), set: [superseded_by: superseded_by])
 
     %{id: id, tombstone: tombstone.id, superseded_by: superseded_by}
   end
 
-  defp live(query), do: where(query, [e], is_nil(e.superseded_by) and e.kind != "tombstone")
+  defp live?(entry), do: is_nil(entry.superseded_by) and entry.kind != "tombstone"
 
-  defp replacement_live?(id), do: Repo.exists?(live(from e in Entry, where: e.id == ^id))
+  # Validated-and-scrubbed values: an operation reads stored fields only through these.
+  defp stored_name(args, key, presence),
+    do: args |> Limits.name(key, presence) |> stored(&Scrub.identifier/1)
 
-  defp scrub_optional(nil), do: {:ok, nil}
-  defp scrub_optional(text), do: Scrub.text(text)
+  defp stored_path(args), do: args |> Limits.path() |> stored(&Scrub.identifier/1)
+  defp stored_kind(args), do: args |> Limits.kind() |> stored(&Scrub.identifier/1)
+
+  defp stored_text(args, key, presence),
+    do: args |> Limits.text(key, presence) |> stored(&Scrub.text/1)
+
+  defp stored_json(validated), do: stored(validated, &Scrub.json/1)
+
+  defp stored({:ok, value}, scrub), do: scrub.(value)
+  defp stored({:error, _} = error, _scrub), do: error
 
   # Upserts on (board, name); a summary also finishes the task. Without one the
   # no-op SET exists only so RETURNING yields the existing row.

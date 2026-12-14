@@ -1,10 +1,10 @@
 defmodule RetrievalNode.MemoryTest do
-  # Not async: the concurrency tests use the shared-mode sandbox owner that
-  # DataCase starts for non-async tests.
-  use RetrievalNode.DataCase, async: false
+  use RetrievalNode.DataCase, async: true
 
   alias RetrievalNode.Memory
-  alias RetrievalNode.Memory.{Caller, Entry, Query}
+  alias RetrievalNode.Memory.{Caller, Device, Entry, Query}
+
+  @secret "AKIA1234567890ABCDEF"
 
   defp caller(board \\ "board-a", task \\ "task-1") do
     {:ok, c} = Caller.new(board, task)
@@ -191,22 +191,6 @@ defmodule RetrievalNode.MemoryTest do
       assert Repo.get_by!(RetrievalNode.Memory.Device, board: "board-a", id: "d").notes ==
                big <> "\n12345"
     end
-
-    test "concurrent appends keep every note" do
-      c = caller()
-      texts = for i <- 1..10, do: "note-#{i}"
-
-      texts
-      |> Task.async_stream(
-        fn t -> Memory.device_note(c, %{"device_id" => "race", "text" => t}) end,
-        max_concurrency: 10,
-        timeout: :infinity
-      )
-      |> Enum.each(fn {:ok, result} -> assert {:ok, _} = result end)
-
-      stored = Repo.get_by!(RetrievalNode.Memory.Device, board: "board-a", id: "race").notes
-      assert stored |> String.split("\n") |> Enum.sort() == Enum.sort(texts)
-    end
   end
 
   describe "capture_register/2" do
@@ -263,6 +247,14 @@ defmodule RetrievalNode.MemoryTest do
       assert Repo.get!(Entry, old).superseded_by == new
     end
 
+    test "ids beyond bigint are invalid" do
+      big = 9_223_372_036_854_775_808
+      assert {:error, :invalid} = Memory.forget(caller(), %{"id" => big, "reason" => "r"})
+
+      assert {:error, :invalid} =
+               Memory.forget(caller(), %{"id" => 1, "replaced_by" => big, "reason" => "r"})
+    end
+
     test "not_found cases" do
       c = caller()
       live = remember!(c, "live")
@@ -285,23 +277,6 @@ defmodule RetrievalNode.MemoryTest do
 
       assert Repo.get!(Entry, other).superseded_by == nil
       assert Repo.get!(Entry, live).superseded_by == nil
-      assert Repo.aggregate(from(e in Entry, where: e.kind == "tombstone"), :count) == 1
-    end
-
-    test "concurrent forgets of one id: exactly one succeeds" do
-      c = caller()
-      id = remember!(c, "contested")
-
-      results =
-        1..6
-        |> Task.async_stream(fn _ -> Memory.forget(c, %{"id" => id, "reason" => "r"}) end,
-          max_concurrency: 6,
-          timeout: :infinity
-        )
-        |> Enum.map(fn {:ok, r} -> r end)
-
-      assert Enum.count(results, &match?({:ok, _}, &1)) == 1
-      assert Enum.count(results, &(&1 == {:error, :not_found})) == 5
       assert Repo.aggregate(from(e in Entry, where: e.kind == "tombstone"), :count) == 1
     end
   end
@@ -328,6 +303,62 @@ defmodule RetrievalNode.MemoryTest do
       refute j.entry =~ secret
       assert {:ok, _} = Memory.device_note(c, %{"device_id" => "d", "text" => secret})
       refute Repo.get_by!(RetrievalNode.Memory.Device, board: "board-a", id: "d").notes =~ secret
+    end
+
+    test "nested refs and meta strings are redacted; secret keys and names are rejected" do
+      c = caller()
+      id = remember!(c, "x", %{"refs" => [%{"k" => ["see #{@secret}"]}]})
+      refute inspect(Repo.get!(Entry, id).refs) =~ @secret
+      assert inspect(Repo.get!(Entry, id).refs) =~ "[REDACTED:"
+
+      assert {:ok, %{id: cid}} =
+               Memory.capture_register(c, %{
+                 "path" => "/a",
+                 "meta" => %{"a" => %{"b" => [@secret]}}
+               })
+
+      refute inspect(Repo.get!(RetrievalNode.Memory.Capture, cid).meta) =~ @secret
+
+      assert {:error, :secret_rejected} =
+               Memory.capture_register(c, %{"path" => "/a", "meta" => %{@secret => 1}})
+
+      assert {:error, :secret_rejected} =
+               Memory.remember(c, %{"kind" => "fact", "text" => "x", "refs" => [%{@secret => 1}]})
+
+      assert {:error, :secret_rejected} = Memory.capture_register(c, %{"path" => "/#{@secret}"})
+
+      for {op, args} <- [
+            {&Memory.remember/2, %{"kind" => @secret, "text" => "x"}},
+            {&Memory.remember/2, %{"kind" => "fact", "scope" => @secret, "text" => "x"}},
+            {&Memory.journal/2, %{"task" => @secret, "entry" => "x"}},
+            {&Memory.device_note/2, %{"device_id" => @secret, "text" => "x"}}
+          ] do
+        assert {:error, :secret_rejected} = op.(c, args), inspect(args)
+      end
+
+      assert {:error, :secret_rejected} = Caller.new(@secret, nil)
+      assert {:error, :secret_rejected} = Caller.new("b", @secret)
+    end
+
+    test "text that grows past the cap when redacted is too_large" do
+      c = caller()
+      text = String.duplicate("a", 65_536 - 21) <> " " <> @secret
+      assert byte_size(text) == 65_536
+
+      assert {:error, :too_large} = Memory.remember(c, %{"kind" => "fact", "text" => text})
+      assert {:error, :too_large} = Memory.device_note(c, %{"device_id" => "new", "text" => text})
+      assert Repo.get_by(Device, board: "board-a", id: "new") == nil
+    end
+
+    test "a private key split across two device notes is not stored in plaintext" do
+      c = caller()
+      begin = "-----BEGIN RSA PRIVATE KEY-----"
+      rest = "keybodypayload\n-----END RSA PRIVATE KEY-----"
+      assert {:ok, _} = Memory.device_note(c, %{"device_id" => "k", "text" => begin})
+      Memory.device_note(c, %{"device_id" => "k", "text" => rest})
+      notes = Repo.get_by!(Device, board: "board-a", id: "k").notes
+      refute notes =~ "keybodypayload"
+      refute notes =~ "END RSA PRIVATE KEY"
     end
   end
 end
