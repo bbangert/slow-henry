@@ -10,7 +10,7 @@ defmodule RetrievalNode.Memory.EmbeddingsTest do
   alias RetrievalNode.Ingest.Workers.SyncScheduler
   alias RetrievalNode.Inventory
   alias RetrievalNode.Memory
-  alias RetrievalNode.Memory.{Caller, EmbedWorker, Entry}
+  alias RetrievalNode.Memory.{Caller, EmbedWorker, Entry, Query}
 
   # English stop words only: the keyword leg cannot match them, but the stub
   # embeds identical text identically, so the same text as the query is a
@@ -167,6 +167,23 @@ defmodule RetrievalNode.Memory.EmbeddingsTest do
         end)
 
       assert log =~ "no embedding within 50ms"
+    end
+
+    test "the embed budget counts from launch, not from when the keyword query ends" do
+      # The embed takes 300 ms against a 200 ms budget, and 150 ms of it has
+      # already gone (as if on the keyword query): only 50 ms may be waited.
+      task = Task.async(fn -> Process.sleep(300) && {:ok, [0.0]} end)
+      deadline = System.monotonic_time(:millisecond) + 200
+      Process.sleep(150)
+
+      log =
+        capture_log(fn ->
+          {micros, result} = :timer.tc(fn -> Query.await_embedding(task, deadline, 200) end)
+          assert result == nil
+          assert micros < 120_000
+        end)
+
+      assert log =~ "no embedding within 200ms"
     end
 
     test "a crashing embedder does not crash the caller", %{caller: c} do

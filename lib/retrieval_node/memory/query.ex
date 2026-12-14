@@ -6,7 +6,7 @@ defmodule RetrievalNode.Memory.Query do
 
   The query is embedded in a task under `RetrievalNode.MemoryTaskSupervisor`
   (unlinked, so neither a crash nor a deadline kill can take the caller down)
-  while the keyword list runs. `Embedding.Unavailable`, `Embedding.Rejected`, a
+  while the keyword list runs; the deadline counts from the task's launch. `Embedding.Unavailable`, `Embedding.Rejected`, a
   missed deadline (`:memory_recall_embed_timeout_ms`, default 1000) or a crashed
   task all degrade to keyword-only with one warning log; a crash is also
   reported by the task itself.
@@ -26,11 +26,13 @@ defmodule RetrievalNode.Memory.Query do
   @spec search(String.t(), String.t() | nil, pos_integer()) :: [map()]
   def search(query, scope, k) do
     pool = max(10 * k, 200)
+    timeout = Application.get_env(:retrieval_node, :memory_recall_embed_timeout_ms, 1000)
+    deadline = System.monotonic_time(:millisecond) + timeout
     embed = start_embed(query)
     keyword = keyword_ids(query, scope, pool)
 
     vector =
-      case await_embedding(embed) do
+      case await_embedding(embed, deadline, timeout) do
         nil -> []
         embedding -> vector_ids(embedding, scope, pool)
       end
@@ -82,10 +84,13 @@ defmodule RetrievalNode.Memory.Query do
     end)
   end
 
-  defp await_embedding(task) do
-    timeout = Application.get_env(:retrieval_node, :memory_recall_embed_timeout_ms, 1000)
+  # The budget runs from the task's launch, so time the keyword query took is
+  # not added on top of it.
+  @doc false
+  def await_embedding(task, deadline, timeout) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
-    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+    case Task.yield(task, remaining) || Task.shutdown(task, :brutal_kill) do
       {:ok, {:ok, embedding}} -> embedding
       {:ok, {:error, message}} -> keyword_only(message)
       {:exit, reason} -> keyword_only("embed task exited: #{inspect(reason)}")
