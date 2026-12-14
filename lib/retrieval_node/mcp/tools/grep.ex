@@ -17,6 +17,7 @@ defmodule RetrievalNode.MCP.Tools.Grep do
 
   # Concurrent repo greps per call. Each is one git process.
   @max_concurrency 8
+  @lookahead 4 * @max_concurrency
   @task_supervisor RetrievalNode.GrepTaskSupervisor
 
   # Match-everything patterns that would dump the codebase — rejected outright.
@@ -57,21 +58,26 @@ defmodule RetrievalNode.MCP.Tools.Grep do
   end
 
   # Greps repos concurrently but consumes results in repo order, so output order and
-  # cap semantics match a sequential walk: a window of at most @max_concurrency
-  # tasks, refilled as its head is consumed. Halts on the first fatal error (so an
-  # invalid pattern or a timeout fails fast instead of repeating per repo) and once
-  # the aggregate cap is reached; halting kills the in-flight workers, and each
-  # worker's git task monitors it (see GitMirror.run_git_task/4) and SIGKILLs git.
+  # cap semantics match a sequential walk. Up to @max_concurrency workers run at
+  # once, and a new one starts whenever any of them finishes — not only when the
+  # oldest does, or one slow repo would idle the other slots. Results that finish
+  # ahead of their turn wait in `done`; @lookahead bounds how far ahead of the
+  # consumed position work may start, and so how many results can wait.
   #
-  # Workers are `async_nolink` tasks so a crash arrives as an `{:exit, _}` result
-  # (reported as an error) instead of taking down the calling MCP session. They are
-  # started one by one rather than with `async_stream_nolink`, whose exit when the
-  # supervisor is absent arrives over a link and cannot be turned into an error.
-  # If the caller itself dies mid-walk the workers run on, bounded by GitMirror's
-  # own git timeout. Workers only run git — no DB connections. They run under
-  # their own supervisor, not GitMirror's: a worker is the caller that SIGKILLs
-  # git when its git task dies, so a restart of either supervisor must leave the
-  # other side alive to clean up.
+  # Halts on the first fatal error (so an invalid pattern or a timeout fails fast
+  # instead of repeating per repo) and once the aggregate cap is reached; halting
+  # kills the in-flight workers, and each worker's git task monitors it (see
+  # GitMirror.run_git_task/4) and SIGKILLs git.
+  #
+  # Workers are `async_nolink` tasks so a crash arrives as a `:DOWN` (reported as
+  # an error) instead of taking down the calling MCP session. They are started one
+  # by one rather than with `async_stream_nolink`, whose exit when the supervisor
+  # is absent arrives over a link and cannot be turned into an error. If the
+  # caller itself dies mid-walk the workers run on, bounded by GitMirror's own git
+  # timeout. Workers only run git — no DB connections. They run under their own
+  # supervisor, not GitMirror's: a worker is the caller that SIGKILLs git when its
+  # git task dies, so a restart of either supervisor must leave the other side
+  # alive to clean up.
   #
   # Per-repo lists are prepended (O(1)) with a running count and flattened once at
   # the end. `truncated?` is true iff we halted at the cap, or GitMirror.grep/3
@@ -79,24 +85,32 @@ defmodule RetrievalNode.MCP.Tools.Grep do
   # With `skip_unresolved?`, a repo whose HEAD does not resolve is reported in
   # `skipped` rather than failing the call.
   defp grep_all(slugs, pattern, skip_unresolved?) do
-    {first, rest} = Enum.split(slugs, @max_concurrency)
-    window = Enum.map(first, &start_grep(&1, pattern))
-    walk(window, rest, pattern, {[], 0, false, []}, skip_unresolved?)
+    state = %{todo: Enum.with_index(slugs), running: %{}, done: %{}, next: 0, pattern: pattern}
+    walk(state, {[], 0, false, []}, skip_unresolved?)
   end
 
-  defp walk([], [], _pattern, {chunks, _count, truncated?, skipped}, _skip?),
-    do: {:ok, flatten_take(chunks), truncated?, Enum.reverse(skipped)}
+  defp walk(state, acc, skip?) do
+    state = fill(state)
 
-  defp walk([head | window], rest, pattern, acc, skip?) do
-    case grep_reduce(await_grep(head), acc, skip?) do
-      {:cont, acc} ->
-        {next, rest} = Enum.split(rest, 1)
-        walk(window ++ Enum.map(next, &start_grep(&1, pattern)), rest, pattern, acc, skip?)
+    case Map.pop(state.done, state.next) do
+      {nil, _done} when map_size(state.running) == 0 ->
+        {chunks, _count, truncated?, skipped} = acc
+        {:ok, flatten_take(chunks), truncated?, Enum.reverse(skipped)}
 
-      {:halt, outcome} ->
-        for {_slug, {:ok, task}} <- window, do: Task.shutdown(task, :brutal_kill)
-        halted(outcome)
+      {nil, _done} ->
+        state |> await_one() |> walk(acc, skip?)
+
+      {result, done} ->
+        consume(grep_reduce(result, acc, skip?), %{state | done: done}, skip?)
     end
+  end
+
+  defp consume({:cont, acc}, state, skip?),
+    do: walk(%{state | next: state.next + 1}, acc, skip?)
+
+  defp consume({:halt, outcome}, state, _skip?) do
+    for {_ref, {_index, _slug, task}} <- state.running, do: Task.shutdown(task, :brutal_kill)
+    halted(outcome)
   end
 
   defp halted({:error, reason}), do: {:error, reason}
@@ -104,25 +118,49 @@ defmodule RetrievalNode.MCP.Tools.Grep do
   defp halted({:capped, chunks, _truncated?, skipped}),
     do: {:ok, flatten_take(chunks), true, Enum.reverse(skipped)}
 
+  defp fill(%{todo: [{slug, index} | todo]} = state)
+       when map_size(state.running) < @max_concurrency and index < state.next + @lookahead do
+    case start_grep(slug, state.pattern) do
+      {:ok, task} ->
+        fill(%{
+          state
+          | todo: todo,
+            running: Map.put(state.running, task.ref, {index, slug, task})
+        })
+
+      {:error, reason} ->
+        result = {:ok, {slug, {:error, reason}}}
+        fill(%{state | todo: todo, done: Map.put(state.done, index, result)})
+    end
+  end
+
+  defp fill(state), do: state
+
   # The supervisor is absent (mid-restart): async_nolink exits :noproc in this
   # process before any task exists. Same boundary as GitMirror.start_git_task/1.
   defp start_grep(slug, pattern) do
-    task =
-      Task.Supervisor.async_nolink(@task_supervisor, fn -> GitMirror.grep(slug, pattern) end)
-
-    {slug, {:ok, task}}
+    {:ok, Task.Supervisor.async_nolink(@task_supervisor, fn -> GitMirror.grep(slug, pattern) end)}
   catch
-    :exit, {:noproc, _} -> {slug, {:error, :git_supervisor_down}}
+    :exit, {:noproc, _} -> {:error, :git_supervisor_down}
   end
 
-  # No timeout here: GitMirror.grep/3 bounds itself.
-  defp await_grep({slug, {:error, reason}}), do: {:ok, {slug, {:error, reason}}}
+  # Takes the reply (or the crash) of whichever running worker finishes first; the
+  # message shapes are the documented `Task.Supervisor.async_nolink/3` contract.
+  # No timeout: GitMirror.grep/3 bounds itself.
+  defp await_one(%{running: running} = state) do
+    receive do
+      {ref, result} when is_map_key(running, ref) ->
+        Process.demonitor(ref, [:flush])
+        finished(state, ref, &{:ok, {&1, result}})
 
-  defp await_grep({slug, {:ok, task}}) do
-    case Task.yield(task, :infinity) do
-      {:ok, result} -> {:ok, {slug, result}}
-      {:exit, reason} -> {:exit, {slug, reason}}
+      {:DOWN, ref, :process, _pid, reason} when is_map_key(running, ref) ->
+        finished(state, ref, &{:exit, {&1, reason}})
     end
+  end
+
+  defp finished(state, ref, result_for) do
+    {{index, slug, _task}, running} = Map.pop(state.running, ref)
+    %{state | running: running, done: Map.put(state.done, index, result_for.(slug))}
   end
 
   defp grep_reduce({:ok, {_slug, {:ok, matches, repo_truncated?}}}, acc, _skip?) do

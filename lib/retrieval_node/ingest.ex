@@ -49,9 +49,13 @@ defmodule RetrievalNode.Ingest do
     end)
   end
 
-  @doc "The git slugs of every active, allow-policy git source (for repo-less grep)."
+  @doc """
+  The git slugs of every active, allow-policy git source (for repo-less grep),
+  sorted: repo-less grep returns matches, and applies its cap, in this order, so
+  it must not depend on the order the database happens to return rows in.
+  """
   @spec git_repo_slugs() :: [String.t()]
-  def git_repo_slugs, do: git_sources() |> Enum.map(&Source.mirror_slug/1)
+  def git_repo_slugs, do: git_sources() |> Enum.map(&Source.mirror_slug/1) |> Enum.sort()
 
   # Active, allow-policy git sources — the one query resolve_git_repo/git_repo_slugs share.
   defp git_sources do
