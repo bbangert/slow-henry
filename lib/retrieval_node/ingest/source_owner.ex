@@ -47,7 +47,8 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   PAUSES itself. A paused owner stays alive (rows are waiting on it, so it does
   not idle-stop) and retries with one `:drain` timer whose delay doubles from
   `@retry_base_ms` to `@retry_max_ms`; any pass that finishes without
-  `Unavailable` resets it. `drain/1` returns instead of looping while paused,
+  `Unavailable` resets it. `notify/1` is ignored while paused (the timer already
+  covers the new rows); `drain/1` still runs a pass, and returns instead of looping while paused,
   with `unavailable: true` in its stats.
 
   ## Graph orphan reaping
@@ -278,7 +279,14 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   end
 
   @impl GenServer
-  def handle_cast(:notify, state), do: {:noreply, state, {:continue, :drain}}
+  def handle_cast(:notify, state) do
+    # A paused owner already knows it has mail and has a retry scheduled. A
+    # pass now would only parse a file to fail at embed again, and a burst of
+    # notifies would run the backoff up to its cap.
+    if paused?(state),
+      do: {:noreply, state},
+      else: {:noreply, state, {:continue, :drain}}
+  end
 
   @impl GenServer
   def handle_call(:drain, _from, state) do

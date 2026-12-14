@@ -416,22 +416,33 @@ defmodule RetrievalNode.Ingest.SourceOwnerTest do
       assert %{backoff_ms: nil, retry_timer: nil} = :sys.get_state(pid)
     end
 
-    test "many notifies leave exactly one retry timer", %{source: source} do
+    test "notifies while paused run no pass and keep the one retry timer", %{source: source} do
       seed_three(source)
       assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
       pid = SourceOwner.whereis(source.id)
+      %{retry_timer: ref, backoff_ms: backoff} = :sys.get_state(pid)
+      assert is_reference(ref)
+      flush_embed_attempts()
 
-      refs =
-        for _ <- 1..20 do
-          GenServer.cast(pid, :notify)
-          %{retry_timer: ref} = :sys.get_state(pid)
-          assert is_reference(ref)
-          ref
-        end
+      for _ <- 1..20, do: GenServer.cast(pid, :notify)
 
-      {last, earlier} = List.pop_at(refs, -1)
-      assert is_integer(Process.read_timer(last))
-      assert Enum.all?(Enum.uniq(earlier) -- [last], &(Process.read_timer(&1) == false))
+      assert %{retry_timer: ^ref, backoff_ms: ^backoff} = :sys.get_state(pid)
+      assert is_integer(Process.read_timer(ref))
+      refute_received :embed_attempt
+    end
+
+    test "each drain/1 while paused replaces the retry timer, never adds one", %{source: source} do
+      seed_three(source)
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+      pid = SourceOwner.whereis(source.id)
+      %{retry_timer: first} = :sys.get_state(pid)
+
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+      %{retry_timer: second} = :sys.get_state(pid)
+
+      assert second != first
+      assert Process.read_timer(first) == false
+      assert is_integer(Process.read_timer(second))
     end
 
     test "a paused owner does not idle-stop", %{source: source} do
@@ -470,6 +481,14 @@ defmodule RetrievalNode.Ingest.SourceOwnerTest do
       poison = seed_raw(source, "repo:x:p.py", "p.py", "POISON content\n")
       assert {:ok, %{failed: 1, unavailable: false}} = SourceOwner.drain(source.id)
       assert PendingChunks.fetch!(poison.id).attempts == 1
+    end
+  end
+
+  defp flush_embed_attempts do
+    receive do
+      :embed_attempt -> flush_embed_attempts()
+    after
+      0 -> :ok
     end
   end
 end
