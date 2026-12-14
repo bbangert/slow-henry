@@ -223,4 +223,27 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImplTest do
     assert {:error, message} = Impl.probe(500)
     assert message =~ "connection refused"
   end
+
+  # Req's :receive_timeout does not cover connection establishment or pool
+  # checkout, so the deadline must hold for a request that never completes at
+  # all. The stub blocks far past the deadline (the plug adapter enforces no
+  # timeout of its own), standing in for a stalled connection.
+  test "probe/1 returns within its deadline when the request stalls" do
+    parent = self()
+
+    Req.Test.stub(@stub, fn conn ->
+      send(parent, {:stalled, self()})
+      Process.sleep(:infinity)
+      conn
+    end)
+
+    {elapsed_us, result} = :timer.tc(fn -> Impl.probe(100) end)
+
+    assert {:error, reason} = result
+    assert reason =~ "did not answer within 100 ms"
+    assert elapsed_us < 1_000_000
+
+    assert_received {:stalled, pid}
+    refute Process.alive?(pid)
+  end
 end

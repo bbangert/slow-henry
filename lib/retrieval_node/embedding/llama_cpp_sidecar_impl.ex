@@ -76,11 +76,25 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
   end
 
   @doc """
-  Embeds one short string with a tight timeout and no retries, for readiness
-  checks. Returns `:ok` or `{:error, reason_string}`; never raises.
+  Embeds one short string for readiness checks, with no retries. Returns `:ok`
+  or `{:error, reason_string}` within `timeout_ms`; never raises for an
+  unavailable server.
+
+  `timeout_ms` is an overall deadline. Req's `:receive_timeout` only bounds the
+  wait between response chunks, not connection establishment or pool checkout,
+  so the request runs in a task that is killed when the deadline passes.
   """
   @spec probe(pos_integer()) :: :ok | {:error, String.t()}
   def probe(timeout_ms) do
+    task = Task.async(fn -> probe_request(timeout_ms) end)
+
+    case Task.yield(task, timeout_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      nil -> {:error, "llama-server did not answer within #{timeout_ms} ms"}
+    end
+  end
+
+  defp probe_request(timeout_ms) do
     config = %{config() | receive_timeout_ms: timeout_ms, retry: false}
     _ = embed_inputs(["ping"], config)
     :ok

@@ -16,7 +16,7 @@ defmodule RetrievalNodeWeb.HealthController do
     * `embedding_warm` — `RetrievalNode.Embedding.Serving.ready?/0`, i.e. the
       warmup dummy inference (JIT compile) has completed. When the configured
       embedding impl is `LlamaCppSidecarImpl`, it is instead a real probe of the
-      llama-server (`RetrievalNode.Embedding.Health`, cached ~10 s, 2 s timeout).
+      llama-server (`RetrievalNode.Embedding.Health`, cached ~10 s, 2 s overall deadline).
     * `reranking_warm` — `RetrievalNode.Reranking.Serving.ready?/0`, same
       warmup-readiness check as `embedding_warm`, for the cross-encoder
       reranking serving.
