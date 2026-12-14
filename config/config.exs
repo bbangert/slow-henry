@@ -37,7 +37,9 @@ config :retrieval_node,
 # per-source serialization point instead of Oban concurrency limits.
 # `sync: 3` is I/O-bound (git/HTTP), so 3 concurrent discovery jobs is plenty.
 # Pruner keeps 14d of job history; Lifeline rescues jobs orphaned >20m. Repo
-# pool_size is raised (dev/runtime) to num_queues + sum(limits) + buffer.
+# pool_size is raised (dev/runtime) to num_queues + sum(limits) + buffer
+# (2 queues + 4 slots = 6 here; `memory_embed: 1` embeds agent memories, see
+# `Memory.EmbedWorker`).
 #
 # CUTOVER PRECONDITION: the retired `chunk`/`embed`/`upsert` queues are gone,
 # and `Ingest.SourceOwner` only ever drains `raw`/`deleted` staging rows. Any
@@ -49,7 +51,7 @@ config :retrieval_node,
 # nothing to drain.
 config :retrieval_node, Oban,
   repo: RetrievalNode.Repo,
-  queues: [sync: 3],
+  queues: [sync: 3, memory_embed: 1],
   plugins: [
     {Oban.Plugins.Pruner, max_age: 60 * 60 * 24 * 14},
     {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(20)},

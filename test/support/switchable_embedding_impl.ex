@@ -6,7 +6,7 @@ defmodule RetrievalNode.Embedding.SwitchableImpl do
   global, so tests using it must be `async: false`. `:embedding_outage` may also
   be `{:after, n}`: the next `n` embed calls succeed, then the outage starts.
   If `:embedding_probe` is a pid, every embed call sends it `:embed_attempt`
-  first.
+  first. `:embedding_delay_ms` sleeps that long before every call.
   """
   @behaviour RetrievalNode.Embedding
 
@@ -30,6 +30,8 @@ defmodule RetrievalNode.Embedding.SwitchableImpl do
   defp check! do
     with pid when is_pid(pid) <- Application.get_env(:retrieval_node, :embedding_probe),
          do: send(pid, :embed_attempt)
+
+    if ms = Application.get_env(:retrieval_node, :embedding_delay_ms), do: Process.sleep(ms)
 
     case Application.get_env(:retrieval_node, :embedding_outage, false) do
       false ->
