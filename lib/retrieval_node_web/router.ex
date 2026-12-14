@@ -32,6 +32,7 @@ defmodule RetrievalNodeWeb.Router do
     live "/", SourcesLive, :index
     live "/sources/:id", SourceLive, :show
     live "/search", SearchLive, :index
+    live "/memories", MemoriesLive, :index
   end
 
   # Readiness probe — top-level (not under /api), no auth: a LAN-only slice
