@@ -224,7 +224,19 @@ defmodule RetrievalNode.MCP.ToolsTest do
       %{"truncated" => true, "matches" => matches} = ok(Grep, %{pattern: "x"})
       assert length(matches) == 500
 
+      # Both slow repos really started, so there was something to cancel.
+      assert dir |> Path.join("started.*") |> Path.wildcard() |> length() == 2
       assert eventually(fn -> not sleepers?(marker) end)
+    end
+
+    test "is an error, not a crash, while the task supervisor is down", %{root: root} do
+      seed_repo(root, "acme/one", [{"a.py", "needle\n"}])
+      sup = RetrievalNode.GitTaskSupervisor
+      :ok = Supervisor.terminate_child(RetrievalNode.Supervisor, sup)
+      on_exit(fn -> {:ok, _} = Supervisor.restart_child(RetrievalNode.Supervisor, sup) end)
+
+      assert err(Grep, %{pattern: "needle"}) =~ "temporarily unavailable"
+      assert err(Grep, %{pattern: "needle", repo: "acme/one"}) =~ "temporarily unavailable"
     end
   end
 

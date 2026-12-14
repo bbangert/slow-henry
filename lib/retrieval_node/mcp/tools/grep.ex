@@ -57,15 +57,18 @@ defmodule RetrievalNode.MCP.Tools.Grep do
   end
 
   # Greps repos concurrently but consumes results in repo order, so output order and
-  # cap semantics match a sequential walk. Halts on the first fatal error (so an
+  # cap semantics match a sequential walk: a window of at most @max_concurrency
+  # tasks, refilled as its head is consumed. Halts on the first fatal error (so an
   # invalid pattern or a timeout fails fast instead of repeating per repo) and once
-  # the aggregate cap is reached. Halting the reduce shuts the stream down, which
-  # kills every in-flight worker; each worker's git task monitors it (see
-  # GitMirror.run_git_task/4) and SIGKILLs its git process.
+  # the aggregate cap is reached; halting kills the in-flight workers, and each
+  # worker's git task monitors it (see GitMirror.run_git_task/4) and SIGKILLs git.
   #
-  # `async_stream_nolink` so a crashing worker arrives as an `{:exit, _}` element
-  # (reported as an error) instead of taking down the calling MCP session. Workers
-  # only run git — no DB connections — so concurrency is bounded by CPU/IO alone.
+  # Workers are `async_nolink` tasks so a crash arrives as an `{:exit, _}` result
+  # (reported as an error) instead of taking down the calling MCP session. They are
+  # started one by one rather than with `async_stream_nolink`, whose exit when the
+  # supervisor is absent arrives over a link and cannot be turned into an error.
+  # If the caller itself dies mid-walk the workers run on, bounded by GitMirror's
+  # own git timeout. Workers only run git — no DB connections.
   #
   # Per-repo lists are prepended (O(1)) with a running count and flattened once at
   # the end. `truncated?` is true iff we halted at the cap, or GitMirror.grep/3
@@ -73,24 +76,49 @@ defmodule RetrievalNode.MCP.Tools.Grep do
   # With `skip_unresolved?`, a repo whose HEAD does not resolve is reported in
   # `skipped` rather than failing the call.
   defp grep_all(slugs, pattern, skip_unresolved?) do
-    @git_task_supervisor
-    |> Task.Supervisor.async_stream_nolink(
-      slugs,
-      fn slug -> {slug, GitMirror.grep(slug, pattern)} end,
-      max_concurrency: @max_concurrency,
-      timeout: :infinity,
-      zip_input_on_exit: true
-    )
-    |> Enum.reduce_while({[], 0, false, []}, &grep_reduce(&1, &2, skip_unresolved?))
-    |> case do
-      {:error, reason} ->
-        {:error, reason}
+    {first, rest} = Enum.split(slugs, @max_concurrency)
+    window = Enum.map(first, &start_grep(&1, pattern))
+    walk(window, rest, pattern, {[], 0, false, []}, skip_unresolved?)
+  end
 
-      {:capped, chunks, _truncated?, skipped} ->
-        {:ok, flatten_take(chunks), true, Enum.reverse(skipped)}
+  defp walk([], [], _pattern, {chunks, _count, truncated?, skipped}, _skip?),
+    do: {:ok, flatten_take(chunks), truncated?, Enum.reverse(skipped)}
 
-      {chunks, _count, truncated?, skipped} ->
-        {:ok, flatten_take(chunks), truncated?, Enum.reverse(skipped)}
+  defp walk([head | window], rest, pattern, acc, skip?) do
+    case grep_reduce(await_grep(head), acc, skip?) do
+      {:cont, acc} ->
+        {next, rest} = Enum.split(rest, 1)
+        walk(window ++ Enum.map(next, &start_grep(&1, pattern)), rest, pattern, acc, skip?)
+
+      {:halt, outcome} ->
+        for {_slug, {:ok, task}} <- window, do: Task.shutdown(task, :brutal_kill)
+        halted(outcome)
+    end
+  end
+
+  defp halted({:error, reason}), do: {:error, reason}
+
+  defp halted({:capped, chunks, _truncated?, skipped}),
+    do: {:ok, flatten_take(chunks), true, Enum.reverse(skipped)}
+
+  # The supervisor is absent (mid-restart): async_nolink exits :noproc in this
+  # process before any task exists. Same boundary as GitMirror.start_git_task/1.
+  defp start_grep(slug, pattern) do
+    task =
+      Task.Supervisor.async_nolink(@git_task_supervisor, fn -> GitMirror.grep(slug, pattern) end)
+
+    {slug, {:ok, task}}
+  catch
+    :exit, {:noproc, _} -> {slug, {:error, :git_supervisor_down}}
+  end
+
+  # No timeout here: GitMirror.grep/3 bounds itself.
+  defp await_grep({slug, {:error, reason}}), do: {:ok, {slug, {:error, reason}}}
+
+  defp await_grep({slug, {:ok, task}}) do
+    case Task.yield(task, :infinity) do
+      {:ok, result} -> {:ok, {slug, result}}
+      {:exit, reason} -> {:exit, {slug, reason}}
     end
   end
 
@@ -132,6 +160,7 @@ defmodule RetrievalNode.MCP.Tools.Grep do
   defp format_error(:unresolved_ref),
     do: "repo has no resolvable HEAD (its mirror may need a re-sync)"
 
+  defp format_error(:git_supervisor_down), do: "grep is temporarily unavailable — retry"
   defp format_error({:worker_exit, _reason}), do: "grep failed: a search worker crashed"
   defp format_error({:git, _code, _out}), do: "grep failed — check the pattern is a valid regex"
   defp format_error(reason), do: "grep failed: #{inspect(reason)}"
