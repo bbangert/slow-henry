@@ -319,7 +319,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # A bad pattern and an unresolvable ref both exit 128, so only probing the ref
   # tells them apart. Runs on the failure path only.
   defp classify_grep_failure(gitdir, ref, error) do
-    case git(["--git-dir", gitdir, "rev-parse", "--verify", "--quiet", "#{ref}^{commit}"]) do
+    case git(["--git-dir", gitdir, "rev-parse", "--verify", "--quiet", "#{ref}^{tree}"]) do
       {:ok, _} -> error
       {:error, {:git, _, _}} -> {:error, :unresolved_ref}
       {:error, _} = probe_error -> probe_error
