@@ -69,6 +69,12 @@ defmodule RetrievalNodeWeb.MemoriesLive do
     |> then(&if filters.hide_dead, do: &1 ++ [hide: "true"], else: &1)
   end
 
+  # The option lists are capped and loaded at mount, so a linked filter value
+  # may be missing from them; without it the select would show "All" and the
+  # next form change would drop the filter.
+  defp with_active(options, ""), do: options
+  defp with_active(options, value), do: if(value in options, do: options, else: [value | options])
+
   defp short_board(board), do: String.slice(board, -4, 4)
 
   # A tombstone's refs is `[forgotten_id]`.
@@ -101,13 +107,13 @@ defmodule RetrievalNodeWeb.MemoriesLive do
           field={@form[:board]}
           type="select"
           label="Board"
-          options={[{"All boards", ""} | @boards]}
+          options={[{"All boards", ""} | with_active(@boards, @filters.board)]}
         />
         <.input
           field={@form[:scope]}
           type="select"
           label="Scope"
-          options={[{"All scopes", ""} | @scopes]}
+          options={[{"All scopes", ""} | with_active(@scopes, @filters.scope)]}
         />
         <.input field={@form[:hide]} type="checkbox" label="Hide superseded and forgotten" />
       </.form>

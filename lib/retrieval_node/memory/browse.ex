@@ -25,8 +25,9 @@ defmodule RetrievalNode.Memory.Browse do
 
   @doc """
   Validates untrusted (URL) params into a filter map: unknown keys are dropped,
-  strings are trimmed, stripped of NUL bytes (which Postgres rejects) and
-  capped, and a cursor that is not a positive integer is ignored.
+  strings are stripped of NUL bytes (which Postgres rejects), the keyword query
+  is trimmed and capped, and a cursor that is not a positive integer is
+  ignored. Board and scope are exact matches, so their whitespace is kept.
   """
   @spec normalize(map()) :: filters()
   def normalize(params) when is_map(params) do
@@ -41,7 +42,7 @@ defmodule RetrievalNode.Memory.Browse do
 
   defp text(params, key) do
     case params[key] do
-      value when is_binary(value) -> value |> String.replace("\0", "") |> String.trim()
+      value when is_binary(value) -> String.replace(value, "\0", "")
       _ -> ""
     end
   end

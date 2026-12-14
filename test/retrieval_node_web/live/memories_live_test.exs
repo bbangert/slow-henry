@@ -74,6 +74,29 @@ defmodule RetrievalNodeWeb.MemoriesLiveTest do
     assert row_ids(view) == [b.id]
   end
 
+  test "board and scope match exactly, whitespace included", %{conn: conn} do
+    padded = insert!(%{text: "padded", scope: " ops "})
+    plain = insert!(%{text: "plain", scope: "ops"})
+
+    {:ok, view, _} = live(conn, ~p"/memories?#{[scope: " ops "]}")
+    assert row_ids(view) == [padded.id]
+
+    {:ok, view, _} = live(conn, ~p"/memories?scope=ops")
+    assert row_ids(view) == [plain.id]
+  end
+
+  test "a linked filter missing from the options stays selected and survives a form change",
+       %{conn: conn} do
+    insert!(%{text: "kettle", board: "b1"})
+    {:ok, view, _} = live(conn, ~p"/memories?board=ghost&scope=nowhere")
+
+    assert has_element?(view, ~s(#memories-form option[value="ghost"][selected]))
+    assert has_element?(view, ~s(#memories-form option[value="nowhere"][selected]))
+
+    view |> form("#memories-form", %{"q" => "kettle"}) |> render_change()
+    assert_patch(view, ~p"/memories?q=kettle&board=ghost&scope=nowhere")
+  end
+
   test "pagination reveals older rows without duplicates", %{conn: conn} do
     for i <- 1..(Browse.page_size() + 3), do: insert!(%{text: "m#{i}"})
     {:ok, view, _} = live(conn, ~p"/memories")
