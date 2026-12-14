@@ -38,6 +38,9 @@ defmodule RetrievalNode.Application do
           # ConnTest, so we drive it from our own config (default on; a future
           # worker-only release can set `mcp_server_start: false`).
           {RetrievalNode.MCP.Server, transport: {:streamable_http, start: mcp_server_start?()}},
+          # The vagus-memory server, mounted at /memory/mcp; same switch.
+          {RetrievalNode.Memory.MCP.Server,
+           transport: {:streamable_http, start: mcp_server_start?()}},
           # Start to serve requests, typically the last entry
           RetrievalNodeWeb.Endpoint
         ]
