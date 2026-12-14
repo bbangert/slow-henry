@@ -22,7 +22,9 @@ defmodule RetrievalNode.Application do
         {Task.Supervisor, name: RetrievalNode.ChunkTaskSupervisor},
         # Runs Ingest.GitMirror's git subprocess tasks, likewise unlinked from
         # their callers (async_nolink + yield/shutdown).
-        {Task.Supervisor, name: RetrievalNode.GitTaskSupervisor}
+        {Task.Supervisor, name: RetrievalNode.GitTaskSupervisor},
+        # Runs the query embed of Memory.Query.search/3 under a deadline.
+        {Task.Supervisor, name: RetrievalNode.MemoryTaskSupervisor}
       ] ++
         embedding_children() ++
         reranking_children() ++

@@ -162,16 +162,23 @@ defmodule RetrievalNode.Inventory do
     |> Map.new(&{&1.id, &1})
   end
 
-  @doc "Oban job counts by state and the most recent jobs that hit an error."
+  # The queues the sources UI reports on; other queues (memory_embed) stay out.
+  @ingest_queues ["sync"]
+
+  @doc "Ingest Oban job counts by state and the most recent ingest jobs that hit an error."
   def job_summary(limit \\ 10) do
     counts =
-      from(j in Oban.Job, group_by: j.state, select: {j.state, count(j.id)})
+      from(j in Oban.Job,
+        where: j.queue in @ingest_queues,
+        group_by: j.state,
+        select: {j.state, count(j.id)}
+      )
       |> Repo.all()
       |> Map.new()
 
     errored =
       from(j in Oban.Job,
-        where: fragment("cardinality(?) > 0", j.errors),
+        where: j.queue in @ingest_queues and fragment("cardinality(?) > 0", j.errors),
         order_by: [desc: j.attempted_at],
         limit: ^limit
       )

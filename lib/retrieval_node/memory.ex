@@ -7,7 +7,8 @@ defmodule RetrievalNode.Memory do
 
   Errors are `{:error, reason}` with reason `:invalid`, `:too_large`,
   `:not_found`, `:reserved_kind`, `:secret_rejected` or
-  `{:invalid_argument, name}`. Recall is keyword-only for now.
+  `{:invalid_argument, name}`. Recall fuses keyword and vector matches; a memory
+  has no vector until its `EmbedWorker` job has run.
 
   Every caller-supplied string that is stored goes through `RetrievalNode.Memory.Scrub`
   via the `stored_*` helpers; operations never read validated values directly.
@@ -17,6 +18,7 @@ defmodule RetrievalNode.Memory do
   alias RetrievalNode.Memory.{
     Caller,
     Capture,
+    EmbedWorker,
     Entry,
     JournalEntry,
     Limits,
@@ -27,24 +29,52 @@ defmodule RetrievalNode.Memory do
 
   alias RetrievalNode.Repo
 
-  @doc "Stores a memory. The embedding is filled in later, so `embedded` is false."
+  @doc """
+  Stores a memory and, in the same transaction, the job that embeds it. The
+  embedding is filled in asynchronously, so `embedded` is always false here.
+  """
   def remember(%Caller{} = caller, args) do
     with {:ok, kind} <- stored_kind(args),
          {:ok, scope} <- stored_name(args, "scope", :optional),
          {:ok, text} <- stored_text(args, "text", :required),
          {:ok, refs} <- stored_json(Limits.refs(args)) do
       {:ok, entry} =
-        Repo.insert(%Entry{
-          kind: kind,
-          scope: scope,
-          text: text,
-          refs: refs,
-          board: caller.board,
-          source_task: caller.task
-        })
+        Repo.transaction(fn ->
+          entry =
+            Repo.insert!(%Entry{
+              kind: kind,
+              scope: scope,
+              text: text,
+              refs: refs,
+              board: caller.board,
+              source_task: caller.task
+            })
+
+          Oban.insert!(EmbedWorker.new(%{"id" => entry.id}))
+          entry
+        end)
 
       {:ok, %{id: entry.id, created_at: entry.created_at, embedded: false}}
     end
+  end
+
+  @doc """
+  Enqueues an embed job for every live memory that has no vector yet; returns
+  how many jobs were newly inserted. Safe to repeat: jobs are unique per id
+  (Oban's OSS `insert_all` ignores uniqueness, hence one insert per row).
+  """
+  @spec enqueue_missing_embeddings() :: non_neg_integer()
+  def enqueue_missing_embeddings do
+    from(e in Entry,
+      where: is_nil(e.superseded_by) and e.kind != "tombstone" and is_nil(e.embedding),
+      order_by: e.id,
+      select: e.id
+    )
+    |> Repo.all()
+    |> Enum.count(fn id ->
+      {:ok, job} = Oban.insert(EmbedWorker.new(%{"id" => id}))
+      not job.conflict?
+    end)
   end
 
   @doc "Best matches for a query across all boards, best first."

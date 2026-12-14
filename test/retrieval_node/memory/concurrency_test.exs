@@ -16,6 +16,14 @@ defmodule RetrievalNode.Memory.ConcurrencyTest do
 
     on_exit(fn ->
       unboxed(fn ->
+        Repo.query!(
+          """
+          DELETE FROM oban_jobs WHERE queue = 'memory_embed'
+          AND (args->>'id')::bigint IN (SELECT id FROM memories WHERE board = $1)
+          """,
+          [board]
+        )
+
         Repo.query!("DELETE FROM memories WHERE board = $1", [board])
         Repo.query!("DELETE FROM memory_devices WHERE board = $1", [board])
       end)
