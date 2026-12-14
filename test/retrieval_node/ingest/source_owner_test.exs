@@ -496,6 +496,21 @@ defmodule RetrievalNode.Ingest.SourceOwnerTest do
       assert Repo.aggregate(PendingChunk, :count, :id) == 0
     end
 
+    test "drain/1 during the outage does not release a parked await_drained/1 caller",
+         %{source: source} do
+      seed_three(source)
+
+      waiter = Task.async(fn -> SourceOwner.await_drained(source.id) end)
+      assert Task.yield(waiter, 100) == nil
+
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+      assert Task.yield(waiter, 100) == nil
+
+      Application.put_env(:retrieval_node, :embedding_outage, false)
+      assert {:ok, %{unavailable: false, applied: 3}} = SourceOwner.drain(source.id)
+      assert {:ok, %{unavailable: false, applied: 3}} = Task.await(waiter, 2_000)
+    end
+
     test "a paused owner does not idle-stop", %{source: source} do
       seed_three(source)
       assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)

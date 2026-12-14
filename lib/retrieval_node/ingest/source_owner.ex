@@ -393,13 +393,20 @@ defmodule RetrievalNode.Ingest.SourceOwner do
 
   defp drain_reply(state), do: {:ok, Map.put(state.stats, :unavailable, paused?(state))}
 
-  # Answer every parked `await_drained/1` caller. Called only once the source
-  # has drained (never while paused).
+  # Answer every parked `await_drained/1` caller — but never while paused: a
+  # waiter is promised a drained source, and the resume coordinator frees its
+  # concurrency slot on the reply. The check lives here, not at the call
+  # sites, so no path (a `drain/1` from ops during the outage included) can
+  # release a waiter early.
   defp release_waiters(%{waiters: []} = state), do: state
 
   defp release_waiters(state) do
-    Enum.each(state.waiters, &GenServer.reply(&1, drain_reply(state)))
-    %{state | waiters: []}
+    if paused?(state) do
+      state
+    else
+      Enum.each(state.waiters, &GenServer.reply(&1, drain_reply(state)))
+      %{state | waiters: []}
+    end
   end
 
   # --- pause/recover state ----------------------------------------------------
