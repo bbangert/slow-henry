@@ -32,6 +32,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
           | :git_timeout
           | :git_supervisor_down
           | :empty_repo
+          | :unresolved_ref
           | {:git, integer(), String.t()}
 
   # A ref/sha that cannot be mistaken for a git option: alphanumeric start, then
@@ -304,14 +305,24 @@ defmodule RetrievalNode.Ingest.GitMirror do
     # `-z` NUL-delimits fields so a `:` in a file path can't corrupt parsing.
     with {:ok, ref} <- safe_ref(ref),
          {:ok, gitdir} <- mirror_path(slug),
-         {:ok, git} <- find_git(),
-         {:ok, out, truncated?} <-
-           run_grep(
-             git,
-             ["--git-dir", gitdir, "grep", "-n", "-I", "-z", "-m", "#{@grep_max_per_file}"] ++
-               ["-e", pattern, ref]
-           ) do
-      {:ok, parse_grep(slug, ref, out), truncated?}
+         {:ok, git} <- find_git() do
+      args = ["--git-dir", gitdir, "grep", "-n", "-I", "-z", "-m", "#{@grep_max_per_file}"]
+
+      case run_grep(git, args ++ ["-e", pattern, ref]) do
+        {:ok, out, truncated?} -> {:ok, parse_grep(slug, ref, out), truncated?}
+        {:error, {:git, _, _}} = error -> classify_grep_failure(gitdir, ref, error)
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  # A bad pattern and an unresolvable ref both exit 128, so only probing the ref
+  # tells them apart. Runs on the failure path only.
+  defp classify_grep_failure(gitdir, ref, error) do
+    case git(["--git-dir", gitdir, "rev-parse", "--verify", "--quiet", "#{ref}^{commit}"]) do
+      {:ok, _} -> error
+      {:error, {:git, _, _}} -> {:error, :unresolved_ref}
+      {:error, _} = probe_error -> probe_error
     end
   end
 
