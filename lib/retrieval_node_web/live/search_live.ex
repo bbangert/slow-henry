@@ -6,6 +6,7 @@ defmodule RetrievalNodeWeb.SearchLive do
   """
   use RetrievalNodeWeb, :live_view
 
+  alias RetrievalNode.Embedding.Unavailable
   alias RetrievalNode.{Inventory, Search}
   alias RetrievalNodeWeb.SourceLive
 
@@ -46,10 +47,20 @@ defmodule RetrievalNodeWeb.SearchLive do
          |> assign(:results, nil)}
 
       true ->
-        {:noreply,
-         socket
-         |> clear_flash(:error)
-         |> assign(:results, search(q, source_id, String.to_integer(top_k)))}
+        socket = clear_flash(socket, :error)
+
+        try do
+          {:noreply, assign(socket, :results, search(q, source_id, String.to_integer(top_k)))}
+        rescue
+          Unavailable ->
+            {:noreply,
+             socket
+             |> put_flash(
+               :error,
+               "Search is unavailable: the embedding server is not responding."
+             )
+             |> assign(:results, nil)}
+        end
     end
   end
 

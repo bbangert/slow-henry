@@ -5,6 +5,7 @@ defmodule RetrievalNode.Ingest.SourceOwnerTest do
   use RetrievalNode.DataCase, async: false
 
   alias RetrievalNode.Chunking.PoisonImpl
+  alias RetrievalNode.Embedding.SwitchableImpl
   alias RetrievalNode.Ingest.{PendingChunks, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
@@ -333,5 +334,142 @@ defmodule RetrievalNode.Ingest.SourceOwnerTest do
     assert {:ok, _stats} = GenServer.call(pid, :drain, :infinity)
     assert Process.alive?(pid)
     assert length(chunks_for(source, "k.py")) == 1
+  end
+
+  # --- 7. embedding outage ---------------------------------------------------
+
+  describe "embedding outage" do
+    setup %{source: source} do
+      prev = Application.get_env(:retrieval_node, :embedding_impl)
+      Application.put_env(:retrieval_node, :embedding_impl, SwitchableImpl)
+      Application.put_env(:retrieval_node, :embedding_outage, true)
+      Application.put_env(:retrieval_node, :embedding_probe, self())
+      Application.put_env(:retrieval_node, :source_owner_retry_base_ms, 60_000)
+      Application.put_env(:retrieval_node, :source_owner_retry_max_ms, 60_000)
+
+      on_exit(fn ->
+        SourceOwner.stop(source.id)
+        Application.put_env(:retrieval_node, :embedding_impl, prev)
+
+        for key <- [
+              :embedding_outage,
+              :embedding_probe,
+              :source_owner_retry_base_ms,
+              :source_owner_retry_max_ms
+            ],
+            do: Application.delete_env(:retrieval_node, key)
+      end)
+
+      :ok
+    end
+
+    defp wait_until(fun, tries \\ 200) do
+      cond do
+        fun.() -> :ok
+        tries == 0 -> flunk("condition not met in time")
+        true -> Process.sleep(10) && wait_until(fun, tries - 1)
+      end
+    end
+
+    defp seed_three(source) do
+      for n <- 1..3, do: seed_raw(source, "repo:x:o#{n}.py", "o#{n}.py", "content #{n}\n")
+    end
+
+    test "drain returns paused; rows keep their attempts and content; later rows are not tried",
+         %{source: source} do
+      # Start the owner on an empty queue so its init pass doesn't also try a row.
+      assert {:ok, _} = SourceOwner.drain(source.id)
+      rows = seed_three(source)
+
+      assert {:ok, stats} = SourceOwner.drain(source.id)
+      assert stats.unavailable
+      assert stats.applied == 0 and stats.failed == 0
+
+      # Only the first row was attempted (one embed call for the whole pass).
+      assert_received :embed_attempt
+      refute_received :embed_attempt
+
+      for row <- rows do
+        fresh = PendingChunks.fetch!(row.id)
+        assert fresh.attempts == 0
+        assert fresh.raw_content == row.raw_content
+        assert fresh.retry_after == nil
+        assert fresh.last_error == nil
+      end
+
+      assert length(PendingChunks.drainable(source.id)) == 3
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+    end
+
+    test "the scheduled retry applies the rows after recovery, with no notify", %{source: source} do
+      Application.put_env(:retrieval_node, :source_owner_retry_base_ms, 10)
+      Application.put_env(:retrieval_node, :source_owner_retry_max_ms, 10)
+      seed_three(source)
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+
+      Application.put_env(:retrieval_node, :embedding_outage, false)
+      wait_until(fn -> Repo.aggregate(PendingChunk, :count, :id) == 0 end)
+
+      for n <- 1..3, do: assert(length(chunks_for(source, "o#{n}.py")) == 1)
+
+      pid = SourceOwner.whereis(source.id)
+      assert %{backoff_ms: nil, retry_timer: nil} = :sys.get_state(pid)
+    end
+
+    test "many notifies leave exactly one retry timer", %{source: source} do
+      seed_three(source)
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+      pid = SourceOwner.whereis(source.id)
+
+      refs =
+        for _ <- 1..20 do
+          GenServer.cast(pid, :notify)
+          %{retry_timer: ref} = :sys.get_state(pid)
+          assert is_reference(ref)
+          ref
+        end
+
+      {last, earlier} = List.pop_at(refs, -1)
+      assert is_integer(Process.read_timer(last))
+      assert Enum.all?(Enum.uniq(earlier) -- [last], &(Process.read_timer(&1) == false))
+    end
+
+    test "a paused owner does not idle-stop", %{source: source} do
+      seed_three(source)
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+      pid = SourceOwner.whereis(source.id)
+
+      send(pid, :timeout)
+      _ = :sys.get_state(pid)
+      assert Process.alive?(pid)
+      assert SourceOwner.whereis(source.id) == pid
+    end
+
+    test "an outage far longer than max_file_attempts never gives up on the row",
+         %{source: source} do
+      Application.put_env(:retrieval_node, :source_owner_retry_base_ms, 2)
+      Application.put_env(:retrieval_node, :source_owner_retry_max_ms, 2)
+      [row | _] = seed_three(source)
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+
+      # One attempt from drain plus more than max_file_attempts timer retries.
+      for _ <- 1..(SourceOwner.max_file_attempts() + 2), do: assert_receive(:embed_attempt, 1_000)
+
+      fresh = PendingChunks.fetch!(row.id)
+      assert fresh.attempts == 0
+      assert fresh.raw_content == row.raw_content
+      assert PendingChunks.failed_count() == 0
+    end
+
+    test "a non-outage failure still spends an attempt", %{source: source} do
+      prev = Application.get_env(:retrieval_node, :chunking_impl)
+      Application.put_env(:retrieval_node, :chunking_impl, PoisonImpl)
+      on_exit(fn -> Application.put_env(:retrieval_node, :chunking_impl, prev) end)
+      Application.put_env(:retrieval_node, :embedding_outage, false)
+
+      poison = seed_raw(source, "repo:x:p.py", "p.py", "POISON content\n")
+      assert {:ok, %{failed: 1, unavailable: false}} = SourceOwner.drain(source.id)
+      assert PendingChunks.fetch!(poison.id).attempts == 1
+    end
   end
 end

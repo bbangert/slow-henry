@@ -292,6 +292,21 @@ defmodule RetrievalNode.Ingest.PendingChunks do
   end
 
   @doc """
+  Undoes `mark_attempt/1` for an attempt that did not fail because of the row
+  (an `Embedding.Unavailable` outage): decrements `attempts` (never below 0)
+  and bumps `updated_at`. `last_error`/`retry_after` are left as they were —
+  `mark_attempt/1` never touched them, so any values there come from an earlier
+  genuine failure, and the row is as drainable as before the attempt.
+  """
+  @spec release_attempt(PendingChunk.t()) :: :ok
+  def release_attempt(%PendingChunk{} = row) do
+    from(p in by_ids([row.id]), where: p.attempts > 0)
+    |> Repo.update_all(inc: [attempts: -1], set: [updated_at: DateTime.utc_now()])
+
+    :ok
+  end
+
+  @doc """
   Marks a row whose `FileIngest.apply/2` call returned `{:error, reason}`:
   `last_error` (`inspect(reason)`, truncated to #{@max_error_bytes} bytes)
   and `retry_after` so `drainable/2` skips it until the owner's backoff
