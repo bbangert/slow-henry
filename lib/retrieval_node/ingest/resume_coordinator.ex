@@ -147,8 +147,15 @@ defmodule RetrievalNode.Ingest.ResumeCoordinator do
   # the slot on this source until it actually drains (or retries run out) holds
   # the bound; Registry uniqueness means our re-drain and the restarted owner
   # are the same process, so they don't double up.
+  #
+  # The same reasoning covers an embedding outage: an owner that pauses keeps
+  # retrying on its own, so `await_drained/1` (not `drain/1`, which returns
+  # while paused) holds this slot until the owner has recovered and drained.
+  # During a boot-time outage only `max_concurrency` owners are ever started;
+  # the rest wait here and are not all released at once when the backend
+  # returns.
   defp drain_source(source_id, retries) do
-    {:drained, SourceOwner.drain(source_id)}
+    {:drained, SourceOwner.await_drained(source_id)}
   catch
     _kind, _reason when retries > 0 ->
       Process.sleep(@drain_retry_ms)

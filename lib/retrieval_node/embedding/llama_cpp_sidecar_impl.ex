@@ -34,17 +34,32 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
   `:req_options` is merged into every `Req` request (the test seam for
   `plug: {Req.Test, ...}`).
 
-  Failures raise `RetrievalNode.Embedding.Unavailable`; nothing is retried or
-  fallen back beyond a short transport retry inside `Req`.
+  ## Failures
+
+  Two exceptions, because callers respond differently (ingest pauses on an
+  outage but must count a bad file against that file):
+
+    * `RetrievalNode.Embedding.Unavailable` — the backend cannot serve anyone:
+      a transport error, or a bad response while a trivial control request
+      fails too.
+    * `RetrievalNode.Embedding.Rejected` — the backend is serving, but not this
+      input: a bad response (any non-200, malformed body, wrong count) while
+      the control request succeeds.
+
+  The control request is what tells the two apart; status codes alone do not
+  (llama-server answers 400 or 500 for an oversized input, and a proxy can
+  answer 4xx for everything). Nothing is retried or fallen back beyond a short
+  transport retry inside `Req`.
   """
 
   @behaviour RetrievalNode.Embedding
 
-  alias RetrievalNode.Embedding.Unavailable
+  alias RetrievalNode.Embedding.{Rejected, Unavailable}
 
   @dimensions 384
   @norm_epsilon 1.0e-12
   @tokenize_concurrency 4
+  @control_timeout_ms 5_000
 
   @defaults [
     endpoint: nil,
@@ -96,8 +111,11 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
 
   defp probe_request(timeout_ms) do
     config = %{config() | receive_timeout_ms: timeout_ms, retry: false}
-    _ = embed_inputs(["ping"], config)
-    :ok
+
+    case request_embeddings(["ping"], config) do
+      {:ok, _vectors} -> :ok
+      {:error, failure} -> {:error, Exception.message(unavailable(failure, "/v1/embeddings"))}
+    end
   rescue
     e in Unavailable -> {:error, Exception.message(e)}
   end
@@ -145,7 +163,7 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
         on_timeout: :kill_task,
         ordered: true
       )
-      |> Enum.map(&unwrap_tokenized!/1)
+      |> Enum.map(&unwrap_tokenized!(&1, config))
 
     {inputs, []} =
       Enum.map_reduce(tagged, resolved, fn
@@ -156,12 +174,12 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
     inputs
   end
 
-  defp unwrap_tokenized!({:ok, {:ok, input}}), do: input
+  defp unwrap_tokenized!({:ok, {:ok, input}}, _config), do: input
 
-  defp unwrap_tokenized!({:ok, {:error, reason}}),
-    do: raise(Unavailable, reason: reason, message: "llama-server /tokenize failed")
+  defp unwrap_tokenized!({:ok, {:error, failure}}, config),
+    do: raise_classified(failure, "/tokenize", config)
 
-  defp unwrap_tokenized!({:exit, reason}),
+  defp unwrap_tokenized!({:exit, reason}, _config),
     do: raise(Unavailable, reason: reason, message: "llama-server /tokenize failed")
 
   defp tokenize(text, config) do
@@ -175,7 +193,7 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
         {:ok, text}
 
       {:ok, other} ->
-        {:error, "malformed /tokenize body: #{inspect(other, limit: 5)}"}
+        {:error, {:response, "malformed /tokenize body: #{inspect(other, limit: 5)}"}}
 
       {:error, _} = error ->
         error
@@ -185,46 +203,85 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
   # -- Embedding -------------------------------------------------------------
 
   defp embed_inputs(inputs, config) do
-    case post(config, "/v1/embeddings", %{input: inputs}) do
-      {:ok, body} ->
-        parse_embeddings!(body, length(inputs))
-
-      {:error, reason} ->
-        raise Unavailable, reason: reason, message: "llama-server request failed"
+    case request_embeddings(inputs, config) do
+      {:ok, vectors} -> vectors
+      {:error, failure} -> raise_classified(failure, "/v1/embeddings", config)
     end
   end
 
-  defp parse_embeddings!(%{"data" => data}, expected) when is_list(data) do
-    if length(data) != expected do
-      fail!("expected #{expected} vectors, got #{length(data)}")
+  # One /v1/embeddings round trip with no classification: `{:ok, vectors}` or
+  # `{:error, {:transport, exception} | {:response, reason}}`.
+  defp request_embeddings(inputs, config) do
+    with {:ok, body} <- post(config, "/v1/embeddings", %{input: inputs}) do
+      parse_embeddings(body, length(inputs))
     end
-
-    data
-    |> Enum.sort_by(&index!/1)
-    |> Enum.with_index()
-    |> Enum.map(fn {item, position} ->
-      if index!(item) != position, do: fail!("embedding indexes are not 0..#{expected - 1}")
-      item |> vector!() |> renormalize()
-    end)
   end
 
-  defp parse_embeddings!(body, _expected),
-    do: fail!("malformed /v1/embeddings body: #{inspect(body, limit: 5)}")
+  defp parse_embeddings(%{"data" => data}, expected) when is_list(data) do
+    if length(data) == expected do
+      {:ok, data |> Enum.sort_by(&index!/1) |> Enum.with_index() |> Enum.map(&vector_at!/1)}
+    else
+      {:error, {:response, "expected #{expected} vectors, got #{length(data)}"}}
+    end
+  catch
+    {:bad_response, reason} -> {:error, {:response, reason}}
+  end
+
+  defp parse_embeddings(body, _expected),
+    do: {:error, {:response, "malformed /v1/embeddings body: #{inspect(body, limit: 5)}"}}
+
+  defp vector_at!({item, position}) do
+    if index!(item) != position, do: bad!("embedding indexes are not contiguous from 0")
+    item |> vector!() |> renormalize()
+  end
 
   defp index!(%{"index" => index}) when is_integer(index), do: index
-  defp index!(item), do: fail!("embedding item without integer index: #{inspect(item, limit: 3)}")
+  defp index!(item), do: bad!("embedding item without integer index: #{inspect(item, limit: 3)}")
 
   defp vector!(%{"embedding" => vec}) when is_list(vec) do
     cond do
-      length(vec) < @dimensions -> fail!("vector has #{length(vec)} dims, need >= #{@dimensions}")
-      not Enum.all?(vec, &is_number/1) -> fail!("vector contains non-numeric values")
+      length(vec) < @dimensions -> bad!("vector has #{length(vec)} dims, need >= #{@dimensions}")
+      not Enum.all?(vec, &is_number/1) -> bad!("vector contains non-numeric values")
       true -> vec
     end
   end
 
-  defp vector!(item), do: fail!("embedding item without vector: #{inspect(item, limit: 3)}")
+  defp vector!(item), do: bad!("embedding item without vector: #{inspect(item, limit: 3)}")
 
-  defp fail!(reason), do: raise(Unavailable, reason: reason, message: "bad llama-server response")
+  defp bad!(reason), do: throw({:bad_response, reason})
+
+  # -- Failure classification --------------------------------------------------
+
+  # A transport failure is an outage by definition. For a bad response the
+  # status code cannot say whose fault it is, so ask the backend: if it embeds
+  # a trivial input right now, it is serving and this input is the problem.
+  @spec raise_classified({:transport | :response, term()}, String.t(), map()) :: no_return()
+  defp raise_classified({:transport, _} = failure, path, _config),
+    do: raise(unavailable(failure, path))
+
+  defp raise_classified({:response, reason} = failure, path, config) do
+    if serving?(config) do
+      raise Rejected, reason: reason, message: "llama-server #{path} rejected the input"
+    else
+      raise unavailable(failure, path)
+    end
+  end
+
+  defp serving?(config) do
+    control = %{
+      config
+      | retry: false,
+        receive_timeout_ms: min(config.receive_timeout_ms, @control_timeout_ms)
+    }
+
+    match?({:ok, _}, request_embeddings(["ping"], control))
+  end
+
+  defp unavailable({:transport, exception}, path),
+    do: Unavailable.exception(reason: exception, message: "llama-server #{path} request failed")
+
+  defp unavailable({:response, reason}, path),
+    do: Unavailable.exception(reason: reason, message: "llama-server #{path} bad response")
 
   # Matryoshka truncation + L2 renormalisation. The epsilon floor keeps an
   # all-zero vector at zeros instead of NaN.
@@ -254,13 +311,13 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
         {:ok, body}
 
       {:ok, %Req.Response{status: 200, body: body}} ->
-        {:error, "non-JSON body: #{inspect(body, limit: 5)}"}
+        {:error, {:response, "non-JSON body: #{inspect(body, limit: 5)}"}}
 
       {:ok, %Req.Response{status: status, body: body}} ->
-        {:error, "HTTP #{status}: #{inspect(body, limit: 10)}"}
+        {:error, {:response, "HTTP #{status}: #{inspect(body, limit: 10)}"}}
 
       {:error, exception} ->
-        {:error, exception}
+        {:error, {:transport, exception}}
     end
   end
 end

@@ -18,6 +18,7 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
   use Anubis.Server.Component, type: :tool
 
   alias Anubis.Server.Response
+  alias RetrievalNode.Embedding.Unavailable
   alias RetrievalNode.Search
 
   # Friendly shorthands the caller may pass for `source`, mapped to the DB enum.
@@ -54,8 +55,17 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
           ]
           |> Enum.reject(fn {_k, v} -> is_nil(v) end)
 
-        results = query |> Search.hybrid_search(opts) |> Enum.map(&result/1)
-        {:reply, Response.json(Response.tool(), %{results: results}), frame}
+        try do
+          results = query |> Search.hybrid_search(opts) |> Enum.map(&result/1)
+          {:reply, Response.json(Response.tool(), %{results: results}), frame}
+        rescue
+          e in Unavailable ->
+            {:reply,
+             Response.error(
+               Response.tool(),
+               "search is unavailable: the embedding server is not responding (#{Exception.message(e)})"
+             ), frame}
+        end
 
       {:error, msg} ->
         {:reply, Response.error(Response.tool(), msg), frame}

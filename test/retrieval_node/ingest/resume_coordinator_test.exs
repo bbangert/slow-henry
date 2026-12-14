@@ -214,4 +214,53 @@ defmodule RetrievalNode.Ingest.ResumeCoordinatorTest do
       true -> Process.sleep(20) && wait_for(fun, tries - 1)
     end
   end
+
+  describe "embedding outage at resume" do
+    alias RetrievalNode.Embedding.SwitchableImpl
+
+    setup do
+      prev = Application.get_env(:retrieval_node, :embedding_impl)
+      Application.put_env(:retrieval_node, :embedding_impl, SwitchableImpl)
+      Application.put_env(:retrieval_node, :embedding_outage, true)
+      Application.put_env(:retrieval_node, :source_owner_retry_base_ms, 10)
+      Application.put_env(:retrieval_node, :source_owner_retry_max_ms, 10)
+      Application.put_env(:retrieval_node, :resume_max_concurrency, 1)
+
+      on_exit(fn ->
+        Application.put_env(:retrieval_node, :embedding_impl, prev)
+
+        for key <- [
+              :embedding_outage,
+              :source_owner_retry_base_ms,
+              :source_owner_retry_max_ms,
+              :resume_max_concurrency
+            ],
+            do: Application.delete_env(:retrieval_node, key)
+      end)
+
+      :ok
+    end
+
+    # A paused owner keeps retrying on its own, so it must keep its slot: with
+    # a bound of 1 the second source's owner is not even started until the
+    # first has recovered and drained.
+    test "a paused source keeps its slot; later sources wait for it" do
+      s1 = seed_source("one")
+      s2 = seed_source("two")
+      seed_raw(s1, "a.py")
+      seed_raw(s2, "b.py")
+
+      resume = Task.async(fn -> ResumeCoordinator.resume() end)
+      assert Task.yield(resume, 300) == nil
+
+      assert [_one_owner] = Enum.filter([s1, s2], &SourceOwner.whereis(&1.id))
+      assert Repo.aggregate(PendingChunk, :count, :id) == 2
+
+      Application.put_env(:retrieval_node, :embedding_outage, false)
+
+      assert {2, 0} = Task.await(resume, 5_000)
+      assert chunk_count(s1) == 1
+      assert chunk_count(s2) == 1
+    end
+  end
 end

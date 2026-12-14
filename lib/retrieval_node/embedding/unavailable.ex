@@ -1,9 +1,10 @@
 defmodule RetrievalNode.Embedding.Unavailable do
   @moduledoc """
   Raised by an embedding backend that talks to an external service when that
-  service cannot produce usable vectors: transport failure, non-200 response,
-  malformed body, wrong vector count, or a vector shorter than the target
-  dimensionality.
+  service cannot produce usable vectors for anyone: a transport failure, or a
+  bad response (non-200, malformed body, wrong vector count, short vector)
+  that a trivial control request gets too. A bad response for one input while
+  the service still serves others is `RetrievalNode.Embedding.Rejected`.
 
   There is deliberately no fallback to another backend — a caller that cannot
   embed must fail visibly rather than store or search with different vectors.

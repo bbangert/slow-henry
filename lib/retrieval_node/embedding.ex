@@ -12,6 +12,15 @@ defmodule RetrievalNode.Embedding do
       `llama-server --embedding` (e.g. on a GPU), selected by `EMBEDDING_ENDPOINT`.
       Raises `RetrievalNode.Embedding.Unavailable` when the server can't answer.
 
+  ## Failure contract
+
+  `RetrievalNode.Embedding.Unavailable` is the one signal for "the embedding
+  backend is down; nothing is wrong with the input". Impls must raise it for
+  outages (never for bad input) and callers decide the response: ingest pauses
+  and retries, search surfaces an error to the user. Any other failure is
+  treated as a problem with the input; an impl that can tell says so with
+  `RetrievalNode.Embedding.Rejected`.
+
   Vectors are bare `[float()]` (length `dimensions/0`), consumed directly by
   `Pgvector.new/1` in the search/ingest paths.
   """
@@ -19,10 +28,16 @@ defmodule RetrievalNode.Embedding do
   @type text :: String.t()
   @type vector :: [float()]
 
-  @doc "Embed a single text into a `dimensions/0`-length vector."
+  @doc """
+  Embed a single text into a `dimensions/0`-length vector. Raises
+  `RetrievalNode.Embedding.Unavailable` when the backend cannot answer.
+  """
   @callback embed(text) :: vector
 
-  @doc "Embed a batch of texts, returning one vector per input in order."
+  @doc """
+  Embed a batch of texts, returning one vector per input in order. Raises
+  `RetrievalNode.Embedding.Unavailable` when the backend cannot answer.
+  """
   @callback embed_batch([text]) :: [vector]
 
   @doc "The embedding dimensionality (384 after Matryoshka truncation)."

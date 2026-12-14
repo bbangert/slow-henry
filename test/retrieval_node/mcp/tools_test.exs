@@ -168,6 +168,25 @@ defmodule RetrievalNode.MCP.ToolsTest do
       assert Enum.all?(results, &(&1["source_type"] == "jira_project"))
     end
 
+    test "an embedding outage is a tool error, not a crash" do
+      prev = Application.get_env(:retrieval_node, :embedding_impl)
+
+      Application.put_env(
+        :retrieval_node,
+        :embedding_impl,
+        RetrievalNode.Embedding.SwitchableImpl
+      )
+
+      Application.put_env(:retrieval_node, :embedding_outage, true)
+
+      on_exit(fn ->
+        Application.put_env(:retrieval_node, :embedding_impl, prev)
+        Application.delete_env(:retrieval_node, :embedding_outage)
+      end)
+
+      assert err(SemanticSearch, %{query: "x"}) =~ "embedding server is not responding"
+    end
+
     test "an unknown source is rejected" do
       assert err(SemanticSearch, %{query: "x", source: "bogus"}) =~ "unknown source"
     end

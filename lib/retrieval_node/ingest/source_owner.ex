@@ -38,6 +38,19 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   its raw row on success — a crash mid-apply leaves the row for the restarted
   owner to pick up and re-apply from scratch).
 
+  ## Embedding outages
+
+  `Embedding.Unavailable` means the embedding backend is down, not that the
+  file is bad, so it never spends a row's attempt: `apply_row/4` gives the
+  attempt back (`PendingChunks.release_attempt/1`), the pass stops (the rest of
+  the page would only parse and chunk files to fail at embed), and the owner
+  PAUSES itself. A paused owner stays alive (rows are waiting on it, so it does
+  not idle-stop) and retries with one timer whose delay doubles from
+  `@retry_base_ms` to `@retry_max_ms`; any pass that finishes without
+  `Unavailable` resets it. `notify/1` and queued self-drains are ignored while paused (the timer already
+  covers the new rows); `drain/1` still runs a pass, and returns instead of looping while paused,
+  with `unavailable: true` in its stats.
+
   ## Graph orphan reaping
 
   `Graph.gc_orphaned_entities/2` deletes zero-mention entities and must never
@@ -57,12 +70,17 @@ defmodule RetrievalNode.Ingest.SourceOwner do
 
   require Logger
 
+  alias RetrievalNode.Embedding.Unavailable
   alias RetrievalNode.Graph
   alias RetrievalNode.Ingest.{FileIngest, PendingChunks}
 
   @max_file_attempts 5
   @rows_per_pass 50
   @idle_ms 60_000
+  # Paused-owner retry backoff; both overridable via
+  # `config :retrieval_node, :source_owner_retry_base_ms` / `:source_owner_retry_max_ms`.
+  @retry_base_ms 15_000
+  @retry_max_ms 300_000
 
   @type source_id :: binary()
 
@@ -177,7 +195,8 @@ defmodule RetrievalNode.Ingest.SourceOwner do
 
   @doc """
   Synchronous drain: ensure `source_id`'s owner is started, then run passes
-  until nothing is drainable. For tests and ops — bypasses the
+  until nothing is drainable, or until a pass hits `Embedding.Unavailable`
+  (the owner then pauses and retries on its own; see "Embedding outages"). For tests and ops — bypasses the
   `:source_owner_notify` gate entirely (a caller asking to drain wants it to
   actually happen).
 
@@ -190,11 +209,29 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   though the continue-triggered pass already did the work. Accumulating in
   the owner's state across every pass (`handle_continue`, `handle_info(:drain)`,
   and this call's own loop alike) makes the count immune to that ordering.
+
+  The stats map additionally carries `unavailable: boolean()` — true when the
+  owner is paused on an embedding outage, so rows may remain.
   """
   @spec drain(source_id()) :: {:ok, map()}
   def drain(source_id) do
     pid = ensure_started(source_id)
     GenServer.call(pid, :drain, :infinity)
+  end
+
+  @doc """
+  Like `drain/1`, but does not return while the owner is paused on an embedding
+  outage: the call is held until the owner has recovered and drained, so the
+  reply always has `unavailable: false`. The owner's own retry timer drives the
+  recovery; the caller only waits.
+
+  For `Ingest.ResumeCoordinator`, whose concurrency slot must stay occupied by
+  a source for as long as that source's owner still has work to do.
+  """
+  @spec await_drained(source_id()) :: {:ok, map()}
+  def await_drained(source_id) do
+    pid = ensure_started(source_id)
+    GenServer.call(pid, :await_drained, :infinity)
   end
 
   @doc """
@@ -236,37 +273,85 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   # --- callbacks ---------------------------------------------------------
 
   @impl GenServer
-  def init(source_id),
-    do: {:ok, %{source_id: source_id, stats: empty_stats()}, {:continue, :drain}}
+  def init(source_id) do
+    state = %{
+      source_id: source_id,
+      stats: empty_stats(),
+      retry_timer: nil,
+      backoff_ms: nil,
+      waiters: []
+    }
+
+    {:ok, state, {:continue, :drain}}
+  end
 
   @impl GenServer
   def handle_continue(:drain, state), do: run_one_pass(state)
 
   @impl GenServer
-  def handle_info(:drain, state), do: run_one_pass(state)
+  def handle_info(:drain, state) do
+    # A self-sent continuation queued by a full page can still be in the
+    # mailbox after a `drain/1` call has ended paused. While paused, passes run
+    # only on the retry timer or an explicit drain call, so drop it; the retry
+    # picks the remaining rows up.
+    if paused?(state),
+      do: {:noreply, state, idle_timeout(state)},
+      else: run_one_pass(state)
+  end
+
+  # The paused owner's retry. The timer's own ref is in the message, so a
+  # retry that fired just before `cancel_retry/1` and is still in the mailbox
+  # is recognised as stale and dropped instead of running an unscheduled pass.
+  @impl GenServer
+  def handle_info({:timeout, ref, :retry}, %{retry_timer: ref} = state),
+    do: run_one_pass(%{state | retry_timer: nil})
+
+  def handle_info({:timeout, _stale, :retry}, state),
+    do: {:noreply, state, idle_timeout(state)}
 
   @impl GenServer
   def handle_info(:timeout, state) do
-    if PendingChunks.drainable?(state.source_id) do
-      {:noreply, state, {:continue, :drain}}
-    else
-      {:stop, :normal, state}
+    cond do
+      paused?(state) -> {:noreply, state}
+      PendingChunks.drainable?(state.source_id) -> {:noreply, state, {:continue, :drain}}
+      true -> {:stop, :normal, state}
     end
   end
 
   @impl GenServer
-  def handle_cast(:notify, state), do: {:noreply, state, {:continue, :drain}}
+  def handle_cast(:notify, state) do
+    # A paused owner already knows it has mail and has a retry scheduled. A
+    # pass now would only parse a file to fail at embed again, and a burst of
+    # notifies would run the backoff up to its cap.
+    if paused?(state),
+      do: {:noreply, state},
+      else: {:noreply, state, {:continue, :drain}}
+  end
 
   @impl GenServer
   def handle_call(:drain, _from, state) do
+    state = state |> drain_loop() |> release_waiters()
+    {:reply, drain_reply(state), state, idle_timeout(state)}
+  end
+
+  # Like :drain, but a caller that finds the owner paused is parked and
+  # answered by the pass that finally drains the source (see release_waiters/1).
+  @impl GenServer
+  def handle_call(:await_drained, from, state) do
     state = drain_loop(state)
-    {:reply, {:ok, state.stats}, state, @idle_ms}
+
+    if paused?(state) do
+      {:noreply, %{state | waiters: [from | state.waiters]}, idle_timeout(state)}
+    else
+      state = release_waiters(state)
+      {:reply, drain_reply(state), state, idle_timeout(state)}
+    end
   end
 
   @impl GenServer
   def handle_call(:gc, _from, state) do
     deleted = Graph.gc_orphaned_entities(state.source_id)
-    {:reply, {:ok, deleted}, state, @idle_ms}
+    {:reply, {:ok, deleted}, state, idle_timeout(state)}
   end
 
   # A pass that came back full (rows_per_pass rows drained) means more may be
@@ -276,27 +361,108 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   # stats are merged into the owner's cumulative state.stats (see drain/1's
   # @doc) regardless of which code path ran it.
   defp run_one_pass(state) do
-    {stats, full_batch?} = pass(state.source_id)
-    state = %{state | stats: merge_stats(state.stats, stats)}
+    case settled_pass(state) do
+      {state, :more} ->
+        send(self(), :drain)
+        {:noreply, state}
 
-    if full_batch? do
-      send(self(), :drain)
-      {:noreply, state}
-    else
-      {:noreply, state, @idle_ms}
+      {state, :done} ->
+        state = release_waiters(state)
+        {:noreply, state, idle_timeout(state)}
+
+      {state, {:unavailable, _}} ->
+        {:noreply, state, idle_timeout(state)}
     end
   end
 
+  # Loops while a pass reports more work; stops once nothing is drainable, and
+  # immediately on an outage (looping would spin). `paused?/1` on the returned
+  # state says which.
   defp drain_loop(state) do
-    {stats, full_batch?} = pass(state.source_id)
-    state = %{state | stats: merge_stats(state.stats, stats)}
+    case settled_pass(state) do
+      {state, {:unavailable, _}} ->
+        state
 
-    if full_batch? or PendingChunks.drainable?(state.source_id) do
-      drain_loop(state)
-    else
-      state
+      {state, status} ->
+        if status == :more or PendingChunks.drainable?(state.source_id),
+          do: drain_loop(state),
+          else: state
     end
   end
+
+  # The one way a pass is run: cancel the outstanding retry, run the pass, fold
+  # its stats and its outcome into the state. Every pass is settled on its own,
+  # so the backoff always reflects the latest pass whichever path drove it.
+  defp settled_pass(state) do
+    state = cancel_retry(state)
+    {stats, status} = pass(state.source_id)
+    {settle(%{state | stats: merge_stats(state.stats, stats)}, status), status}
+  end
+
+  defp drain_reply(state), do: {:ok, Map.put(state.stats, :unavailable, paused?(state))}
+
+  # Answer every parked `await_drained/1` caller — but never while paused: a
+  # waiter is promised a drained source, and the resume coordinator frees its
+  # concurrency slot on the reply. The check lives here, not at the call
+  # sites, so no path (a `drain/1` from ops during the outage included) can
+  # release a waiter early.
+  defp release_waiters(%{waiters: []} = state), do: state
+
+  defp release_waiters(state) do
+    if paused?(state) do
+      state
+    else
+      Enum.each(state.waiters, &GenServer.reply(&1, drain_reply(state)))
+      %{state | waiters: []}
+    end
+  end
+
+  # --- pause/recover state ----------------------------------------------------
+
+  defp paused?(state), do: state.backoff_ms != nil
+
+  # A paused owner must not idle-stop: rows are waiting on it.
+  defp idle_timeout(state), do: if(paused?(state), do: :infinity, else: @idle_ms)
+
+  defp cancel_retry(%{retry_timer: nil} = state), do: state
+
+  defp cancel_retry(%{retry_timer: ref} = state) do
+    :erlang.cancel_timer(ref)
+    %{state | retry_timer: nil}
+  end
+
+  # Fold a pass outcome into the owner's pause state. Exactly one retry timer
+  # is ever outstanding: it is cancelled before every pass and replaced here.
+  defp settle(state, {:unavailable, error}) do
+    backoff = next_backoff(state.backoff_ms)
+
+    message =
+      "Ingest.SourceOwner embedding backend unavailable source_id=#{state.source_id} " <>
+        "retry_in_ms=#{backoff}: #{Exception.message(error)}"
+
+    if paused?(state), do: Logger.debug(message), else: Logger.warning(message)
+
+    state = cancel_retry(state)
+    ref = :erlang.start_timer(backoff, self(), :retry)
+    %{state | backoff_ms: backoff, retry_timer: ref}
+  end
+
+  defp settle(state, status) when status in [:more, :done] do
+    if paused?(state) do
+      Logger.info("Ingest.SourceOwner embedding backend recovered source_id=#{state.source_id}")
+    end
+
+    %{cancel_retry(state) | backoff_ms: nil}
+  end
+
+  defp next_backoff(nil), do: retry_base_ms()
+  defp next_backoff(prev), do: min(prev * 2, retry_max_ms())
+
+  defp retry_base_ms,
+    do: Application.get_env(:retrieval_node, :source_owner_retry_base_ms, @retry_base_ms)
+
+  defp retry_max_ms,
+    do: Application.get_env(:retrieval_node, :source_owner_retry_max_ms, @retry_max_ms)
 
   defp empty_stats,
     do: %{applied: 0, skipped: 0, failed: 0, superseded: 0, embedded: 0, reused: 0}
@@ -305,6 +471,9 @@ defmodule RetrievalNode.Ingest.SourceOwner do
 
   # --- one pass ------------------------------------------------------------
 
+  # Returns `{stats, :more | :done | {:unavailable, exception}}`. An outage
+  # halts the page at the failing row; rows applied before it still count and
+  # are reaped.
   defp pass(source_id) do
     # Reduce the WHOLE source to one row per file (newest per identity, force
     # carried forward) durably in SQL BEFORE taking a page, so "newest per file"
@@ -313,12 +482,16 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     superseded = PendingChunks.collapse_source(source_id)
 
     rows = PendingChunks.drainable(source_id, limit: @rows_per_pass)
-    full_batch? = length(rows) == @rows_per_pass
 
-    {stats, reap?} =
-      Enum.reduce(rows, {%{empty_stats() | superseded: superseded}, false}, fn row,
-                                                                               {stats, reap?} ->
-        apply_row(source_id, row, stats, reap?)
+    {stats, reap?, outage} =
+      Enum.reduce_while(rows, {%{empty_stats() | superseded: superseded}, false, nil}, fn row,
+                                                                                          {stats,
+                                                                                           reap?,
+                                                                                           _} ->
+        case apply_row(source_id, row, stats, reap?) do
+          {:unavailable, error} -> {:halt, {stats, reap?, error}}
+          {stats, reap?} -> {:cont, {stats, reap?, nil}}
+        end
       end)
 
     gcd = if reap?, do: Graph.gc_orphaned_entities(source_id), else: 0
@@ -328,7 +501,14 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     # info, so idle notifies don't flood production logs.
     log_pass(source_id, stats, rows, gcd)
 
-    {stats, full_batch?}
+    status =
+      cond do
+        outage != nil -> {:unavailable, outage}
+        length(rows) == @rows_per_pass -> :more
+        true -> :done
+      end
+
+    {stats, status}
   end
 
   defp log_pass(source_id, stats, drained, gcd) do
@@ -351,6 +531,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
       try do
         FileIngest.apply(row, force: force?, on_parse_crash: on_parse_crash)
       rescue
+        error in Unavailable -> {:unavailable, error}
         error -> {:error, {error, __STACKTRACE__}}
       catch
         # Both non-exception non-local exits reach the normal failure path, so a
@@ -361,6 +542,11 @@ defmodule RetrievalNode.Ingest.SourceOwner do
       end
 
     case result do
+      {:unavailable, error} ->
+        # Not the file's fault: give the attempt back so the row stays drainable.
+        PendingChunks.release_attempt(row)
+        {:unavailable, error}
+
       {:ok, summary} ->
         # `embedded`/`reused` only exist on an :indexed summary; deletions and
         # unindexable files embed nothing.
