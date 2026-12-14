@@ -229,6 +229,50 @@ defmodule RetrievalNode.MCP.ToolsTest do
       assert eventually(fn -> not sleepers?(marker) end)
     end
 
+    test "one slow repo does not hold up starting the rest", %{root: root} do
+      marker = "51515#{System.unique_integer([:positive])}"
+      dir = Path.join(root, "fakegit")
+      File.mkdir_p!(dir)
+
+      # The slow repo hangs; every other repo records that it ran and finds nothing.
+      File.write!(Path.join(dir, "git"), """
+      #!/bin/sh
+      case "$2" in
+        *slow*) exec sleep #{marker} ;;
+        *) touch "#{dir}/ran.$$"; exit 1 ;;
+      esac
+      """)
+
+      File.chmod!(Path.join(dir, "git"), 0o755)
+      prev_path = System.get_env("PATH")
+      System.put_env("PATH", dir <> ":" <> prev_path)
+      Application.put_env(:retrieval_node, :git_timeout_ms, 1_500)
+
+      on_exit(fn ->
+        System.put_env("PATH", prev_path)
+        Application.delete_env(:retrieval_node, :git_timeout_ms)
+      end)
+
+      # More repos behind the slow one than there are worker slots.
+      for n <- ["slow" | Enum.map(1..20, &"quick#{&1}")] do
+        Repo.insert!(%Source{
+          source_type: :git_repo,
+          name: "acme/#{n}",
+          identifier: "file:///#{n}"
+        })
+      end
+
+      assert hd(Ingest.git_repo_slugs()) =~ "slow"
+      call = Task.async(fn -> err(Grep, %{pattern: "x"}) end)
+
+      ran = fn -> dir |> Path.join("ran.*") |> Path.wildcard() |> length() end
+      assert eventually(fn -> ran.() == 20 end)
+      assert sleepers?(marker)
+
+      assert Task.await(call) =~ "timed out"
+      assert eventually(fn -> not sleepers?(marker) end)
+    end
+
     test "a git task supervisor restart mid-grep leaves no git process", %{root: root} do
       marker = "41414#{System.unique_integer([:positive])}"
       dir = Path.join(root, "fakegit")
