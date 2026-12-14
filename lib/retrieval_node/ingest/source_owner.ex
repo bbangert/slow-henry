@@ -45,7 +45,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   attempt back (`PendingChunks.release_attempt/1`), the pass stops (the rest of
   the page would only parse and chunk files to fail at embed), and the owner
   PAUSES itself. A paused owner stays alive (rows are waiting on it, so it does
-  not idle-stop) and retries with one `:drain` timer whose delay doubles from
+  not idle-stop) and retries with one timer whose delay doubles from
   `@retry_base_ms` to `@retry_max_ms`; any pass that finishes without
   `Unavailable` resets it. `notify/1` is ignored while paused (the timer already
   covers the new rows); `drain/1` still runs a pass, and returns instead of looping while paused,
@@ -220,6 +220,21 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   end
 
   @doc """
+  Like `drain/1`, but does not return while the owner is paused on an embedding
+  outage: the call is held until the owner has recovered and drained, so the
+  reply always has `unavailable: false`. The owner's own retry timer drives the
+  recovery; the caller only waits.
+
+  For `Ingest.ResumeCoordinator`, whose concurrency slot must stay occupied by
+  a source for as long as that source's owner still has work to do.
+  """
+  @spec await_drained(source_id()) :: {:ok, map()}
+  def await_drained(source_id) do
+    pid = ensure_started(source_id)
+    GenServer.call(pid, :await_drained, :infinity)
+  end
+
+  @doc """
   Synchronous per-source GC: ensure `source_id`'s owner is started, then reap
   that source's zero-mention entities inside the owner (see "Graph orphan
   reaping" in the moduledoc). Returns the number of entities deleted.
@@ -259,7 +274,14 @@ defmodule RetrievalNode.Ingest.SourceOwner do
 
   @impl GenServer
   def init(source_id) do
-    state = %{source_id: source_id, stats: empty_stats(), retry_timer: nil, backoff_ms: nil}
+    state = %{
+      source_id: source_id,
+      stats: empty_stats(),
+      retry_timer: nil,
+      backoff_ms: nil,
+      waiters: []
+    }
+
     {:ok, state, {:continue, :drain}}
   end
 
@@ -268,6 +290,16 @@ defmodule RetrievalNode.Ingest.SourceOwner do
 
   @impl GenServer
   def handle_info(:drain, state), do: run_one_pass(state)
+
+  # The paused owner's retry. The timer's own ref is in the message, so a
+  # retry that fired just before `cancel_retry/1` and is still in the mailbox
+  # is recognised as stale and dropped instead of running an unscheduled pass.
+  @impl GenServer
+  def handle_info({:timeout, ref, :retry}, %{retry_timer: ref} = state),
+    do: run_one_pass(%{state | retry_timer: nil})
+
+  def handle_info({:timeout, _stale, :retry}, state),
+    do: {:noreply, state, idle_timeout(state)}
 
   @impl GenServer
   def handle_info(:timeout, state) do
@@ -290,11 +322,22 @@ defmodule RetrievalNode.Ingest.SourceOwner do
 
   @impl GenServer
   def handle_call(:drain, _from, state) do
-    {state, status} = drain_loop(state)
-    state = settle(state, status)
+    state = state |> drain_loop() |> release_waiters()
+    {:reply, drain_reply(state), state, idle_timeout(state)}
+  end
 
-    {:reply, {:ok, Map.put(state.stats, :unavailable, paused?(state))}, state,
-     idle_timeout(state)}
+  # Like :drain, but a caller that finds the owner paused is parked and
+  # answered by the pass that finally drains the source (see release_waiters/1).
+  @impl GenServer
+  def handle_call(:await_drained, from, state) do
+    state = drain_loop(state)
+
+    if paused?(state) do
+      {:noreply, %{state | waiters: [from | state.waiters]}, idle_timeout(state)}
+    else
+      state = release_waiters(state)
+      {:reply, drain_reply(state), state, idle_timeout(state)}
+    end
   end
 
   @impl GenServer
@@ -310,30 +353,53 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   # stats are merged into the owner's cumulative state.stats (see drain/1's
   # @doc) regardless of which code path ran it.
   defp run_one_pass(state) do
-    state = cancel_retry(state)
-    {stats, status} = pass(state.source_id)
-    state = settle(%{state | stats: merge_stats(state.stats, stats)}, status)
+    case settled_pass(state) do
+      {state, :more} ->
+        send(self(), :drain)
+        {:noreply, state}
 
-    if status == :more do
-      send(self(), :drain)
-      {:noreply, state}
-    else
-      {:noreply, state, idle_timeout(state)}
+      {state, :done} ->
+        state = release_waiters(state)
+        {:noreply, state, idle_timeout(state)}
+
+      {state, {:unavailable, _}} ->
+        {:noreply, state, idle_timeout(state)}
     end
   end
 
-  # Loops while a pass reports more work; stops on :done once nothing is
-  # drainable, and immediately on an outage (looping would spin).
+  # Loops while a pass reports more work; stops once nothing is drainable, and
+  # immediately on an outage (looping would spin). `paused?/1` on the returned
+  # state says which.
   defp drain_loop(state) do
+    case settled_pass(state) do
+      {state, {:unavailable, _}} ->
+        state
+
+      {state, status} ->
+        if status == :more or PendingChunks.drainable?(state.source_id),
+          do: drain_loop(state),
+          else: state
+    end
+  end
+
+  # The one way a pass is run: cancel the outstanding retry, run the pass, fold
+  # its stats and its outcome into the state. Every pass is settled on its own,
+  # so the backoff always reflects the latest pass whichever path drove it.
+  defp settled_pass(state) do
     state = cancel_retry(state)
     {stats, status} = pass(state.source_id)
-    state = %{state | stats: merge_stats(state.stats, stats)}
+    {settle(%{state | stats: merge_stats(state.stats, stats)}, status), status}
+  end
 
-    cond do
-      match?({:unavailable, _}, status) -> {state, status}
-      status == :more or PendingChunks.drainable?(state.source_id) -> drain_loop(state)
-      true -> {state, status}
-    end
+  defp drain_reply(state), do: {:ok, Map.put(state.stats, :unavailable, paused?(state))}
+
+  # Answer every parked `await_drained/1` caller. Called only once the source
+  # has drained (never while paused).
+  defp release_waiters(%{waiters: []} = state), do: state
+
+  defp release_waiters(state) do
+    Enum.each(state.waiters, &GenServer.reply(&1, drain_reply(state)))
+    %{state | waiters: []}
   end
 
   # --- pause/recover state ----------------------------------------------------
@@ -346,7 +412,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   defp cancel_retry(%{retry_timer: nil} = state), do: state
 
   defp cancel_retry(%{retry_timer: ref} = state) do
-    Process.cancel_timer(ref)
+    :erlang.cancel_timer(ref)
     %{state | retry_timer: nil}
   end
 
@@ -362,7 +428,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     if paused?(state), do: Logger.debug(message), else: Logger.warning(message)
 
     state = cancel_retry(state)
-    ref = Process.send_after(self(), :drain, backoff)
+    ref = :erlang.start_timer(backoff, self(), :retry)
     %{state | backoff_ms: backoff, retry_timer: ref}
   end
 

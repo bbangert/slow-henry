@@ -18,7 +18,8 @@ defmodule RetrievalNode.Embedding do
   backend is down; nothing is wrong with the input". Impls must raise it for
   outages (never for bad input) and callers decide the response: ingest pauses
   and retries, search surfaces an error to the user. Any other failure is
-  treated as a problem with the input.
+  treated as a problem with the input; an impl that can tell says so with
+  `RetrievalNode.Embedding.Rejected`.
 
   Vectors are bare `[float()]` (length `dimensions/0`), consumed directly by
   `Pgvector.new/1` in the search/ingest paths.

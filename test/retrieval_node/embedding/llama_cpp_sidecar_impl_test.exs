@@ -3,7 +3,7 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImplTest do
   use ExUnit.Case, async: false
 
   alias RetrievalNode.Embedding.LlamaCppSidecarImpl, as: Impl
-  alias RetrievalNode.Embedding.Unavailable
+  alias RetrievalNode.Embedding.{Rejected, Unavailable}
 
   @stub __MODULE__.Stub
 
@@ -182,7 +182,7 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImplTest do
 
     test "wrong vector count" do
       Req.Test.stub(@stub, fn conn ->
-        Req.Test.json(conn, %{"data" => [%{"index" => 0, "embedding" => one_hot(0)}]})
+        Req.Test.json(conn, %{"data" => []})
       end)
 
       assert_raise Unavailable, ~r/expected 2 vectors/, fn -> Impl.embed_batch(["a", "b"]) end
@@ -201,7 +201,7 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImplTest do
       assert_raise Unavailable, ~r/malformed/, fn -> Impl.embed_batch(["a"]) end
     end
 
-    test "tokenize failure" do
+    test "tokenize failure while nothing else answers either" do
       Req.Test.stub(@stub, fn conn ->
         conn |> Plug.Conn.put_status(500) |> Req.Test.json(%{})
       end)
@@ -212,6 +212,58 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImplTest do
     test "missing endpoint" do
       put_config(endpoint: nil)
       assert_raise Unavailable, ~r/not configured/, fn -> Impl.embed_batch(["a"]) end
+    end
+  end
+
+  describe "a bad response while the backend still serves a control request raises Rejected" do
+    # Answers the control request ("ping") normally and fails everything else
+    # the way `respond` says.
+    defp stub_serving_except(respond) do
+      Req.Test.stub(@stub, fn conn ->
+        {:ok, raw, conn} = Plug.Conn.read_body(conn)
+
+        case {conn.request_path, Jason.decode!(raw)} do
+          {"/v1/embeddings", %{"input" => ["ping"]}} ->
+            Req.Test.json(conn, %{"data" => [%{"index" => 0, "embedding" => one_hot(0)}]})
+
+          _ ->
+            respond.(conn)
+        end
+      end)
+    end
+
+    test "HTTP 400 for this input (llama-server's oversized-input answer)" do
+      stub_serving_except(fn conn ->
+        conn
+        |> Plug.Conn.put_status(400)
+        |> Req.Test.json(%{"error" => %{"type" => "exceed_context_size_error"}})
+      end)
+
+      assert_raise Rejected, ~r/rejected the input.*HTTP 400/, fn -> Impl.embed_batch(["x"]) end
+    end
+
+    test "HTTP 500 for this input" do
+      stub_serving_except(fn conn ->
+        conn |> Plug.Conn.put_status(500) |> Req.Test.json(%{"error" => "too large"})
+      end)
+
+      assert_raise Rejected, ~r/HTTP 500/, fn -> Impl.embed_batch(["x"]) end
+    end
+
+    test "/tokenize refuses this text" do
+      stub_serving_except(fn conn ->
+        conn |> Plug.Conn.put_status(400) |> Req.Test.json(%{})
+      end)
+
+      assert_raise Rejected, ~r/tokenize/, fn -> Impl.embed_batch(["a text that is long"]) end
+    end
+
+    test "HTTP 4xx for every request, the control included, is an outage" do
+      Req.Test.stub(@stub, fn conn ->
+        conn |> Plug.Conn.put_status(401) |> Req.Test.json(%{"error" => "unauthorized"})
+      end)
+
+      assert_raise Unavailable, ~r/HTTP 401/, fn -> Impl.embed_batch(["x"]) end
     end
   end
 

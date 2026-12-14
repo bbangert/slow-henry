@@ -445,6 +445,57 @@ defmodule RetrievalNode.Ingest.SourceOwnerTest do
       assert is_integer(Process.read_timer(second))
     end
 
+    test "a retry message from a cancelled timer is dropped", %{source: source} do
+      seed_three(source)
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+      pid = SourceOwner.whereis(source.id)
+      %{retry_timer: ref, backoff_ms: backoff} = :sys.get_state(pid)
+      flush_embed_attempts()
+
+      # What a timer that fired just before being cancelled leaves behind.
+      send(pid, {:timeout, make_ref(), :retry})
+
+      assert %{retry_timer: ^ref, backoff_ms: ^backoff} = :sys.get_state(pid)
+      refute_received :embed_attempt
+    end
+
+    test "drain/1 resets the backoff after a successful page, then pauses from the base again",
+         %{source: source} do
+      Application.put_env(:retrieval_node, :source_owner_retry_base_ms, 1_000)
+      Application.put_env(:retrieval_node, :source_owner_retry_max_ms, 60_000)
+      # Start the owner on an empty queue so its init pass doesn't add a retry.
+      assert {:ok, _} = SourceOwner.drain(source.id)
+      seed_three(source)
+
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+      assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
+      pid = SourceOwner.whereis(source.id)
+      assert %{backoff_ms: 2_000} = :sys.get_state(pid)
+
+      # A full first page (50 rows) embeds, then the backend goes away again on
+      # the second page of the same drain/1 call.
+      for n <- 4..60, do: seed_raw(source, "repo:x:o#{n}.py", "o#{n}.py", "content #{n}\n")
+      Application.put_env(:retrieval_node, :embedding_outage, {:after, 50})
+
+      assert {:ok, %{unavailable: true, applied: 50}} = SourceOwner.drain(source.id)
+      assert %{backoff_ms: 1_000} = :sys.get_state(pid)
+    end
+
+    test "await_drained/1 is held while paused and answered once the owner has drained",
+         %{source: source} do
+      Application.put_env(:retrieval_node, :source_owner_retry_base_ms, 10)
+      Application.put_env(:retrieval_node, :source_owner_retry_max_ms, 10)
+      seed_three(source)
+
+      waiter = Task.async(fn -> SourceOwner.await_drained(source.id) end)
+      assert Task.yield(waiter, 150) == nil
+
+      Application.put_env(:retrieval_node, :embedding_outage, false)
+
+      assert {:ok, %{unavailable: false, applied: 3}} = Task.await(waiter, 2_000)
+      assert Repo.aggregate(PendingChunk, :count, :id) == 0
+    end
+
     test "a paused owner does not idle-stop", %{source: source} do
       seed_three(source)
       assert {:ok, %{unavailable: true}} = SourceOwner.drain(source.id)
@@ -465,6 +516,11 @@ defmodule RetrievalNode.Ingest.SourceOwnerTest do
 
       # One attempt from drain plus more than max_file_attempts timer retries.
       for _ <- 1..(SourceOwner.max_file_attempts() + 2), do: assert_receive(:embed_attempt, 1_000)
+
+      # The owner is still retrying every 2 ms, and a row's attempt is briefly
+      # counted while a pass is in flight. Stop it (synchronous: the pass in
+      # flight finishes) before reading the row.
+      :ok = SourceOwner.stop(source.id)
 
       fresh = PendingChunks.fetch!(row.id)
       assert fresh.attempts == 0
