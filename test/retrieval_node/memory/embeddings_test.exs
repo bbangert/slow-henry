@@ -6,7 +6,8 @@ defmodule RetrievalNode.Memory.EmbeddingsTest do
 
   import ExUnit.CaptureLog
 
-  alias RetrievalNode.Embedding.SwitchableImpl
+  alias RetrievalNode.Embedding.{StubImpl, SwitchableImpl}
+  alias RetrievalNode.Ingest.Workers.SyncScheduler
   alias RetrievalNode.Inventory
   alias RetrievalNode.Memory
   alias RetrievalNode.Memory.{Caller, EmbedWorker, Entry}
@@ -39,7 +40,7 @@ defmodule RetrievalNode.Memory.EmbeddingsTest do
   end
 
   defp set_embedding(id, text) do
-    vector = Pgvector.new(RetrievalNode.Embedding.StubImpl.embed(text))
+    vector = Pgvector.new(StubImpl.embed(text))
     Repo.update_all(from(e in Entry, where: e.id == ^id), set: [embedding: vector])
   end
 
@@ -204,7 +205,7 @@ defmodule RetrievalNode.Memory.EmbeddingsTest do
       assert %{errored: []} = Inventory.job_summary()
 
       %{}
-      |> RetrievalNode.Ingest.Workers.SyncScheduler.new()
+      |> SyncScheduler.new()
       |> Oban.insert!()
 
       assert %{counts: %{"available" => 1}} = Inventory.job_summary()
