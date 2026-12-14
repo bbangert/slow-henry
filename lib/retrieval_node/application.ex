@@ -23,6 +23,10 @@ defmodule RetrievalNode.Application do
         # Runs Ingest.GitMirror's git subprocess tasks, likewise unlinked from
         # their callers (async_nolink + yield/shutdown).
         {Task.Supervisor, name: RetrievalNode.GitTaskSupervisor},
+        # Runs MCP.Tools.Grep's per-repo workers. Separate from GitTaskSupervisor
+        # on purpose: each worker is the caller that kills its git process when
+        # the git task dies, so the two must not go down together.
+        {Task.Supervisor, name: RetrievalNode.GrepTaskSupervisor},
         # Runs the query embed of Memory.Query.search/3 under a deadline.
         {Task.Supervisor, name: RetrievalNode.MemoryTaskSupervisor}
       ] ++

@@ -6,6 +6,7 @@ defmodule RetrievalNode.MCP.ToolsTest do
   alias Anubis.Server.Response
   alias RetrievalNode.Embedding
   alias RetrievalNode.Graph
+  alias RetrievalNode.Ingest
   alias RetrievalNode.Ingest.GitMirror
   alias RetrievalNode.MCP.Tools.{GetFile, Grep, ListRepos, RelatedCode, SemanticSearch}
   alias RetrievalNode.Repo
@@ -135,6 +136,138 @@ defmodule RetrievalNode.MCP.ToolsTest do
       %{"matches" => matches} = ok(Grep, %{pattern: "needle"})
       repos = matches |> Enum.map(& &1["repo"]) |> Enum.uniq() |> Enum.sort()
       assert repos == ["acme/one", "acme/two"]
+    end
+
+    test "repo-less grep skips a repo with an unresolvable HEAD", %{root: root} do
+      seed_repo(root, "acme/good", [{"a.py", "needle here\n"}])
+      seed_repo(root, "acme/broken", [{"b.py", "needle there\n"}])
+      seed_repo(root, "acme/good2", [{"c.py", "needle again\n"}])
+      break_head("acme/broken")
+
+      %{"matches" => matches, "truncated" => truncated, "skipped" => skipped} =
+        ok(Grep, %{pattern: "needle"})
+
+      assert Enum.map(matches, & &1["repo"]) == ["acme/good", "acme/good2"]
+      assert skipped == [%{"repo" => "acme/broken", "reason" => "no resolvable HEAD"}]
+      assert truncated == false
+    end
+
+    test "a successful grep reports an empty skipped list", %{root: root} do
+      seed_repo(root, "acme/one", [{"a.py", "needle\n"}])
+      assert %{"skipped" => []} = ok(Grep, %{pattern: "needle"})
+    end
+
+    test "scoped grep of a repo with an unresolvable HEAD is an accurate error", %{root: root} do
+      seed_repo(root, "acme/broken", [{"b.py", "needle\n"}])
+      break_head("acme/broken")
+
+      assert err(Grep, %{pattern: "needle", repo: "acme/broken"}) =~ "no resolvable HEAD"
+    end
+
+    test "an invalid regex fails an unscoped call and is not reported as skipped", %{root: root} do
+      seed_repo(root, "acme/one", [{"a.py", "x\n"}])
+      seed_repo(root, "acme/two", [{"b.py", "y\n"}])
+
+      assert err(Grep, %{pattern: "\\(abc"}) =~ "valid regex"
+    end
+
+    test "repo-less matches come back in repo order and are capped", %{root: root} do
+      # 3 files x 100 matches (git's per-file -m cap) = 300 per repo.
+      files = for i <- 1..3, do: {"f#{i}.txt", String.duplicate("match\n", 120)}
+      for n <- 1..3, do: seed_repo(root, "acme/r#{n}", files)
+
+      %{"matches" => matches, "truncated" => truncated} = ok(Grep, %{pattern: "match"})
+
+      assert truncated == true
+      assert length(matches) == 500
+
+      [first, second] =
+        matches
+        |> Enum.map(& &1["repo"])
+        |> Enum.chunk_by(& &1)
+        |> Enum.map(&hd/1)
+        |> Enum.take(2)
+
+      assert [first, second] == Enum.take(Ingest.git_repo_slugs(), 2)
+      assert matches |> Enum.map(& &1["repo"]) |> Enum.uniq() |> length() == 2
+    end
+
+    test "a crashing worker is an error and does not crash the caller", %{root: root} do
+      seed_repo(root, "acme/one", [{"a.py", "needle\n"}])
+      seed_repo(root, "acme/two", [{"b.py", "needle\n"}])
+      # A non-integer timeout makes GitMirror.grep raise inside the worker process.
+      Application.put_env(:retrieval_node, :git_timeout_ms, :bad)
+      on_exit(fn -> Application.delete_env(:retrieval_node, :git_timeout_ms) end)
+
+      {msg, _log} = ExUnit.CaptureLog.with_log(fn -> err(Grep, %{pattern: "needle"}) end)
+
+      assert msg =~ "worker crashed"
+    end
+
+    test "halting at the cap kills in-flight git processes", %{root: root} do
+      marker = "31337#{System.unique_integer([:positive])}"
+      dir = Path.join(root, "fakegit")
+      File.mkdir_p!(dir)
+      fake_git(dir, marker)
+      prev_path = System.get_env("PATH")
+      System.put_env("PATH", dir <> ":" <> prev_path)
+      on_exit(fn -> System.put_env("PATH", prev_path) end)
+
+      for n <- ["fast", "slow1", "slow2"] do
+        Repo.insert!(%Source{
+          source_type: :git_repo,
+          name: "acme/#{n}",
+          identifier: "file:///#{n}"
+        })
+      end
+
+      %{"truncated" => true, "matches" => matches} = ok(Grep, %{pattern: "x"})
+      assert length(matches) == 500
+
+      # Both slow repos really started, so there was something to cancel.
+      assert dir |> Path.join("started.*") |> Path.wildcard() |> length() == 2
+      assert eventually(fn -> not sleepers?(marker) end)
+    end
+
+    test "a git task supervisor restart mid-grep leaves no git process", %{root: root} do
+      marker = "41414#{System.unique_integer([:positive])}"
+      dir = Path.join(root, "fakegit")
+      File.mkdir_p!(dir)
+      fake_git(dir, marker)
+      prev_path = System.get_env("PATH")
+      System.put_env("PATH", dir <> ":" <> prev_path)
+      on_exit(fn -> System.put_env("PATH", prev_path) end)
+
+      for n <- ["slow1", "slow2"] do
+        Repo.insert!(%Source{
+          source_type: :git_repo,
+          name: "acme/#{n}",
+          identifier: "file:///#{n}"
+        })
+      end
+
+      call = Task.async(fn -> err(Grep, %{pattern: "x"}) end)
+      started = fn -> dir |> Path.join("started.*") |> Path.wildcard() |> length() == 2 end
+      assert eventually(started)
+
+      sup = RetrievalNode.GitTaskSupervisor
+      :ok = Supervisor.terminate_child(RetrievalNode.Supervisor, sup)
+      on_exit(fn -> Supervisor.restart_child(RetrievalNode.Supervisor, sup) end)
+
+      assert Task.await(call) =~ "grep"
+      assert eventually(fn -> not sleepers?(marker) end)
+    end
+
+    for sup <- [RetrievalNode.GrepTaskSupervisor, RetrievalNode.GitTaskSupervisor] do
+      test "is an error, not a crash, while #{inspect(sup)} is down", %{root: root} do
+        seed_repo(root, "acme/one", [{"a.py", "needle\n"}])
+        sup = unquote(sup)
+        :ok = Supervisor.terminate_child(RetrievalNode.Supervisor, sup)
+        on_exit(fn -> {:ok, _} = Supervisor.restart_child(RetrievalNode.Supervisor, sup) end)
+
+        assert err(Grep, %{pattern: "needle"}) =~ "temporarily unavailable"
+        assert err(Grep, %{pattern: "needle", repo: "acme/one"}) =~ "temporarily unavailable"
+      end
     end
   end
 
@@ -502,6 +635,39 @@ defmodule RetrievalNode.MCP.ToolsTest do
              mod.execute(params, Frame.new())
 
     msg
+  end
+
+  defp break_head(name) do
+    {:ok, gitdir} = GitMirror.mirror_path(name)
+    git!(gitdir, ["symbolic-ref", "HEAD", "refs/heads/does-not-exist"])
+  end
+
+  # A `git` stand-in: the "fast" repo emits 600 grep records once both "slow" repos
+  # have started; the slow ones block in `sleep <marker>` (exec'd, so the killed pid
+  # is the sleeper itself).
+  defp fake_git(dir, marker) do
+    File.write!(Path.join(dir, "git"), """
+    #!/bin/sh
+    case "$2" in
+      *slow*) touch "#{dir}/started.$$"; exec sleep #{marker} ;;
+      *) i=0
+         while [ "$(ls #{dir} | grep -c started)" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+         i=0
+         while [ $i -lt 600 ]; do printf 'HEAD:f\\0%d\\0x\\n' $i; i=$((i+1)); done ;;
+    esac
+    """)
+
+    File.chmod!(Path.join(dir, "git"), 0o755)
+  end
+
+  defp sleepers?(marker), do: match?({_, 0}, System.cmd("pgrep", ["-f", "sleep #{marker}"]))
+
+  defp eventually(fun, tries \\ 40) do
+    cond do
+      fun.() -> true
+      tries == 0 -> false
+      true -> Process.sleep(50) && eventually(fun, tries - 1)
+    end
   end
 
   defp git!(dir, args) do

@@ -162,6 +162,25 @@ defmodule RetrievalNode.Ingest.GitMirrorTest do
     assert code not in [0, 1]
   end
 
+  test "grep distinguishes an unresolvable ref from an invalid pattern" do
+    {:ok, gitdir} = GitMirror.mirror_path("acme/app")
+
+    assert {:error, {:git, _, _}} = GitMirror.grep("acme/app", "[")
+    assert {:error, :unresolved_ref} = GitMirror.grep("acme/app", "hello", "no-such-ref")
+
+    # git grep takes a tree as well as a commit; a bad pattern there is still a
+    # pattern error.
+    tree = gitdir |> git!(["rev-parse", "HEAD^{tree}"]) |> String.trim()
+    assert {:ok, [_ | _], _} = GitMirror.grep("acme/app", "hello", tree)
+    assert {:error, {:git, _, _}} = GitMirror.grep("acme/app", "[", tree)
+
+    git!(gitdir, ["symbolic-ref", "HEAD", "refs/heads/does-not-exist"])
+    assert {:error, :unresolved_ref} = GitMirror.grep("acme/app", "hello")
+    # A bad pattern against a broken HEAD is indistinguishable by design: the ref
+    # is probed first on any failure.
+    assert {:error, :unresolved_ref} = GitMirror.grep("acme/app", "[")
+  end
+
   test "ensure_mirror on an existing mirror takes the fetch path (not clone)" do
     # setup already cloned acme/app; a second call must succeed via git fetch.
     assert {:ok, _path} = GitMirror.ensure_mirror("acme/app", "file://irrelevant")
