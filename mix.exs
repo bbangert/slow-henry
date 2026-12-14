@@ -115,7 +115,11 @@ defmodule RetrievalNode.MixProject do
       {:oban, "~> 2.18"},
       {:pgvector, "~> 0.3"},
       {:bumblebee, "~> 0.8"},
-      {:nx, "~> 1.0"},
+      # Hold nx on 1.0.x while exla is held on 1.0.x (via fine, below). nx 1.1.0
+      # marks values donatable at their last use, and exla 1.0.0's compile path
+      # then raises "input marked for donation has no output with matching
+      # shape" (exla 1.1.0 fixes this). Lift together with the fine hold.
+      {:nx, "~> 1.0.0"},
       {:exla, "~> 1.0"},
       # Hold fine (EXLA's C++ NIF header library) on 0.1.x. exla 1.0.0 accepts
       # `~> 0.1`, but its exla.cc does not compile against fine 0.2.0
