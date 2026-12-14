@@ -43,8 +43,9 @@ defmodule RetrievalNodeWeb.Endpoint do
   plug Plug.RequestId
   plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
 
-  # MCP transport at /mcp — must precede Plug.Parsers (it reads the raw body itself).
-  plug RetrievalNodeWeb.MCPPlug, server: RetrievalNode.MCP.Server
+  # MCP transports — must precede Plug.Parsers (they read the raw body themselves).
+  plug RetrievalNodeWeb.MCPPlug, path: "/mcp", server: RetrievalNode.MCP.Server
+  plug RetrievalNodeWeb.MCPPlug, path: "/memory/mcp", server: RetrievalNode.Memory.MCP.Server
 
   plug Plug.Parsers,
     parsers: [:urlencoded, :multipart, :json],
