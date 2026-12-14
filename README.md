@@ -49,6 +49,23 @@ mix test           # run the suite
 > `postStartCommand` restarts it on later boots). If the DB is ever unreachable:
 > `sudo pg_ctlcluster 18 main start`.
 
+## GPU embedding (optional)
+
+By default embeddings run in-process (Bumblebee/EXLA on the CPU). Instead, they can
+come from an external llama.cpp `llama-server`, typically on a GPU:
+
+1. Build llama.cpp with the Vulkan backend and download the
+   `nomic-embed-text-v1.5` f16 GGUF.
+2. Start the server: `LLAMA_SERVER=/path/to/llama-server EMBED_MODEL=/path/to/model.gguf bin/embed-server`
+   (optional `EMBED_DEVICE`, `PORT`; defaults to `127.0.0.1:8089`).
+3. Start the app with `EMBEDDING_ENDPOINT=http://127.0.0.1:8089`. The in-process
+   embedding model is then not loaded, and `/healthz` probes the server.
+
+Texts are truncated to 512 tokens, as in-process. Vectors are interchangeable with
+the in-process ones (median cosine 0.99995 measured), so no re-embed is needed. If
+the server is down, embedding raises `RetrievalNode.Embedding.Unavailable`; there is
+no fallback. The reranker stays in-process.
+
 ## Project plan
 
 The build is sequenced in `.claude/plans/retrieval-node/plan.md` (10 phases,

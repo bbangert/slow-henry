@@ -106,4 +106,72 @@ defmodule RetrievalNodeWeb.HealthControllerTest do
                json_response(conn, 200)
     end
   end
+
+  describe "GET /healthz — embedding_warm with the llama.cpp sidecar" do
+    alias RetrievalNode.Embedding.Health
+    alias RetrievalNode.Embedding.LlamaCppSidecarImpl, as: Sidecar
+
+    @stub RetrievalNodeWeb.HealthControllerTest.SidecarStub
+
+    setup do
+      originals = %{
+        impl: Application.get_env(:retrieval_node, :embedding_impl),
+        sidecar: Application.get_env(:retrieval_node, Sidecar)
+      }
+
+      Application.put_env(:retrieval_node, :embedding_impl, Sidecar)
+
+      Application.put_env(:retrieval_node, Sidecar,
+        endpoint: "http://llama.test",
+        req_options: [plug: {Req.Test, @stub}, retry: false]
+      )
+
+      Health.reset()
+
+      on_exit(fn ->
+        Application.put_env(:retrieval_node, :embedding_impl, originals.impl)
+
+        if originals.sidecar,
+          do: Application.put_env(:retrieval_node, Sidecar, originals.sidecar),
+          else: Application.delete_env(:retrieval_node, Sidecar)
+
+        Health.reset()
+      end)
+
+      :ok
+    end
+
+    test "200 and ok when the server answers; result is cached", %{conn: conn} do
+      parent = self()
+
+      Req.Test.stub(@stub, fn conn ->
+        send(parent, :probed)
+
+        Req.Test.json(conn, %{
+          "data" => [%{"index" => 0, "embedding" => List.duplicate(0.1, 768)}]
+        })
+      end)
+
+      assert %{"checks" => %{"embedding_warm" => %{"status" => "ok"}}} =
+               conn |> get(~p"/healthz") |> json_response(200)
+
+      assert_received :probed
+
+      assert %{"checks" => %{"embedding_warm" => %{"status" => "ok"}}} =
+               conn |> get(~p"/healthz") |> json_response(200)
+
+      refute_received :probed
+    end
+
+    test "503 with a short reason when the server is down", %{conn: conn} do
+      Req.Test.stub(@stub, &Req.Test.transport_error(&1, :econnrefused))
+
+      assert %{
+               "status" => "error",
+               "checks" => %{"embedding_warm" => %{"status" => "error", "detail" => detail}}
+             } = conn |> get(~p"/healthz") |> json_response(503)
+
+      assert detail["reason"] =~ "connection refused"
+    end
+  end
 end

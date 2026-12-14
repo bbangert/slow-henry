@@ -37,7 +37,8 @@ defmodule Mix.Tasks.Rn.Bench do
       besides report that. Run inside a dev/prod boot where the serving has
       finished warmup (check `/healthz`'s `embedding_warm` gate).
     * Matryoshka stability additionally requires `NxServingImpl` specifically
-      (not `StubImpl`, which has no truncation step to probe).
+      (not `StubImpl` or the llama.cpp sidecar, which have no in-process
+      truncation step to probe; it is reported as skipped).
 
   ## Options
 

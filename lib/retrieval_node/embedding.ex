@@ -8,8 +8,9 @@ defmodule RetrievalNode.Embedding do
 
     * `RetrievalNode.Embedding.NxServingImpl` — the v1 default: in-process
       Bumblebee/Nx.Serving over nomic-embed-text-v1.5, Matryoshka-truncated to 384.
-    * `RetrievalNode.Embedding.LlamaCppSidecarImpl` — a stub escape hatch (HTTP to
-      a `llama.cpp --embedding` server) if Bumblebee/EXLA proves unworkable on arm64.
+    * `RetrievalNode.Embedding.LlamaCppSidecarImpl` — HTTP to an external
+      `llama-server --embedding` (e.g. on a GPU), selected by `EMBEDDING_ENDPOINT`.
+      Raises `RetrievalNode.Embedding.Unavailable` when the server can't answer.
 
   Vectors are bare `[float()]` (length `dimensions/0`), consumed directly by
   `Pgvector.new/1` in the search/ingest paths.
