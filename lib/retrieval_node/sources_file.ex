@@ -204,6 +204,9 @@ defmodule RetrievalNode.SourcesFile do
 
   # --- reading / validation ---
 
+  # sobelow: `path` is the operator's SOURCES_FILE / sources.toml (or the
+  # `mix rn.sources --file` argument), never request input.
+  # sobelow_skip ["Traversal.FileModule"]
   defp read(path) do
     case File.read(path) do
       {:ok, body} ->
