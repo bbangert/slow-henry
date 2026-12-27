@@ -70,6 +70,12 @@ defmodule RetrievalNode.Ingest.GitMirror do
   @doc """
   Ensure a mirror exists and is current: `git clone --mirror` if absent, else
   `git fetch --prune`. `url` must use an allowlisted transport.
+
+  Invariant: after every successful fetch of an existing mirror, the mirror's
+  `HEAD` points at the remote's current default branch (so an upstream rename or
+  default-branch switch is followed). A remote that advertises no default branch
+  (empty repo, detached HEAD) leaves `HEAD` unchanged and still succeeds; a failed
+  fetch or HEAD update returns the error.
   """
   @spec ensure_mirror(repo, String.t()) :: {:ok, String.t()} | {:error, reason}
   def ensure_mirror(slug, url) do
@@ -88,10 +94,61 @@ defmodule RetrievalNode.Ingest.GitMirror do
     # Network ops legitimately take much longer than a local object-DB read, so they
     # use the longer network_timeout rather than the short MCP-facing default.
     if File.dir?(path) do
-      git(["--git-dir", path, "fetch", "--prune", "origin"], [0], network_timeout())
+      with {:ok, out} <-
+             git(["--git-dir", path, "fetch", "--prune", "origin"], [0], network_timeout()),
+           :ok <- follow_remote_head(path) do
+        {:ok, out}
+      end
     else
       File.mkdir_p!(mirror_root())
       git(["clone", "--mirror", "--end-of-options", url, path], [0], network_timeout())
+    end
+  end
+
+  # A mirror fetch updates and prunes branches but never the mirror's own HEAD
+  # symref, so a renamed/switched upstream default branch would leave HEAD on a
+  # pruned (unresolvable) or stale branch. A remote that advertises no symref
+  # (empty repo, detached HEAD) leaves HEAD alone.
+  defp follow_remote_head(path) do
+    with {:ok, out} <-
+           git(
+             ["--git-dir", path, "ls-remote", "--symref", "origin", "HEAD"],
+             [0],
+             network_timeout()
+           ),
+         {:ok, target} <- remote_head_target(out),
+         false <- target == current_head_target(path) do
+      case git(["--git-dir", path, "symbolic-ref", "HEAD", target]) do
+        {:ok, _} -> :ok
+        {:error, _} = err -> err
+      end
+    else
+      true -> :ok
+      :none -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  # The remote's untrusted `ref: refs/heads/<branch>\tHEAD` line, accepted only if
+  # the branch passes safe_ref/1 and git's own ref-name rules (exit 1 = malformed).
+  defp remote_head_target(ls_remote_out) do
+    with ["refs/heads/" <> branch] <-
+           Regex.run(~r/^ref: (refs\/heads\/[^\t\n]+)\tHEAD$/m, ls_remote_out,
+             capture: :all_but_first
+           ),
+         {:ok, _} <- safe_ref(branch),
+         target = "refs/heads/" <> branch,
+         {:ok, _} <- git(["check-ref-format", target]) do
+      {:ok, target}
+    else
+      _ -> :none
+    end
+  end
+
+  defp current_head_target(path) do
+    case git(["--git-dir", path, "symbolic-ref", "HEAD"]) do
+      {:ok, out} -> String.trim(out)
+      _ -> nil
     end
   end
 
