@@ -186,6 +186,95 @@ defmodule RetrievalNode.Ingest.GitMirrorTest do
     assert {:ok, _path} = GitMirror.ensure_mirror("acme/app", "file://irrelevant")
   end
 
+  describe "mirror HEAD follows the upstream default branch" do
+    defp src_of(url), do: String.replace_prefix(url, "file://", "")
+
+    defp mirror_head(slug) do
+      {:ok, path} = GitMirror.mirror_path(slug)
+      String.trim(git!(path, ["symbolic-ref", "HEAD"]))
+    end
+
+    test "an upstream default-branch rename is followed (HEAD would dangle after prune)", %{
+      url: url,
+      sha2: sha2
+    } do
+      src = src_of(url)
+      git!(src, ["branch", "-m", "trunk-a"])
+      assert {:ok, _} = GitMirror.ensure_mirror("acme/app", url)
+      git!(src, ["branch", "-m", "trunk-b"])
+      File.write!(Path.join(src, "new.txt"), "x\n")
+      git!(src, ["add", "."])
+      git!(src, ["commit", "-qm", "third"])
+      sha3 = String.trim(git!(src, ["rev-parse", "HEAD"]))
+
+      assert {:ok, _} = GitMirror.ensure_mirror("acme/app", url)
+
+      assert mirror_head("acme/app") == "refs/heads/trunk-b"
+      assert {:ok, ^sha3} = GitMirror.head_sha("acme/app")
+      refute sha3 == sha2
+    end
+
+    test "switching the default to another existing branch is followed", %{url: url} do
+      src = src_of(url)
+      old = String.trim(git!(src, ["symbolic-ref", "--short", "HEAD"]))
+      git!(src, ["checkout", "-qb", "other"])
+      File.write!(Path.join(src, "other.txt"), "o\n")
+      git!(src, ["add", "."])
+      git!(src, ["commit", "-qm", "other tip"])
+      other_tip = String.trim(git!(src, ["rev-parse", "HEAD"]))
+
+      assert {:ok, _} = GitMirror.ensure_mirror("acme/app", url)
+
+      assert mirror_head("acme/app") == "refs/heads/other"
+      assert {:ok, ^other_tip} = GitMirror.head_sha("acme/app")
+      assert {:ok, _} = GitMirror.head_sha("acme/app", "refs/heads/" <> old)
+    end
+
+    test "a default branch outside safe_ref/1's alphabet is still followed", %{url: url} do
+      # Legal git branch names that the MCP-facing ref allowlist rejects (leading
+      # underscore, `+`): the remote's default must be followed whatever git
+      # itself accepts, or the prune leaves HEAD dangling.
+      src = src_of(url)
+
+      for branch <- ["_main", "rel+1"] do
+        git!(src, ["branch", "-m", branch])
+        assert {:ok, _} = GitMirror.ensure_mirror("acme/app", url)
+        assert mirror_head("acme/app") == "refs/heads/" <> branch
+        assert {:ok, _sha} = GitMirror.head_sha("acme/app")
+      end
+    end
+
+    test "a detached mirror HEAD is repointed at the default branch", %{url: url, sha2: sha2} do
+      {:ok, path} = GitMirror.mirror_path("acme/app")
+      default = mirror_head("acme/app")
+      git!(path, ["update-ref", "--no-deref", "HEAD", sha2])
+
+      assert {:ok, _} = GitMirror.ensure_mirror("acme/app", url)
+      assert mirror_head("acme/app") == default
+    end
+
+    test "an unchanged default branch leaves HEAD untouched", %{url: url, sha2: sha2} do
+      before = mirror_head("acme/app")
+      assert {:ok, _} = GitMirror.ensure_mirror("acme/app", url)
+      assert mirror_head("acme/app") == before
+      assert {:ok, ^sha2} = GitMirror.head_sha("acme/app")
+    end
+
+    test "an existing mirror of an empty upstream still reports :empty_repo" do
+      empty_src =
+        Path.join(System.tmp_dir!(), "gm-empty-src2-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(empty_src)
+      on_exit(fn -> File.rm_rf(empty_src) end)
+      git!(empty_src, ["init", "-q"])
+      url = "file://" <> empty_src
+
+      {:ok, _} = GitMirror.ensure_mirror("acme/empty2", url)
+      assert {:ok, _} = GitMirror.ensure_mirror("acme/empty2", url)
+      assert {:error, :empty_repo} = GitMirror.head_sha("acme/empty2")
+    end
+  end
+
   describe "submodules (gitlinks)" do
     # Adds a gitlink entry at `sublib` via update-index --cacheinfo (mode 160000)
     # rather than `git submodule add`, which would need a real submodule repo
@@ -434,8 +523,9 @@ defmodule RetrievalNode.Ingest.GitMirrorTest do
       assert {:error, :git_timeout} = GitMirror.show("acme/app", "app.py")
       assert {:error, :git_timeout} = GitMirror.grep("acme/app", "hello")
 
-      # fetch (via ensure_mirror on the existing mirror) uses network_timeout, which
-      # the 1ms default doesn't touch → it still succeeds.
+      # ensure_mirror on the existing mirror (the fetch and every HEAD-following
+      # step after it) uses network_timeout, which the 0ms default doesn't touch →
+      # it still succeeds, and not because a timed-out step was swallowed.
       assert {:ok, _path} = GitMirror.ensure_mirror("acme/app", url)
     end
   end
