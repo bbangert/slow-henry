@@ -230,6 +230,29 @@ defmodule RetrievalNode.Ingest.GitMirrorTest do
       assert {:ok, _} = GitMirror.head_sha("acme/app", "refs/heads/" <> old)
     end
 
+    test "a default branch outside safe_ref/1's alphabet is still followed", %{url: url} do
+      # Legal git branch names that the MCP-facing ref allowlist rejects (leading
+      # underscore, `+`): the remote's default must be followed whatever git
+      # itself accepts, or the prune leaves HEAD dangling.
+      src = src_of(url)
+
+      for branch <- ["_main", "rel+1"] do
+        git!(src, ["branch", "-m", branch])
+        assert {:ok, _} = GitMirror.ensure_mirror("acme/app", url)
+        assert mirror_head("acme/app") == "refs/heads/" <> branch
+        assert {:ok, _sha} = GitMirror.head_sha("acme/app")
+      end
+    end
+
+    test "a detached mirror HEAD is repointed at the default branch", %{url: url, sha2: sha2} do
+      {:ok, path} = GitMirror.mirror_path("acme/app")
+      default = mirror_head("acme/app")
+      git!(path, ["update-ref", "--no-deref", "HEAD", sha2])
+
+      assert {:ok, _} = GitMirror.ensure_mirror("acme/app", url)
+      assert mirror_head("acme/app") == default
+    end
+
     test "an unchanged default branch leaves HEAD untouched", %{url: url, sha2: sha2} do
       before = mirror_head("acme/app")
       assert {:ok, _} = GitMirror.ensure_mirror("acme/app", url)
@@ -500,8 +523,9 @@ defmodule RetrievalNode.Ingest.GitMirrorTest do
       assert {:error, :git_timeout} = GitMirror.show("acme/app", "app.py")
       assert {:error, :git_timeout} = GitMirror.grep("acme/app", "hello")
 
-      # fetch (via ensure_mirror on the existing mirror) uses network_timeout, which
-      # the 1ms default doesn't touch → it still succeeds.
+      # ensure_mirror on the existing mirror (the fetch and every HEAD-following
+      # step after it) uses network_timeout, which the 0ms default doesn't touch →
+      # it still succeeds, and not because a timed-out step was swallowed.
       assert {:ok, _path} = GitMirror.ensure_mirror("acme/app", url)
     end
   end
