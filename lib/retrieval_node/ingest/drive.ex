@@ -5,9 +5,14 @@ defmodule RetrievalNode.Ingest.Drive do
   are exported as `text/markdown`; removed/unshared files are surfaced as deletions
   so their chunks can be pruned.
 
-  Config: `config :retrieval_node, :drive, access_token:`. Req options are built
+  Auth: an access token refreshed by `Google.OAuth` when its client and refresh
+  token are all configured (retried once after a 401), else the static
+  `config :retrieval_node, :drive, access_token:` (`DRIVE_ACCESS_TOKEN`), else
+  `{:error, {:not_configured, vars}}` without any request. Req options are built
   from `req_options/0`, which tests override (via `Req.Test`) to avoid real HTTP.
   """
+
+  alias RetrievalNode.Google.OAuth
 
   @type doc :: %{doc_id: String.t(), name: String.t(), text: String.t()}
   @type changes :: %{changed: [doc], removed: [String.t()], cursor: String.t() | nil}
@@ -23,7 +28,7 @@ defmodule RetrievalNode.Ingest.Drive do
   @spec fetch_changes(String.t() | nil) ::
           {:ok, changes} | {:snooze, pos_integer()} | {:error, term()}
   def fetch_changes(nil) do
-    case Req.get(req(), url: "/drive/v3/changes/startPageToken") do
+    case get(url: "/drive/v3/changes/startPageToken") do
       {:ok, %{status: 200, body: %{"startPageToken" => token}}} ->
         {:ok, %{changed: [], removed: [], cursor: token}}
 
@@ -44,7 +49,7 @@ defmodule RetrievalNode.Ingest.Drive do
       fields: "newStartPageToken,changes(fileId,removed,file(id,name,mimeType))"
     ]
 
-    case Req.get(req(), url: "/drive/v3/changes", params: params) do
+    case get(url: "/drive/v3/changes", params: params) do
       {:ok, %{status: 200, body: body}} -> {:ok, parse_changes(body)}
       {:ok, %{status: 429} = resp} -> {:snooze, retry_after(resp)}
       {:ok, %{status: status, body: body}} -> {:error, {:drive_http, status, truncate(body)}}
@@ -70,7 +75,7 @@ defmodule RetrievalNode.Ingest.Drive do
   @doc "Export a Google Doc as markdown text."
   @spec export_doc(String.t()) :: {:ok, String.t()} | {:error, term()}
   def export_doc(file_id) do
-    case Req.get(req(),
+    case get(
            # Encode the id as a single path segment — it comes from a Drive API
            # response, so don't let it inject extra path/query structure.
            url: "/drive/v3/files/#{URI.encode(file_id, &URI.char_unreserved?/1)}/export",
@@ -108,12 +113,44 @@ defmodule RetrievalNode.Ingest.Drive do
   # API error without spilling a full (potentially sensitive) payload into storage.
   defp truncate(body), do: body |> inspect(limit: 5, printable_limit: 200) |> String.slice(0, 200)
 
-  defp req do
-    cfg = Application.get_env(:retrieval_node, :drive, [])
+  defp get(options) do
+    with {:ok, mode, token} <- auth() do
+      case Req.get(req(token), options) do
+        {:ok, %{status: 401}} when mode == :oauth -> retry_with_new_token(options)
+        result -> result
+      end
+    end
+  end
+
+  defp retry_with_new_token(options) do
+    OAuth.invalidate()
+
+    with {:ok, token} <- OAuth.access_token() do
+      Req.get(req(token), options)
+    end
+  end
+
+  defp auth do
+    case {OAuth.missing_vars(), config()[:access_token]} do
+      {[], _} ->
+        with {:ok, token} <- OAuth.access_token(), do: {:ok, :oauth, token}
+
+      {vars, static} when static in [nil, ""] ->
+        {:error, {:not_configured, vars}}
+
+      {_, static} ->
+        {:ok, :static, static}
+    end
+  end
+
+  defp config, do: Application.get_env(:retrieval_node, :drive, [])
+
+  defp req(token) do
+    cfg = config()
 
     [
       base_url: cfg[:base_url] || "https://www.googleapis.com",
-      auth: {:bearer, cfg[:access_token] || ""},
+      auth: {:bearer, token},
       # We handle 429 ourselves ({:snooze, _}); disable Req's own retry.
       retry: false,
       # Real requests share the app-wide Finch pool started in the supervision

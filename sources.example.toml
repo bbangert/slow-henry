@@ -1,9 +1,12 @@
-# Git repos indexed by Slow Henry.
+# Git repos, Jira projects and Drive folders indexed by Slow Henry.
 # Copy to sources.toml (git-ignored) and apply with `mix rn.sources`
 # (--dry-run to preview). SOURCES_FILE=path points at another file.
 #
 # Removing an entry deactivates the source (its chunks stay searchable);
 # `active = false` does the same while keeping it listed here.
+# Jira and Drive sources are only touched while the file has at least one table
+# of that type (so ones registered by `mix rn.seed` survive a git-only file).
+# To stop the last one, keep its table with `active = false`.
 # `name` sets the mirror slug + MCP `repo` filter when the source is created;
 # a later rename only changes the display name (the original slug is kept).
 # Format and rules: RetrievalNode.SourcesFile.
@@ -17,3 +20,15 @@ name = "old-repo"
 url = "https://github.com/my-org/old-repo.git"
 active = false
 
+
+# Resolved issues of a Jira project. Needs JIRA_BASE_URL, JIRA_EMAIL and
+# JIRA_API_TOKEN in the server's environment.
+# [[jira]]
+# project = "ENG"
+
+# Google Docs. Needs GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and
+# GOOGLE_REFRESH_TOKEN. The folder id does NOT restrict what is synced: every
+# Doc the account sees change is indexed, so declare only one.
+# [[drive]]
+# folder = "root"
+# name = "handbook"

@@ -38,6 +38,13 @@ services:
       PHX_HOST: ${PHX_HOST:-localhost}
       # Embed through an external llama-server instead of in-process:
       # EMBEDDING_ENDPOINT: http://llama-server:8089
+      # Jira and Drive sources (see sources.toml and README.md):
+      # JIRA_BASE_URL: https://you.atlassian.net
+      # JIRA_EMAIL: you@example.com
+      # JIRA_API_TOKEN: ${JIRA_API_TOKEN}
+      # GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
+      # GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
+      # GOOGLE_REFRESH_TOKEN: ${GOOGLE_REFRESH_TOKEN}
     ports:
       # The app has no authentication: widen this only on a network you trust.
       - "127.0.0.1:4000:4000"

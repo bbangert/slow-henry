@@ -1,0 +1,197 @@
+defmodule RetrievalNode.Ingest.CredentialsTest do
+  # Rewrites the :jira/:drive/:google application env and credential variables.
+  use RetrievalNode.DataCase, async: false
+  use Oban.Testing, repo: RetrievalNode.Repo
+
+  import ExUnit.CaptureLog
+
+  alias RetrievalNode.Google.OAuth
+  alias RetrievalNode.Ingest.Drive
+  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync}
+  alias RetrievalNode.Repo
+  alias RetrievalNode.Retrieval.{Source, SyncState}
+
+  @google [client_id: "cid", client_secret: "csecret", refresh_token: "rtok"]
+  @env_keys [:jira, :drive, :google, :drive_req_options, :google_req_options]
+
+  setup do
+    previous = Enum.map(@env_keys, &{&1, Application.fetch_env(:retrieval_node, &1)})
+
+    on_exit(fn ->
+      Enum.each(previous, fn
+        {key, {:ok, value}} -> Application.put_env(:retrieval_node, key, value)
+        {key, :error} -> Application.delete_env(:retrieval_node, key)
+      end)
+
+      OAuth.invalidate()
+    end)
+  end
+
+  describe "a sync without credentials" do
+    test "is cancelled, names the variables and does not look synced" do
+      Application.delete_env(:retrieval_node, :jira)
+      Application.delete_env(:retrieval_node, :drive)
+      Application.delete_env(:retrieval_node, :google)
+
+      for {worker, type, identifier, var} <- [
+            {JiraSync, :jira_project, "ENG", "JIRA_API_TOKEN"},
+            {DriveSync, :drive_folder, "root", "GOOGLE_REFRESH_TOKEN"}
+          ] do
+        source =
+          Repo.insert!(%Source{source_type: type, name: identifier, identifier: identifier})
+
+        log =
+          capture_log(fn ->
+            assert {:cancel, {:not_configured, vars}} =
+                     perform_job(worker, %{"source_id" => source.id})
+
+            assert var in vars
+          end)
+
+        assert log =~ var
+        assert %{last_synced_at: nil} = Repo.get_by!(SyncState, source_id: source.id)
+      end
+    end
+  end
+
+  describe "Drive auth with a refresh token" do
+    setup do
+      Application.put_env(:retrieval_node, :google, @google)
+      Application.put_env(:retrieval_node, :google_req_options, plug: {Req.Test, __MODULE__})
+      Application.put_env(:retrieval_node, :drive_req_options, plug: {Req.Test, __MODULE__})
+      OAuth.invalidate()
+    end
+
+    # The token endpoint hands out tok-1, tok-2, ...; Drive accepts `valid` only.
+    defp stub_google(valid) do
+      test = self()
+      counter = :counters.new(1, [])
+
+      Req.Test.stub(__MODULE__, fn
+        %{request_path: "/token"} = conn ->
+          :counters.add(counter, 1, 1)
+          token = "tok-#{:counters.get(counter, 1)}"
+          Req.Test.json(conn, %{"access_token" => token, "expires_in" => 3600})
+
+        conn ->
+          ["Bearer " <> token] = Plug.Conn.get_req_header(conn, "authorization")
+          send(test, {:drive_request, token})
+
+          if token == valid,
+            do: Req.Test.json(conn, %{"startPageToken" => "page-1"}),
+            else: Plug.Conn.send_resp(conn, 401, "expired")
+      end)
+
+      allow_owner()
+    end
+
+    # The token owner isn't started by the test, so it needs the stubs shared.
+    defp allow_owner, do: :ok = Req.Test.allow(__MODULE__, self(), Process.whereis(OAuth))
+
+    test "wins over the static token and retries once with a new one after a 401" do
+      stub_google("tok-2")
+
+      assert {:ok, %{cursor: "page-1"}} = Drive.fetch_changes(nil)
+      assert_received {:drive_request, "tok-1"}
+      assert_received {:drive_request, "tok-2"}
+      refute_received {:drive_request, _}
+    end
+
+    test "gives up after that one retry" do
+      stub_google("never")
+
+      assert {:error, {:drive_http, 401, _}} = Drive.fetch_changes(nil)
+      assert_received {:drive_request, "tok-1"}
+      assert_received {:drive_request, "tok-2"}
+      refute_received {:drive_request, _}
+    end
+
+    test "a refused refresh token fails the call without reaching Drive" do
+      Req.Test.stub(__MODULE__, fn %{request_path: "/token"} = conn ->
+        conn |> Plug.Conn.put_status(400) |> Req.Test.json(%{"error" => "invalid_grant"})
+      end)
+
+      allow_owner()
+
+      assert {:error, {:google_oauth, 400, "invalid_grant"}} = Drive.fetch_changes(nil)
+    end
+
+    test "an incomplete client falls back to the static token, which is not retried" do
+      Application.put_env(:retrieval_node, :google, client_id: "cid")
+      stub_google("never")
+
+      assert {:error, {:drive_http, 401, _}} = Drive.fetch_changes(nil)
+      assert_received {:drive_request, "test-token"}
+      refute_received {:drive_request, _}
+    end
+  end
+
+  describe "config/runtime.exs" do
+    @vars ~w(JIRA_BASE_URL JIRA_EMAIL JIRA_API_TOKEN GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET
+             GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN)
+
+    setup do
+      previous = Map.new(@vars, &{&1, System.get_env(&1)})
+      on_exit(fn -> restore_env(previous) end)
+    end
+
+    # nil unsets the variable.
+    defp restore_env(vars) do
+      Enum.each(vars, fn
+        {name, nil} -> System.delete_env(name)
+        {name, value} -> System.put_env(name, value)
+      end)
+    end
+
+    defp runtime_config(value_for) do
+      restore_env(Map.new(@vars, &{&1, value_for.(&1)}))
+
+      "config/runtime.exs"
+      |> Config.Reader.read!(env: :dev)
+      |> Keyword.get(:retrieval_node, [])
+      |> Keyword.take([:jira, :google, :drive])
+    end
+
+    test "blank variables behave like unset ones" do
+      for blank <- [nil, "", "  "] do
+        assert runtime_config(fn _ -> blank end) == []
+      end
+    end
+
+    test "maps every variable" do
+      config = runtime_config(& &1)
+
+      assert config[:jira] == [
+               base_url: "JIRA_BASE_URL",
+               email: "JIRA_EMAIL",
+               api_token: "JIRA_API_TOKEN"
+             ]
+
+      assert config[:google] == [
+               client_id: "GOOGLE_CLIENT_ID",
+               client_secret: "GOOGLE_CLIENT_SECRET",
+               refresh_token: "GOOGLE_REFRESH_TOKEN"
+             ]
+
+      assert config[:drive] == [access_token: "DRIVE_ACCESS_TOKEN"]
+    end
+
+    # A partial setup keeps what was given, so the refused sync names only the
+    # variables that are really missing.
+    test "one missing variable drops only its own key" do
+      groups = [
+        jira: [base_url: "JIRA_BASE_URL", email: "JIRA_EMAIL", api_token: "JIRA_API_TOKEN"],
+        google: [
+          client_id: "GOOGLE_CLIENT_ID",
+          client_secret: "GOOGLE_CLIENT_SECRET",
+          refresh_token: "GOOGLE_REFRESH_TOKEN"
+        ]
+      ]
+
+      for {group, pairs} <- groups, {key, missing} <- pairs do
+        config = runtime_config(&if(&1 == missing, do: "", else: &1))
+        assert config[group] == Keyword.delete(pairs, key)
+      end
+    end
+  end
+end

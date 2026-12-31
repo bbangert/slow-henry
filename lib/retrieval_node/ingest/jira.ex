@@ -4,23 +4,36 @@ defmodule RetrievalNode.Ingest.Jira do
   `resolutiondate` watermark so each sync only fetches issues resolved since the
   last run (resolved/closed only — open issues churn and aren't worth indexing).
 
-  Config: `config :retrieval_node, :jira, base_url:, email:, api_token:`. The Req
+  Config: `config :retrieval_node, :jira, base_url:, email:, api_token:` (from
+  `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`). The Req
   request is built from `req_options/0`, which tests override (via `Req.Test`) to
   avoid real HTTP.
   """
 
   @resolved_statuses ~s("Resolved", "Closed", "Done")
 
+  @vars [base_url: "JIRA_BASE_URL", email: "JIRA_EMAIL", api_token: "JIRA_API_TOKEN"]
+
   @type issue :: %{key: String.t(), text: String.t(), resolutiondate: String.t() | nil}
 
   @doc """
   Fetch issues in `project_key` resolved at/after `watermark` (an ISO-8601 date or
   nil for a full backfill). Returns `{:ok, issues}`, `{:snooze, seconds}` on a 429
-  (rate limit), or `{:error, reason}`.
+  (rate limit), or `{:error, reason}` — `{:not_configured, vars}`, without any
+  request, when credentials are missing.
   """
   @spec fetch_resolved(String.t(), String.t() | nil) ::
           {:ok, [issue]} | {:snooze, pos_integer()} | {:error, term()}
   def fetch_resolved(project_key, watermark) do
+    config = Application.get_env(:retrieval_node, :jira, [])
+
+    case for({key, var} <- @vars, config[key] in [nil, ""], do: var) do
+      [] -> search(config, project_key, watermark)
+      vars -> {:error, {:not_configured, vars}}
+    end
+  end
+
+  defp search(config, project_key, watermark) do
     jql = build_jql(project_key, watermark)
 
     params = [
@@ -29,7 +42,7 @@ defmodule RetrievalNode.Ingest.Jira do
       maxResults: 50
     ]
 
-    case Req.get(req(), url: "/rest/api/3/search", params: params) do
+    case Req.get(req(config), url: "/rest/api/3/search", params: params) do
       {:ok, %{status: 200, body: body}} -> {:ok, parse_issues(body)}
       {:ok, %{status: 429} = resp} -> {:snooze, retry_after(resp)}
       {:ok, %{status: status, body: body}} -> {:error, {:jira_http, status, truncate(body)}}
@@ -101,11 +114,9 @@ defmodule RetrievalNode.Ingest.Jira do
   # API error without spilling a full (potentially sensitive) payload into storage.
   defp truncate(body), do: body |> inspect(limit: 5, printable_limit: 200) |> String.slice(0, 200)
 
-  defp req do
-    cfg = Application.get_env(:retrieval_node, :jira, [])
-
+  defp req(cfg) do
     [
-      base_url: cfg[:base_url] || "https://example.atlassian.net",
+      base_url: cfg[:base_url],
       auth: {:basic, "#{cfg[:email]}:#{cfg[:api_token]}"},
       # We handle 429 ourselves ({:snooze, _}); disable Req's own retry so it
       # doesn't block for ~a minute backing off before returning.

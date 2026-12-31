@@ -54,6 +54,15 @@ config :retrieval_node, :source_owner_notify, false
 # documents the intent independently of that second gate.
 config :retrieval_node, :ingest_resume_on_boot, false
 
+# Placeholder credentials so the Jira/Drive clients issue requests (all of which
+# tests answer with Req.Test). Google OAuth is left unconfigured.
+config :retrieval_node, :jira,
+  base_url: "https://jira.test",
+  email: "test@example.com",
+  api_token: "test-token"
+
+config :retrieval_node, :drive, access_token: "test-token"
+
 # Model-free embedding so the ingest pipeline (Ingest.FileIngest) is testable
 # without downloading nomic-embed-text or compiling EXLA.
 config :retrieval_node, embedding_impl: RetrievalNode.Embedding.StubImpl

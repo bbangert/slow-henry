@@ -34,6 +34,39 @@ if config_env() != :test and embedding_endpoint not in [nil, ""] do
     endpoint: embedding_endpoint
 end
 
+# Jira and Google Drive credentials (see RetrievalNode.Ingest.Jira/Drive). A blank
+# variable counts as unset.
+if config_env() != :test do
+  env = fn name ->
+    value = System.get_env(name, "")
+    if String.trim(value) != "", do: value
+  end
+
+  # Partial settings are kept, so a sync refused for missing credentials names
+  # exactly the variables that are still missing.
+  present = fn pairs ->
+    for {key, name} <- pairs, value = env.(name), do: {key, value}
+  end
+
+  jira =
+    present.(base_url: "JIRA_BASE_URL", email: "JIRA_EMAIL", api_token: "JIRA_API_TOKEN")
+
+  if jira != [], do: config(:retrieval_node, :jira, jira)
+
+  google =
+    present.(
+      client_id: "GOOGLE_CLIENT_ID",
+      client_secret: "GOOGLE_CLIENT_SECRET",
+      refresh_token: "GOOGLE_REFRESH_TOKEN"
+    )
+
+  if google != [], do: config(:retrieval_node, :google, google)
+
+  # Static fallback; the refresh token above wins when complete.
+  if token = env.("DRIVE_ACCESS_TOKEN"),
+    do: config(:retrieval_node, :drive, access_token: token)
+end
+
 if config_env() == :prod do
   # DATABASE_URL, or the same libpq PG* variables dev uses (see .env.example).
   connection =

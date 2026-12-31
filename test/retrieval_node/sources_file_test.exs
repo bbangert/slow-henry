@@ -2,7 +2,7 @@ defmodule RetrievalNode.SourcesFileTest do
   use RetrievalNode.DataCase, async: true
   use Oban.Testing, repo: RetrievalNode.Repo
 
-  alias RetrievalNode.Ingest.Workers.RepoSync
+  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, RepoSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.Source
   alias RetrievalNode.SourcesFile
@@ -156,7 +156,7 @@ defmodule RetrievalNode.SourcesFileTest do
       refute_enqueued(worker: RepoSync)
     end
 
-    test "leaves non-git sources alone" do
+    test "leaves types the file never mentions alone" do
       jira =
         Repo.insert!(%Source{
           source_type: :jira_project,
@@ -166,6 +166,175 @@ defmodule RetrievalNode.SourcesFileTest do
 
       assert {:ok, []} = SourcesFile.apply([])
       assert %{active: true} = Repo.get!(Source, jira.id)
+    end
+  end
+
+  # One row per source type, so each rule below is checked against all three.
+  @types [
+    %{section: "git", type: :git_repo, worker: RepoSync, key: "url", a: @url_a, b: @url_b},
+    %{section: "jira", type: :jira_project, worker: JiraSync, key: "project", a: "ENG", b: "OPS"},
+    %{section: "drive", type: :drive_folder, worker: DriveSync, key: "folder", a: "f-1", b: "f_2"}
+  ]
+
+  defp table(%{section: "git", a: a}, id, extra),
+    do: git(if(id == a, do: "adr", else: "other"), id, extra)
+
+  defp table(t, id, extra), do: Map.put(extra, t.key, id)
+
+  defp entries!(t, tables) do
+    {:ok, entries} = SourcesFile.parse(%{t.section => tables})
+    entries
+  end
+
+  defp find(t, id), do: Repo.get_by(Source, source_type: t.type, identifier: id)
+
+  for t <- @types do
+    @t t
+
+    describe "[[#{t.section}]]" do
+      test "add, unchanged, deactivate, re-activate: a sync is queued only on add and return" do
+        t = @t
+        both = entries!(t, [table(t, t.a, %{}), table(t, t.b, %{})])
+        only_a = entries!(t, [table(t, t.a, %{})])
+
+        assert {:ok, [{:add, _}, {:add, _}]} = SourcesFile.apply(both)
+        %{id: a} = find(t, t.a)
+        %{id: b} = find(t, t.b)
+        assert_enqueued(worker: t.worker, args: %{"source_id" => a})
+        assert_enqueued(worker: t.worker, args: %{"source_id" => b})
+
+        assert {:ok, [{:unchanged, _}, {:unchanged, _}]} = SourcesFile.apply(both)
+
+        Repo.delete_all(Oban.Job)
+        assert {:ok, [{:unchanged, _}, {:deactivate, _}]} = SourcesFile.apply(only_a)
+        assert %{active: false} = find(t, t.b)
+        refute_enqueued(worker: t.worker)
+
+        assert {:ok, [{:unchanged, _}, {:update, _, _}]} = SourcesFile.apply(both)
+        assert %{active: true, id: ^b} = find(t, t.b)
+        assert_enqueued(worker: t.worker, args: %{"source_id" => b})
+        refute_enqueued(worker: t.worker, args: %{"source_id" => a})
+      end
+
+      test "`active = false` registers without syncing and deactivates a known source" do
+        t = @t
+        off = entries!(t, [table(t, t.a, %{"active" => false})])
+
+        assert {:ok, [{:add, _}]} = SourcesFile.apply(off)
+        assert %{active: false} = find(t, t.a)
+        refute_enqueued(worker: t.worker)
+
+        assert {:ok, _} = SourcesFile.apply(entries!(t, [table(t, t.a, %{})]))
+        assert {:ok, [{:update, _, _}]} = SourcesFile.apply(off)
+        assert %{active: false} = find(t, t.a)
+      end
+
+      test "rejects unknown keys, a non-boolean active, non-tables and duplicates" do
+        t = @t
+        parse = &SourcesFile.parse(%{t.section => &1})
+        prefix = "[[#{t.section}]] #1: "
+
+        assert parse.([table(t, t.a, %{"branch" => "x"})]) ==
+                 {:error, prefix <> "unknown key(s) branch"}
+
+        assert parse.([table(t, t.a, %{"active" => "no"})]) ==
+                 {:error, prefix <> "`active` must be true or false"}
+
+        for bad <- [%{}, "text"] do
+          assert {:error, message} = parse.([bad])
+          assert message =~ prefix
+          assert message =~ "required"
+        end
+
+        assert {:error, message} = parse.("text")
+        assert message =~ "must be an array of tables"
+
+        assert {:error, "duplicate " <> rest} = parse.([table(t, t.a, %{}), table(t, t.a, %{})])
+        assert rest =~ inspect(t.a) or rest =~ "name"
+      end
+    end
+  end
+
+  describe "which types the file manages" do
+    defp seed_all! do
+      for t <- @types,
+          do: Repo.insert!(%Source{source_type: t.type, name: "seed #{t.a}", identifier: t.a})
+    end
+
+    test "git always; jira and drive only when the file has a table of that type" do
+      for t <- @types do
+        Repo.delete_all(Source)
+        seed_all!()
+
+        assert {:ok, _} = SourcesFile.apply(entries!(t, [table(t, t.b, %{})]))
+
+        for other <- @types do
+          managed? = other.type in [:git_repo, t.type]
+          assert find(other, other.a).active == not managed?
+        end
+      end
+    end
+
+    test "an empty file only retires git sources" do
+      seed_all!()
+      assert {:ok, [{:deactivate, %{source_type: :git_repo}}]} = SourcesFile.apply([])
+    end
+  end
+
+  describe "jira and drive entries" do
+    test "default to the names rn.seed uses, so seeded sources are adopted" do
+      assert {:ok, [%{name: "Jira: ENG"}, %{name: "Drive: root"}]} =
+               SourcesFile.parse(%{
+                 "jira" => [%{"project" => "ENG"}],
+                 "drive" => [%{"folder" => "root"}]
+               })
+    end
+
+    test "a drive rename updates the name only, pinning no mirror slug" do
+      t = Enum.at(@types, 2)
+      assert {:ok, _} = SourcesFile.apply(entries!(t, [table(t, t.a, %{})]))
+
+      assert {:ok, [change]} =
+               SourcesFile.apply(entries!(t, [table(t, t.a, %{"name" => "handbook"})]))
+
+      assert SourcesFile.describe_change(change) == "~ handbook: name Drive: f-1 -> handbook"
+      assert %{name: "handbook", config: config} = find(t, t.a)
+      assert config == %{}
+    end
+
+    test "a git slug does not collide with a drive name" do
+      assert {:ok, _} =
+               SourcesFile.apply([
+                 %{source_type: :drive_folder, identifier: "f", name: "adr", active: true}
+               ])
+
+      assert {:ok, entries} =
+               SourcesFile.parse(%{
+                 "git" => [git("adr", @url_a)],
+                 "drive" => [%{"folder" => "f", "name" => "adr"}]
+               })
+
+      assert {:ok, _} = SourcesFile.plan(entries)
+    end
+
+    test "rejects malformed identifiers and names" do
+      for project <- ["eng", "E N", ~s|E" OR project = "X|, ""] do
+        assert {:error, "[[jira]] #1: invalid project key " <> _} =
+                 SourcesFile.parse(%{"jira" => [%{"project" => project}]})
+      end
+
+      for folder <- ["a/b", "", "../x"] do
+        assert {:error, "[[drive]] #1: invalid folder id " <> _} =
+                 SourcesFile.parse(%{"drive" => [%{"folder" => folder}]})
+      end
+
+      assert {:error, "[[drive]] #1: `name` must be a non-empty string"} =
+               SourcesFile.parse(%{"drive" => [%{"folder" => "f", "name" => " "}]})
+
+      assert {:error, "duplicate name \"x\""} =
+               SourcesFile.parse(%{
+                 "drive" => [%{"folder" => "a", "name" => "x"}, %{"folder" => "b", "name" => "x"}]
+               })
     end
   end
 
