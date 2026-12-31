@@ -62,7 +62,7 @@ defmodule RetrievalNode.Release do
   @spec reembed(String.t() | nil) :: :ok
   def reembed(source_name \\ nil) do
     start_admin_app()
-    source_name |> Reembed.request() |> Reembed.describe() |> IO.puts()
+    source_name |> Reembed.request!() |> IO.puts()
   end
 
   @doc "`mix rn.reembed --status` for a release."

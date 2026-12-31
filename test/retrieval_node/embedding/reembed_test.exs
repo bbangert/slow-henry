@@ -279,6 +279,65 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       assert mailbox() == []
     end
 
+    test "a switch of profile partway through starts the batches over" do
+      Application.put_env(:retrieval_node, :reembed_batch_size, 2)
+      source = source()
+      chunks = for n <- 1..3, do: chunk(source, "stale #{n}")
+      switch_profile()
+      Reembed.hand_over(source.id)
+
+      # One batch under the first profile, leaving a cursor behind.
+      [row] = mailbox()
+      assert {:ok, %{embedded: 2}} = Reembed.apply(row)
+
+      Application.put_env(:retrieval_node, :stub_embedding_profile, "test:third:384")
+      assert {:ok, %{failed: 0}} = SourceOwner.drain(source.id)
+
+      assert Enum.map(chunks, &reload(&1).embedding_profile) ==
+               List.duplicate("test:third:384", 3)
+
+      assert mailbox() == []
+    end
+
+    test "an owner stays, and a restart finds it, while a reembed row backs off" do
+      source = source(active: false)
+      stale = chunk(source, "stale")
+      switch_profile()
+      row = PendingChunks.insert_reembed(source, @other)
+      later = DateTime.add(DateTime.utc_now(), 3600)
+      :ok = PendingChunks.mark_failure(row, :boom, later)
+
+      refute PendingChunks.drainable?(source.id)
+      assert PendingChunks.pending_source_ids() == [source.id]
+
+      assert {:ok, %{applied: 0}} = SourceOwner.drain(source.id)
+      owner = SourceOwner.whereis(source.id)
+      send(owner, :timeout)
+      assert %{source_id: _} = :sys.get_state(owner)
+
+      # Once due, the next idle period picks it up.
+      Repo.update_all(PendingChunk, set: [retry_after: nil])
+      send(owner, :timeout)
+      wait_until(fn -> mailbox() == [] end)
+      assert_reembedded(stale)
+
+      ref = Process.monitor(owner)
+      send(owner, :timeout)
+      assert_receive {:DOWN, ^ref, :process, ^owner, :normal}
+    end
+
+    test "a row that was given up on holds neither an owner nor a restart" do
+      source = source()
+      row = PendingChunks.insert_reembed(source, @other)
+
+      Repo.update_all(where(PendingChunk, id: ^row.id),
+        set: [attempts: SourceOwner.max_file_attempts()]
+      )
+
+      refute PendingChunks.reembed_pending?(source.id)
+      assert PendingChunks.pending_source_ids() == []
+    end
+
     test "any other failure marks the row and keeps its place" do
       source = source()
       # FailingImpl reports the baseline, so this chunk is stale for it.
@@ -341,7 +400,8 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       source = source()
 
       assert Reembed.request("nope") == {:error, :unknown_source}
-      assert Reembed.request(source.name) == {:ok, :queued}
+      assert_raise ArgumentError, ~r/"nope"/, fn -> Reembed.request!("nope") end
+      assert Reembed.request!(source.name) =~ "Queued"
       assert_enqueued(worker: ReembedSync, args: %{source_name: source.name})
     end
 

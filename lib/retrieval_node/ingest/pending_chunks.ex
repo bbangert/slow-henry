@@ -175,14 +175,36 @@ defmodule RetrievalNode.Ingest.PendingChunks do
     })
   end
 
-  @doc "Moves a reembed row past a finished batch; its attempts start over."
-  @spec advance_reembed(PendingChunk.t(), Ecto.UUID.t()) :: :ok
-  def advance_reembed(%PendingChunk{status: "reembed"} = row, last_chunk_id) do
+  @doc """
+  Moves a reembed row past a finished batch; its attempts start over. The cursor
+  only means something for `profile`, the space the batch was embedded in, so
+  both are written together.
+  """
+  @spec advance_reembed(PendingChunk.t(), Ecto.UUID.t(), String.t()) :: :ok
+  def advance_reembed(%PendingChunk{status: "reembed"} = row, last_chunk_id, profile) do
     Repo.update_all(by_ids([row.id]),
-      set: [metadata: %{"after" => last_chunk_id}, attempts: 0, updated_at: DateTime.utc_now()]
+      set: [
+        content_hash: profile,
+        metadata: %{"after" => last_chunk_id},
+        attempts: 0,
+        updated_at: DateTime.utc_now()
+      ]
     )
 
     :ok
+  end
+
+  @doc """
+  Whether `source_id` has a reembed row still to be finished, including one that
+  is backing off and so not yet `drainable?/1`.
+  """
+  @spec reembed_pending?(binary()) :: boolean()
+  def reembed_pending?(source_id) do
+    from(p in PendingChunk,
+      where: p.source_id == ^source_id and p.status == "reembed",
+      where: p.attempts < ^SourceOwner.max_file_attempts()
+    )
+    |> Repo.exists?()
   end
 
   @doc "Fetch one staging row by id (raises if missing)."
@@ -290,9 +312,11 @@ defmodule RetrievalNode.Ingest.PendingChunks do
   end
 
   @doc """
-  Distinct `source_id`s with at least one drainable row — `Ingest.ResumeCoordinator`'s
-  boot-time query, so a restart drains every source that still has staged work
-  (bounded concurrency) rather than waiting for that source's next discovery run.
+  Distinct `source_id`s with at least one drainable row, or a reembed row that
+  is backing off — `Ingest.ResumeCoordinator`'s boot-time query, so a restart
+  drains every source that still has staged work (bounded concurrency) rather
+  than waiting for that source's next discovery run, which a reembed row's
+  source may not have.
   """
   @spec pending_source_ids() :: [binary()]
   def pending_source_ids do
@@ -301,7 +325,9 @@ defmodule RetrievalNode.Ingest.PendingChunks do
     from(p in PendingChunk,
       where: p.status in @drainable_statuses,
       where: p.attempts < ^max_attempts,
-      where: is_nil(p.retry_after) or p.retry_after <= ^DateTime.utc_now(),
+      where:
+        p.status == "reembed" or is_nil(p.retry_after) or
+          p.retry_after <= ^DateTime.utc_now(),
       distinct: true,
       select: p.source_id
     )

@@ -35,7 +35,7 @@ defmodule Mix.Tasks.Rn.Reembed do
         if opts[:status] do
           Mix.shell().info(Reembed.status_report())
         else
-          Mix.shell().info(Reembed.describe(Reembed.request(opts[:source])))
+          Mix.shell().info(Reembed.request!(opts[:source]))
         end
 
         System.halt(0)

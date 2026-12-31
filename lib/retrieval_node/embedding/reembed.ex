@@ -57,6 +57,27 @@ defmodule RetrievalNode.Embedding.Reembed do
     end
   end
 
+  @doc """
+  `request/1` for an operator command: the message to print, or a raise so the
+  command exits with a failure when nothing was queued.
+  """
+  @spec request!(String.t() | nil) :: String.t()
+  def request!(source_name \\ nil) do
+    case request(source_name) do
+      {:ok, :queued} ->
+        "Queued. The node running ingest does the work; watch it with the status command."
+
+      {:ok, :already_queued} ->
+        "A re-embed request like this is already queued."
+
+      {:error, :unknown_source} ->
+        raise ArgumentError, "no source is named #{inspect(source_name)}"
+
+      {:error, reason} ->
+        raise "could not queue the re-embed: #{inspect(reason)}"
+    end
+  end
+
   @doc "Ids of the sources (all, or those named `source_name`) with stale chunks."
   @spec stale_source_ids(String.t() | nil) :: [Ecto.UUID.t()]
   def stale_source_ids(source_name \\ nil) do
@@ -113,7 +134,7 @@ defmodule RetrievalNode.Embedding.Reembed do
   @doc """
   One batch of a `"reembed"` mailbox row: re-embeds the source's next stale
   chunks, then moves the row's cursor past them, or deletes the row after the
-  last batch. Called only by the source's `SourceOwner`, which is what makes it
+  last batch. A cursor made under another profile is ignored. Called only by the source's `SourceOwner`, which is what makes it
   safe to write back by id.
 
   A chunk the backend rejects stays stale and is skipped. Any other failure
@@ -129,7 +150,7 @@ defmodule RetrievalNode.Embedding.Reembed do
       Chunk
       |> where(source_id: ^row.source_id)
       |> Chunk.stale(profile)
-      |> past(row.metadata["after"])
+      |> past(cursor(row, profile))
       |> order_by([c], c.id)
       |> limit(^size)
       |> select([c], struct(c, [:id, :context_breadcrumb, :content, :metadata]))
@@ -143,13 +164,18 @@ defmodule RetrievalNode.Embedding.Reembed do
 
         if length(chunks) < size,
           do: PendingChunks.delete_by_ids([row.id]),
-          else: PendingChunks.advance_reembed(row, List.last(chunks).id)
+          else: PendingChunks.advance_reembed(row, List.last(chunks).id, profile)
 
         :ok
       end)
 
     {:ok, %{action: :reembedded, embedded: length(embedded)}}
   end
+
+  # The row's content_hash is the profile its cursor was made under. After a
+  # switch, the chunks behind it are stale again.
+  defp cursor(%{content_hash: profile, metadata: metadata}, profile), do: metadata["after"]
+  defp cursor(_row, _profile), do: nil
 
   defp past(query, nil), do: query
   defp past(query, id), do: where(query, [c], c.id > ^id)
@@ -242,13 +268,4 @@ defmodule RetrievalNode.Embedding.Reembed do
       counts -> Enum.map_join(counts, "\n", fn {name, count} -> "  #{name}: #{count}" end)
     end
   end
-
-  @doc "What a `request/1` result means, for the operator."
-  @spec describe({:ok, :queued | :already_queued} | {:error, term()}) :: String.t()
-  def describe({:ok, :queued}),
-    do: "Queued. The node running ingest does the work; watch it with the status command."
-
-  def describe({:ok, :already_queued}), do: "A re-embed request like this is already queued."
-  def describe({:error, :unknown_source}), do: "No source has that name."
-  def describe({:error, reason}), do: "Could not queue the re-embed: #{inspect(reason)}"
 end
