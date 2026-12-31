@@ -46,7 +46,7 @@ defmodule Mix.Tasks.Rn.Sources do
       "#{path}: #{length(entries)} source(s)#{if opts[:dry_run], do: " (dry run)"}"
     )
 
-    Enum.each(changes, &Mix.shell().info(describe(&1)))
+    Enum.each(changes, &Mix.shell().info(SourcesFile.describe_change(&1)))
 
     System.halt(0)
   end
@@ -68,32 +68,4 @@ defmodule Mix.Tasks.Rn.Sources do
 
   defp format_invalid({switch, nil}), do: switch
   defp format_invalid({switch, value}), do: "#{switch}=#{value}"
-
-  defp describe({:add, e}),
-    do: "+ #{e.name} (#{e.identifier})#{if e.active, do: ", first sync", else: ", inactive"}"
-
-  defp describe({:update, s, e}) do
-    diffs =
-      [
-        s.name != e.name && rename(s, e),
-        s.active != e.active && "active #{s.active} -> #{e.active}",
-        (e.active and not s.active) && sync_note(s)
-      ]
-      |> Enum.filter(& &1)
-
-    "~ #{e.name}: #{Enum.join(diffs, ", ")}"
-  end
-
-  defp describe({:deactivate, s}), do: "- #{s.name}: not in file, deactivated (chunks kept)"
-  defp describe({:unchanged, s}), do: "= #{s.name}"
-
-  defp sync_note(%{policy: :allow}), do: "sync"
-  defp sync_note(%{policy: policy}), do: "not synced (policy #{policy})"
-
-  defp rename(s, e) do
-    case SourcesFile.pinned_slug(s, e) do
-      nil -> "name #{s.name} -> #{e.name}"
-      slug -> "name #{s.name} -> #{e.name} (slug #{inspect(slug)} kept)"
-    end
-  end
 end

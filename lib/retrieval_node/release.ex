@@ -1,6 +1,6 @@
 defmodule RetrievalNode.Release do
   @moduledoc """
-  Release tasks for running Ecto migrations without Mix.
+  Release tasks (migrations, applying `sources.toml`) that run without Mix.
 
   Mix isn't available in a `mix release` build, so this is the entrypoint
   ops invokes from the release script instead of `mix ecto.migrate`:
@@ -8,8 +8,11 @@ defmodule RetrievalNode.Release do
       bin/retrieval_node eval "RetrievalNode.Release.migrate()"
 
   See `scripts/deploy.sh` (runs this between the symlink switch and
-  `systemctl restart`) and `deploy/README.md`.
+  `systemctl restart`), `rel/overlays/bin/docker-entrypoint` (container boot)
+  and `deploy/README.md`.
   """
+
+  alias RetrievalNode.SourcesFile
 
   @app :retrieval_node
 
@@ -29,6 +32,65 @@ defmodule RetrievalNode.Release do
     load_app()
     {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :down, to: version))
     :ok
+  end
+
+  @doc """
+  `mix rn.sources` for a release: boots the app without queues, models or an
+  HTTP listener, then aligns the `sources` table with the file at `path`.
+
+      bin/retrieval_node eval "RetrievalNode.Release.apply_sources()"
+
+  Raises on any error. Meant for a short-lived `eval` VM only: it overrides
+  application env before starting the app.
+  """
+  @spec apply_sources(Path.t()) :: :ok
+  def apply_sources(path \\ SourcesFile.default_path()) do
+    load_app()
+    disable_background_work()
+    disable_server()
+    {:ok, _} = Application.ensure_all_started(@app)
+    sync_sources(path)
+  end
+
+  @doc """
+  The part of `apply_sources/1` after boot: load, apply, print one line per
+  change. Requires a running Repo and Oban.
+  """
+  @spec sync_sources(Path.t()) :: :ok
+  def sync_sources(path) do
+    with {:ok, entries} <- SourcesFile.load(path),
+         {:ok, changes} <- SourcesFile.apply(entries) do
+      IO.puts("#{path}: #{length(entries)} source(s)")
+      Enum.each(changes, &IO.puts(SourcesFile.describe_change(&1)))
+    else
+      {:error, msg} when is_binary(msg) -> raise "could not apply #{path}: #{msg}"
+      {:error, reason} -> raise "could not apply #{path}: #{inspect(reason)}"
+    end
+  end
+
+  # For short-lived admin VMs (also `Mix.Tasks.Rn.Seed.boot/0`): no model load,
+  # and an Oban that can insert jobs but never claims one — a job claimed here
+  # would die with the VM, e.g. leaving a half-cloned mirror.
+  @doc false
+  @spec disable_background_work() :: :ok
+  def disable_background_work do
+    Application.put_env(@app, :embedding_serving_start, false)
+    Application.put_env(@app, :reranking_serving_start, false)
+
+    oban_config = Application.get_env(@app, Oban, [])
+    Application.put_env(@app, Oban, Keyword.merge(oban_config, queues: [], plugins: []))
+  end
+
+  # PHX_SERVER (set in the container image) would otherwise make the admin VM
+  # bind the port the real server needs.
+  defp disable_server do
+    endpoint = Application.get_env(@app, RetrievalNodeWeb.Endpoint, [])
+
+    Application.put_env(
+      @app,
+      RetrievalNodeWeb.Endpoint,
+      Keyword.put(endpoint, :server, false)
+    )
   end
 
   defp repos do

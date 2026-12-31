@@ -1,0 +1,211 @@
+name: Release
+
+# Tag pushes publish the image. The other triggers only build and smoke-test it,
+# so a Dockerfile change is proven before a tag depends on it.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - "rel/**"
+      - "config/**"
+      - mix.exs
+      - mix.lock
+      - "assets/**"
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Superseded PR builds are cancelled; a publish is never interrupted.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/bbangert/slow-henry
+  PUBLISH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+
+jobs:
+  version:
+    name: Tag matches mix.exs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # Fails before any build: an image must not claim a version the app denies.
+      - if: env.PUBLISH == 'true'
+        run: |
+          mix_version="$(sed -n 's/^ *version: "\([^"]*\)",$/\1/p' mix.exs)"
+          if [ "${GITHUB_REF_NAME#v}" != "$mix_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match mix.exs version '$mix_version'"
+            exit 1
+          fi
+
+  build:
+    name: Build · ${{ matrix.arch }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        # Native runners: EXLA and the NIFs are too slow (or break) under QEMU.
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: slow-henry:smoke
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-${{ matrix.arch }},mode=max
+
+      # No SECRET_KEY_BASE, so the entrypoint's generated one is exercised, and
+      # no EMBEDDING_ENDPOINT, so EXLA really loads both models on this arch.
+      - name: Smoke test
+        run: |
+          docker network create smoke
+          docker run -d --name db --network smoke \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=retrieval_node \
+            pgvector/pgvector:pg18
+          # Over TCP: the init-time server only listens on the socket.
+          timeout 120 sh -c 'until docker exec db pg_isready -h 127.0.0.1 -U postgres -d retrieval_node; do sleep 2; done'
+
+          printf '[[git]]\nname = "hello-world"\nurl = "https://github.com/octocat/Hello-World.git"\n' > "$RUNNER_TEMP/sources.toml"
+          chmod 644 "$RUNNER_TEMP/sources.toml"
+          docker run -d --name app --network smoke -p 4000:4000 \
+            -e DATABASE_URL=ecto://postgres:postgres@db/retrieval_node \
+            -v "$RUNNER_TEMP/sources.toml:/config/sources.toml:ro" \
+            slow-henry:smoke
+
+          # The port opens only after both models are downloaded and compiled.
+          deadline=$((SECONDS + 1500))
+          until curl -fsS -m 10 -o health.json http://127.0.0.1:4000/healthz; do
+            if [ "$(docker inspect -f '{{.State.Running}}' app)" != true ]; then
+              echo "::error::the app container exited"; exit 1
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::/healthz not ready in time"
+              curl -sS -m 10 http://127.0.0.1:4000/healthz || true
+              exit 1
+            fi
+            sleep 10
+          done
+          cat health.json; echo
+          # "skipped" passes readiness, so require these to have really run.
+          jq -e '.checks | [.db, .grammar_cache, .nx_backend] | all(.status == "ok")' health.json
+
+          test "$(docker exec app awk '/^Uid:/ {print $2}' /proc/1/status)" = 10001
+          test "$(docker exec db psql -U postgres -d retrieval_node -Atc 'select count(*) > 0 from schema_migrations')" = t
+          test "$(docker exec db psql -U postgres -d retrieval_node -Atc "select name from sources")" = hello-world
+          # Every executable the app shells out to. `env` bypasses the shell's
+          # kill builtin, which the BEAM cannot use.
+          docker exec app gitleaks version
+          docker exec app git --version
+          docker exec app env kill -0 1
+
+      - name: Container logs
+        if: failure()
+        run: |
+          docker logs app || true
+          docker logs db || true
+
+      # Same builder and cache as above, so this only exports and uploads.
+      - name: Push by digest
+        id: push
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Tags appear only once both architectures have passed.
+  merge:
+    name: Publish multi-arch manifest
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          # Pre-release tags get only their own version, not X.Y or latest.
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          flavor: latest=auto
+      - name: Create and push the manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          args=()
+          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+          {
+            echo "Published \`$IMAGE:$VERSION\`"
+            echo
+            printf -- '- %s\n' "${tags[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"

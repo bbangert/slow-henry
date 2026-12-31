@@ -49,6 +49,13 @@ mix test           # run the suite
 > `postStartCommand` restarts it on later boots). If the DB is ever unreachable:
 > `sudo pg_ctlcluster 18 main start`.
 
+## Running it
+
+A multi-arch container image is published for each release:
+`ghcr.io/bbangert/slow-henry`. See
+[deploy/README.md](deploy/README.md#container-image) for the compose file and
+settings.
+
 ## GPU embedding (optional)
 
 By default embeddings run in-process (Bumblebee/EXLA on the CPU). Instead, they can
