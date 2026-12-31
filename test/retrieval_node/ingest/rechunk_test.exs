@@ -124,17 +124,16 @@ defmodule RetrievalNode.Ingest.RechunkTest do
     defp drive_stub(exports, changes \\ []) do
       stub(:drive_req_options, fn conn ->
         case Regex.run(~r{/files/([^/]+)/export\z}, conn.request_path) do
-          [_, id] ->
-            case Map.fetch!(exports, id) do
-              {status, %{} = body} -> conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
-              {status, body} -> Plug.Conn.send_resp(conn, status, body)
-            end
-
-          nil ->
-            Req.Test.json(conn, %{"newStartPageToken" => "tok-1", "changes" => changes})
+          [_, id] -> respond(conn, Map.fetch!(exports, id))
+          nil -> Req.Test.json(conn, %{"newStartPageToken" => "tok-1", "changes" => changes})
         end
       end)
     end
+
+    defp respond(conn, {status, %{} = body}),
+      do: conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
+
+    defp respond(conn, {status, body}), do: Plug.Conn.send_resp(conn, status, body)
 
     defp cursor(drive),
       do: Repo.get_by!(SyncState, source_id: drive.id).cursor["start_page_token"]
