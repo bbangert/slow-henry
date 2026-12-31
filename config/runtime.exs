@@ -42,23 +42,22 @@ if config_env() != :test do
     if String.trim(value) != "", do: value
   end
 
-  jira = [
-    base_url: env.("JIRA_BASE_URL"),
-    email: env.("JIRA_EMAIL"),
-    api_token: env.("JIRA_API_TOKEN")
-  ]
+  # Partial settings are kept, so a sync refused for missing credentials names
+  # exactly the variables that are still missing.
+  present = fn pairs ->
+    for {key, name} <- pairs, value = env.(name), do: {key, value}
+  end
 
-  if Enum.all?(Keyword.values(jira)), do: config(:retrieval_node, :jira, jira)
+  jira =
+    present.(base_url: "JIRA_BASE_URL", email: "JIRA_EMAIL", api_token: "JIRA_API_TOKEN")
 
-  # Kept one by one, so a partial setup can name what is still missing.
+  if jira != [], do: config(:retrieval_node, :jira, jira)
+
   google =
-    Enum.reject(
-      [
-        client_id: env.("GOOGLE_CLIENT_ID"),
-        client_secret: env.("GOOGLE_CLIENT_SECRET"),
-        refresh_token: env.("GOOGLE_REFRESH_TOKEN")
-      ],
-      fn {_, value} -> is_nil(value) end
+    present.(
+      client_id: "GOOGLE_CLIENT_ID",
+      client_secret: "GOOGLE_CLIENT_SECRET",
+      refresh_token: "GOOGLE_REFRESH_TOKEN"
     )
 
   if google != [], do: config(:retrieval_node, :google, google)

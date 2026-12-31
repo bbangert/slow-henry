@@ -176,9 +176,22 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
       assert config[:drive] == [access_token: "DRIVE_ACCESS_TOKEN"]
     end
 
-    test "Jira is only set when complete" do
-      config = runtime_config(&if(&1 == "JIRA_EMAIL", do: "", else: &1))
-      refute Keyword.has_key?(config, :jira)
+    # A partial setup keeps what was given, so the refused sync names only the
+    # variables that are really missing.
+    test "one missing variable drops only its own key" do
+      groups = [
+        jira: [base_url: "JIRA_BASE_URL", email: "JIRA_EMAIL", api_token: "JIRA_API_TOKEN"],
+        google: [
+          client_id: "GOOGLE_CLIENT_ID",
+          client_secret: "GOOGLE_CLIENT_SECRET",
+          refresh_token: "GOOGLE_REFRESH_TOKEN"
+        ]
+      ]
+
+      for {group, pairs} <- groups, {key, missing} <- pairs do
+        config = runtime_config(&if(&1 == missing, do: "", else: &1))
+        assert config[group] == Keyword.delete(pairs, key)
+      end
     end
   end
 end
