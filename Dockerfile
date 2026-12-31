@@ -46,26 +46,6 @@ RUN mix deps.get --only prod
 COPY config/config.exs config/prod.exs config/
 RUN mix deps.compile
 
-# tailwind 0.5 caps TLS chain depth at 2, shorter than github.com's chain, so
-# its own download fails. Fetch the binary with curl to the path it expects;
-# assets.setup then skips it. Keep the version in step with config/config.exs.
-ARG TAILWIND_VERSION=4.3.3
-ARG TARGETARCH
-RUN set -eu; \
-  case "${TARGETARCH}" in \
-    amd64) arch=x64 ;; \
-    arm64) arch=arm64 ;; \
-    *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
-  esac; \
-  base="https://github.com/tailwindlabs/tailwindcss/releases/download/v${TAILWIND_VERSION}"; \
-  asset="tailwindcss-linux-${arch}"; \
-  mkdir /tmp/tailwind; \
-  cd /tmp/tailwind; \
-  curl -fsSL --retry 3 -O "$base/$asset"; \
-  curl -fsSL --retry 3 -O "$base/sha256sums.txt"; \
-  grep "  \./${asset}\$" sha256sums.txt | sha256sum -c -; \
-  install -m 0755 "$asset" "/src/_build/tailwind-linux-${arch}-${TAILWIND_VERSION}"; \
-  rm -rf /tmp/tailwind
 RUN mix assets.setup
 
 # Compile before assets: Tailwind scans lib/, and esbuild imports the colocated
