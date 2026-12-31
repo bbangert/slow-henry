@@ -11,6 +11,9 @@ defmodule RetrievalNode.Ingest.PendingChunks do
   `Ingest.FileIngest.apply/2` once per kept row — `apply/2` deletes the row on
   every successful outcome (`delete_by_ids/1`); a failing row is left in
   place, marked via `mark_attempt/1`/`mark_failure/3`.
+
+  `Embedding.Reembed` shares the mailbox with one `"reembed"` row per source
+  (`insert_reembed/2`), which the owner works through a batch at a time.
   """
 
   import Ecto.Query
@@ -19,7 +22,15 @@ defmodule RetrievalNode.Ingest.PendingChunks do
   alias RetrievalNode.Chunking
   alias RetrievalNode.Ingest.SourceOwner
   alias RetrievalNode.Repo
-  alias RetrievalNode.Retrieval.PendingChunk
+  alias RetrievalNode.Retrieval.{PendingChunk, Source}
+
+  # The statuses a SourceOwner acts on.
+  @drainable_statuses ["raw", "deleted", "reembed"]
+
+  # A "reembed" row is about the source, not a file. No file's natural_key can
+  # equal it (they are all prefixed, "repo:…", "jira:…", "drive:…"), so
+  # collapse_source/1 only ever collapses it with another reembed row.
+  @reembed_key "reembed"
 
   # A single `insert_all` is capped by Postgres's 65,535-bind-parameter wire
   # protocol limit; each row here binds ~12 params, so one statement tops out
@@ -148,6 +159,32 @@ defmodule RetrievalNode.Ingest.PendingChunks do
     %PendingChunk{} |> PendingChunk.raw_changeset(attrs) |> Repo.insert()
   end
 
+  @doc """
+  Stages the request to re-embed `source`'s stored chunks into `profile`'s
+  space (see `Embedding.Reembed`). A second request replaces the first.
+  """
+  @spec insert_reembed(Source.t(), String.t()) :: PendingChunk.t()
+  def insert_reembed(%Source{} = source, profile) do
+    Repo.insert!(%PendingChunk{
+      status: "reembed",
+      source: Atom.to_string(source.source_type),
+      source_id: source.id,
+      source_type: Atom.to_string(source.source_type),
+      natural_key: @reembed_key,
+      content_hash: profile
+    })
+  end
+
+  @doc "Moves a reembed row past a finished batch; its attempts start over."
+  @spec advance_reembed(PendingChunk.t(), Ecto.UUID.t()) :: :ok
+  def advance_reembed(%PendingChunk{status: "reembed"} = row, last_chunk_id) do
+    Repo.update_all(by_ids([row.id]),
+      set: [metadata: %{"after" => last_chunk_id}, attempts: 0, updated_at: DateTime.utc_now()]
+    )
+
+    :ok
+  end
+
   @doc "Fetch one staging row by id (raises if missing)."
   @spec fetch!(integer()) :: PendingChunk.t()
   def fetch!(id), do: Repo.get!(PendingChunk, id)
@@ -170,7 +207,8 @@ defmodule RetrievalNode.Ingest.PendingChunks do
 
   @doc """
   Rows `Ingest.SourceOwner` can still act on for `source_id`: `status` "raw"
-  (content) or "deleted" (a deletion entry), under the max-attempts ceiling
+  (content), "deleted" (a deletion entry) or "reembed", under the max-attempts
+  ceiling
   (`Ingest.SourceOwner.max_file_attempts/0` — the single source of truth
   this and `failed_count/0` both read), and not currently backed off
   (`retry_after` unset or already in the past). Oldest first — the
@@ -183,7 +221,7 @@ defmodule RetrievalNode.Ingest.PendingChunks do
     query =
       from(p in PendingChunk,
         where: p.source_id == ^source_id,
-        where: p.status in ["raw", "deleted"],
+        where: p.status in @drainable_statuses,
         where: p.attempts < ^SourceOwner.max_file_attempts(),
         where: is_nil(p.retry_after) or p.retry_after <= ^DateTime.utc_now(),
         order_by: [asc: p.id]
@@ -261,7 +299,7 @@ defmodule RetrievalNode.Ingest.PendingChunks do
     max_attempts = SourceOwner.max_file_attempts()
 
     from(p in PendingChunk,
-      where: p.status in ["raw", "deleted"],
+      where: p.status in @drainable_statuses,
       where: p.attempts < ^max_attempts,
       where: is_nil(p.retry_after) or p.retry_after <= ^DateTime.utc_now(),
       distinct: true,

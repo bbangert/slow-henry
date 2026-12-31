@@ -77,6 +77,7 @@ defmodule RetrievalNode.Ingest.FileIngest do
     :content,
     :content_hash,
     :embedding,
+    :embedding_profile,
     :context_breadcrumb,
     :metadata,
     :parse_status,
@@ -273,7 +274,10 @@ defmodule RetrievalNode.Ingest.FileIngest do
         }
       end)
 
-    {embeddings_by_key, embedded, reused} = embed_with_reuse(row, built)
+    # Read once, so the vectors reused here and the profile written agree.
+    profile = Embedding.profile()
+    opts = Keyword.put(opts, :embedding_profile, profile)
+    {embeddings_by_key, embedded, reused} = embed_with_reuse(row, built, profile)
     write(row, built, parse_status, opts, embeddings_by_key, embedded, reused)
   end
 
@@ -425,11 +429,11 @@ defmodule RetrievalNode.Ingest.FileIngest do
   # chunk_key (which embeds the chunk's index) plays no part: a chunk that only
   # shifted position keeps its vector. Everything else goes through
   # Embedding.embed_batch/1 in ONE call. Reuse applies unconditionally (force
-  # or not) — the model is deterministic, so an unchanged chunk always
-  # re-embeds to the same vector; skipping the work instead is what makes a
-  # `force: true` re-derive cheap.
-  defp embed_with_reuse(row, built) do
-    existing = load_existing_chunks(row)
+  # or not) — within one profile the model is deterministic, so an unchanged
+  # chunk always re-embeds to the same vector; skipping the work instead is
+  # what makes a `force: true` re-derive cheap.
+  defp embed_with_reuse(row, built, profile) do
+    existing = load_existing_chunks(row, profile)
 
     {reused_entries, to_embed} =
       Enum.split_with(built, &Map.has_key?(existing, reuse_key(&1)))
@@ -461,10 +465,12 @@ defmodule RetrievalNode.Ingest.FileIngest do
 
   # embed_hash => embedding. Rows with a NULL embedding
   # (Chunk.embedding is nullable) are excluded so one can never be reused —
-  # that would persist an unembedded chunk and skip embedding it. Two
+  # that would persist an unembedded chunk and skip embedding it — and so are
+  # vectors from another space than `profile`, which makes a changed file come
+  # out wholly in the current one. Two
   # identical chunks in one file collide on the key harmlessly: identical
   # input, identical vector, so either row's embedding is right.
-  defp load_existing_chunks(row) do
+  defp load_existing_chunks(row, profile) do
     case Ingest.file_chunks_query(row.source_id, row.source_type, row.metadata) do
       nil ->
         %{}
@@ -472,6 +478,7 @@ defmodule RetrievalNode.Ingest.FileIngest do
       query ->
         query
         |> where([c], not is_nil(c.embedding))
+        |> Chunk.embedded_with(profile)
         |> select([c], {c.context_breadcrumb, c.content, c.metadata["embed_hash"], c.embedding})
         |> Repo.all()
         |> Map.new(fn {crumb, content, stored_hash, embedding} ->
@@ -539,6 +546,7 @@ defmodule RetrievalNode.Ingest.FileIngest do
         |> Map.put("kind", entry.kind)
         |> Map.put("embed_hash", entry.embed_hash),
       embedding: Map.fetch!(embeddings_by_key, entry.chunk_key),
+      embedding_profile: opts[:embedding_profile],
       parse_status: to_enum(:parse_status, parse_status),
       secrets_status: to_enum(:secrets_status, opts[:secrets_status]),
       # The raw file hash this chunk set was derived from — FileIngest's

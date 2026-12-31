@@ -73,6 +73,18 @@ the in-process ones (median cosine 0.99995 measured), so no re-embed is needed. 
 the server is down, embedding raises `RetrievalNode.Embedding.Unavailable`; there is
 no fallback. The reranker stays in-process.
 
+### Embedding profiles
+
+Every chunk records the vector space it was embedded in
+(`chunks.embedding_profile`: model, task prefixes, dimensions), and a vector is only
+reused while that matches the configured backend. Both backends above share one
+profile. After a change to another profile (for example another in-process model),
+changed files are embedded with it as they sync; run `mix rn.reembed` for the rest
+(`--status` shows chunks per profile; in a release,
+`RetrievalNode.Release.reembed()`). Until it finishes, search compares queries with
+vectors from both spaces. The profile cannot tell which GGUF a llama-server has
+loaded, and agent memories have no profile and are not re-embedded.
+
 ## Project plan
 
 The build is sequenced in `.claude/plans/retrieval-node/plan.md` (10 phases,

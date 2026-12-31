@@ -287,6 +287,10 @@ Postgres holds the index and is backed up separately.
 docker compose exec app bin/docker-entrypoint eval 'RetrievalNode.Release.apply_sources()'
 ```
 
+After a change of embedding profile (see the project README), queue the re-embed
+the same way, with `RetrievalNode.Release.reembed()`; the running server does the
+work, and `RetrievalNode.Release.reembed_status()` shows progress.
+
 Go through `bin/docker-entrypoint` so the generated secret is loaded. Release
 `remote` and `rpc` do not work: Erlang distribution is disabled.
 

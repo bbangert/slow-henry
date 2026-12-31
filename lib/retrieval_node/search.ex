@@ -43,7 +43,9 @@ defmodule RetrievalNode.Search do
       `Reranking.rerank_scores/2`, and return only the top `:top_k` by *rerank*
       score. Rerank scores are raw cross-encoder logits, not RRF scores — a
       caller comparing scores across rerank on/off must use `:fused_score`
-      (present only in rerank hits), not `:score`.
+      (present only in rerank hits), not `:score`. If no reranker is available
+      (`Reranking.available?/0`), the RRF ranking is returned as for
+      `rerank: false`.
 
   Returns hits ordered by score descending (fused score normally; rerank score
   when `:rerank` is active). Each `:chunk` is a back-link projection (`id`,
@@ -57,7 +59,8 @@ defmodule RetrievalNode.Search do
     top_k = opts |> Keyword.get(:top_k, @default_top_k) |> HybridQuery.clamp_top_k()
 
     rerank? =
-      Keyword.get(opts, :rerank, Application.get_env(:retrieval_node, :rerank_default, false))
+      Keyword.get(opts, :rerank, Application.get_env(:retrieval_node, :rerank_default, false)) &&
+        Reranking.available?()
 
     query_top_k = if rerank?, do: candidate_pool(top_k), else: top_k
 

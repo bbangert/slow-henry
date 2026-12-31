@@ -7,7 +7,10 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
   Selected at runtime by `EMBEDDING_ENDPOINT` (config/runtime.exs). The server
   returns the full 768-dim mean-pooled vector; this module applies the same
   Matryoshka step as `RetrievalNode.Embedding.NxServingImpl` — keep the leading
-  384 dims, L2-renormalise — so stored vectors are interchangeable.
+  384 dims, L2-renormalise — so stored vectors are interchangeable, and this
+  impl reports `Embedding.baseline_profile/0`: switching between the two needs
+  no re-embed. That profile is a statement about the GGUF the server loads
+  (nomic-embed-text-v1.5, `--pooling mean`), which this client cannot check.
 
   ## Truncation
 
@@ -54,6 +57,7 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
 
   @behaviour RetrievalNode.Embedding
 
+  alias RetrievalNode.Embedding
   alias RetrievalNode.Embedding.{Rejected, Unavailable}
 
   @dimensions 384
@@ -68,6 +72,9 @@ defmodule RetrievalNode.Embedding.LlamaCppSidecarImpl do
     receive_timeout_ms: 60_000,
     req_options: []
   ]
+
+  @impl true
+  def profile, do: Embedding.baseline_profile()
 
   @impl true
   def dimensions, do: @dimensions

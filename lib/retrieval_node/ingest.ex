@@ -128,6 +128,14 @@ defmodule RetrievalNode.Ingest do
     if unknown == [], do: resync_sources(matched), else: {:error, {:unknown_sources, unknown}}
   end
 
+  @doc """
+  `force_full_resync_git_sources/1` for one syncable git source already in hand
+  (`Embedding.Reembed`'s case).
+  """
+  @spec force_full_resync_git_source(Source.t()) :: {:ok, resync_summary()} | {:error, term()}
+  def force_full_resync_git_source(%Source{source_type: :git_repo} = source),
+    do: resync_sources([source])
+
   defp syncable_git_sources do
     Source
     |> where([s], s.source_type == :git_repo and s.active == true and s.policy == :allow)
