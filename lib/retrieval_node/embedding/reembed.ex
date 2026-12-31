@@ -18,8 +18,11 @@ defmodule RetrievalNode.Embedding.Reembed do
       Such a source may have no sync to wake its owner, so the row gets a job
       of its own that does, until the row is finished (`wake/1`).
 
-  Both resume by themselves after a restart or an embedding outage, and only
-  stale chunks are redone.
+  Both carry on after a restart or an embedding outage, and only stale chunks
+  are redone. Not everything converges by itself: a full `RepoSync` that fails
+  for good is not retried, and in a syncable git source a chunk whose file
+  ingest rejects or skips (an input the backend refuses, a file over the size
+  limit) stays stale. `--status` shows what is left; a new request tries again.
   """
 
   import Ecto.Query
@@ -137,7 +140,9 @@ defmodule RetrievalNode.Embedding.Reembed do
     {:ok, _job} =
       Repo.transaction(fn ->
         row = PendingChunks.insert_reembed(source, profile)
-        {:ok, job} = Oban.insert(ReembedSync.new(%{"row_id" => row.id}))
+        # The job lives as long as the row, so a few unrelated database errors
+        # over that time must not discard it.
+        {:ok, job} = Oban.insert(ReembedSync.new(%{"row_id" => row.id}, max_attempts: 20))
         job
       end)
 
@@ -148,18 +153,26 @@ defmodule RetrievalNode.Embedding.Reembed do
   Wakes the owner of a `"reembed"` row, and asks to be run again while the row
   is unfinished. `SourceOwner.notify/1` is only a hint: it can reach an owner
   that is stopping, and nothing else starts one for a row that is backing off.
+  Like a sync's notify, it is not bounded by the resume concurrency limit.
   The result is an Oban `perform/1` return value.
   """
   @spec wake(integer()) :: :ok | {:snooze, pos_integer()}
   def wake(row_id) do
-    case PendingChunks.unfinished_reembed(row_id) do
-      nil ->
-        :ok
-
-      row ->
-        SourceOwner.notify(row.source_id)
-        {:snooze, @wake_s}
+    case PendingChunks.reembed_row(row_id) do
+      nil -> :ok
+      row -> wake_owner(row, row.attempts >= SourceOwner.max_file_attempts())
     end
+  end
+
+  defp wake_owner(row, false = _out_of_attempts) do
+    SourceOwner.notify(row.source_id)
+    {:snooze, @wake_s}
+  end
+
+  # An attempt is counted before it runs, so the last one may still be running:
+  # the row is only given up on for certain once no owner is left.
+  defp wake_owner(row, true) do
+    if SourceOwner.whereis(row.source_id), do: {:snooze, @wake_s}, else: :ok
   end
 
   @doc """
@@ -215,8 +228,9 @@ defmodule RetrievalNode.Embedding.Reembed do
   # The embedder input is rebuilt from the stored breadcrumb and content. That
   # is exact for every chunk except top-level tree-sitter code, whose "defines:"
   # header and import stripping need the file's syntax tree. Those only come
-  # through here for a git source that can't sync; its embed_hash records what
-  # was embedded, so the next ingest of the file embeds them properly.
+  # through here for a git source that can't sync. Their embed_hash records what
+  # was embedded, so an ingest that reads the file again (it changed, or a full
+  # resync) embeds them properly; an incremental sync leaves unchanged files be.
   defp embed([]), do: []
 
   defp embed(chunks) do

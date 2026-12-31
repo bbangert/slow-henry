@@ -284,7 +284,8 @@ defmodule RetrievalNode.Ingest.SourceOwner do
       stats: empty_stats(),
       retry_timer: nil,
       backoff_ms: nil,
-      waiters: []
+      waiters: [],
+      drain_queued?: false
     }
 
     {:ok, state, {:continue, :drain}}
@@ -299,6 +300,8 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     # mailbox after a `drain/1` call has ended paused. While paused, passes run
     # only on the retry timer or an explicit drain call, so drop it; the retry
     # picks the remaining rows up.
+    state = %{state | drain_queued?: false}
+
     if paused?(state),
       do: {:noreply, state, idle_timeout(state)},
       else: run_one_pass(state)
@@ -368,8 +371,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   defp run_one_pass(state) do
     case settled_pass(state) do
       {state, :more} ->
-        send(self(), :drain)
-        {:noreply, state}
+        {:noreply, queue_drain(state)}
 
       {state, :done} ->
         state = release_waiters(state)
@@ -380,18 +382,23 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     end
   end
 
+  # At most one continuation is ever outstanding. Otherwise every notify that
+  # lands during a long multi-pass drain starts another self-sending chain, and
+  # a `gc/1` or `drain/1` call waits behind all of them.
+  defp queue_drain(%{drain_queued?: true} = state), do: state
+
+  defp queue_drain(state) do
+    send(self(), :drain)
+    %{state | drain_queued?: true}
+  end
+
   # Loops while a pass reports more work; stops once nothing is drainable, and
   # immediately on an outage (looping would spin). `paused?/1` on the returned
   # state says which.
   defp drain_loop(state) do
     case settled_pass(state) do
-      {state, {:unavailable, _}} ->
-        state
-
-      {state, status} ->
-        if status == :more or PendingChunks.drainable?(state.source_id),
-          do: drain_loop(state),
-          else: state
+      {state, :more} -> drain_loop(state)
+      {state, _done_or_unavailable} -> state
     end
   end
 
@@ -509,8 +516,8 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     status =
       cond do
         outage != nil -> {:unavailable, outage}
-        # A full page, or a reembed row with batches left.
-        length(rows) == @rows_per_pass or PendingChunks.drainable?(source_id) -> :more
+        # Rows past this page, or a reembed row with batches left.
+        PendingChunks.drainable?(source_id) -> :more
         true -> :done
       end
 

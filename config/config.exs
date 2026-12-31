@@ -42,7 +42,7 @@ config :retrieval_node,
 # `Memory.EmbedWorker`).
 #
 # CUTOVER PRECONDITION: the retired `chunk`/`embed`/`upsert` queues are gone,
-# and `Ingest.SourceOwner` only ever drains `raw`/`deleted` staging rows. Any
+# and `Ingest.SourceOwner` drains only `raw`, `deleted` and `reembed` rows. Any
 # `pending_chunks` rows left in a legacy intermediate state (a partially
 # chunked/embedded row from the old pipeline) would strand once these queues
 # are removed. Deploy this ONLY after the old pipeline has drained

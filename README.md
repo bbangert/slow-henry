@@ -78,12 +78,17 @@ no fallback. The reranker stays in-process.
 Every chunk records the vector space it was embedded in
 (`chunks.embedding_profile`: model, task prefixes, dimensions), and a vector is only
 reused while that matches the configured backend. Both backends above share one
-profile. After a change to another profile (for example another in-process model),
-changed files are embedded with it as they sync; run `mix rn.reembed` for the rest
+profile. Chunks stored before profiles were recorded count as that profile too, so
+upgrading needs the database migration and no re-embed.
+
+After a change to another profile (for example another in-process model), changed
+files are embedded with it as they sync; run `mix rn.reembed` for the rest
 (`--status` shows chunks per profile; in a release,
 `RetrievalNode.Release.reembed()`). Until it finishes, search compares queries with
-vectors from both spaces. The profile cannot tell which GGUF a llama-server has
-loaded, and agent memories have no profile and are not re-embedded.
+vectors from both spaces. If chunks are still on the old profile after the syncs
+have finished, run it again; a file the new backend rejects or ingest skips keeps
+its old vectors. The profile cannot tell which GGUF a llama-server has loaded, and
+agent memories have no profile and are not re-embedded.
 
 ## Project plan
 

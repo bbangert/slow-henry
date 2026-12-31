@@ -81,7 +81,11 @@ defmodule RetrievalNode.Embedding.ReembedTest do
     fresh = reload(chunk)
     assert fresh.embedding_profile == @other
     assert_in_delta hd(vector(fresh)), hd(expected_vector(chunk)), 1.0e-6
-    assert byte_size(fresh.metadata["embed_hash"]) == 64
+    text = EmbedText.legacy_text(chunk.context_breadcrumb, chunk.content)
+
+    assert fresh.metadata["embed_hash"] ==
+             Base.encode16(:crypto.hash(:sha256, text), case: :lower)
+
     assert fresh.metadata["issue_key"] == chunk.metadata["issue_key"]
   end
 
@@ -203,7 +207,8 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       Application.put_env(:retrieval_node, :reembed_batch_size, 1)
       Application.put_env(:retrieval_node, :source_owner_notify, true)
       source = source()
-      stale = for n <- 1..4, do: chunk(source, "stale #{n}")
+      # More batches than a row has attempts: each batch starts them over.
+      stale = for n <- 1..7, do: chunk(source, "stale #{n}")
       switch_profile()
 
       assert Reembed.hand_over(source.id) == :ok
@@ -213,16 +218,59 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       Enum.each(stale, &assert_reembedded/1)
     end
 
-    test "a git source that can't sync is done in place too" do
-      source = source(source_type: :git_repo, active: false)
-      stale = chunk(source, "code", metadata: %{"path" => "a.ex"})
-      switch_profile()
+    test "notifies during a long drain queue only one continuation" do
+      Application.put_env(:retrieval_node, :reembed_batch_size, 1)
+      Application.put_env(:retrieval_node, :source_owner_notify, true)
+      source = source()
+      SourceOwner.notify(source.id)
+      owner = SourceOwner.whereis(source.id)
+      :sys.suspend(owner)
 
-      assert Reembed.hand_over(source.id) == :ok
-      assert [%{status: "reembed"}] = mailbox()
+      for n <- 1..30, do: chunk(source, "stale #{n}")
+      switch_profile()
+      PendingChunks.insert_reembed(source, @other)
+      for _ <- 1..5, do: SourceOwner.notify(source.id)
+
+      # The second suspend lands behind the five notifies.
+      :sys.resume(owner)
+      :sys.suspend(owner)
+      {:messages, messages} = Process.info(owner, :messages)
+      assert Enum.count(messages, &(&1 == :drain)) == 1
+
+      :sys.resume(owner)
+      SourceOwner.stop(source.id)
+    end
+
+    test "rejected chunks that fill a batch don't hold back the rest" do
+      Application.put_env(:retrieval_node, :reembed_batch_size, 1)
+      source = source()
+      bad = chunk(source, "poison", chunk_key: "a")
+      good = chunk(source, "good", chunk_key: "b")
+      switch_profile()
+      Application.put_env(:retrieval_node, :stub_embedding_reject, "poison")
+      Reembed.hand_over(source.id)
+      [row] = mailbox()
+      :ok = PendingChunks.mark_failure(row, :boom, DateTime.utc_now())
+
+      assert {:ok, %{embedded: 0}} = Reembed.apply(row)
+      assert [%{last_error: nil, retry_after: nil} = row] = mailbox()
+      assert {:ok, %{embedded: 1}} = Reembed.apply(row)
+      assert_reembedded(good)
+      assert reload(bad).embedding_profile == nil
+    end
+
+    test "a git source that can't sync is done in place too" do
+      for attrs <- [[active: false], [policy: :deny]] do
+        source = source([source_type: :git_repo] ++ attrs)
+        stale = chunk(source, "code", metadata: %{"path" => "a.ex"})
+        switch_profile()
+
+        assert Reembed.hand_over(source.id) == :ok
+        assert {:ok, %{embedded: 1}} = SourceOwner.drain(source.id)
+        assert reload(stale).embedding_profile == @other
+      end
+
       refute_enqueued(worker: RepoSync)
-      assert {:ok, %{embedded: 1}} = SourceOwner.drain(source.id)
-      assert reload(stale).embedding_profile == @other
     end
 
     test "the reembed row is separate from files' rows, and a repeat replaces it" do
@@ -301,7 +349,7 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       assert mailbox() == []
     end
 
-    test "the row and its wake-up job are staged together" do
+    test "each reembed row has a wake-up job of its own" do
       source = source()
       chunk(source, "stale")
       switch_profile()
@@ -349,6 +397,12 @@ defmodule RetrievalNode.Embedding.ReembedTest do
         set: [attempts: SourceOwner.max_file_attempts()]
       )
 
+      # The last attempt is counted before it runs, so a live owner may still
+      # be making it.
+      SourceOwner.drain(source.id)
+      assert {:snooze, _} = perform_job(ReembedSync, %{"row_id" => row.id})
+
+      SourceOwner.stop(source.id)
       assert perform_job(ReembedSync, %{"row_id" => row.id}) == :ok
     end
 
@@ -394,6 +448,8 @@ defmodule RetrievalNode.Embedding.ReembedTest do
     test "queues one job per source with stale chunks" do
       stale = source()
       chunk(stale, "stale")
+      also_stale = source()
+      chunk(also_stale, "stale too")
       current = source()
       chunk(current, "current", embedding_profile: @other)
       switch_profile()
@@ -404,6 +460,7 @@ defmodule RetrievalNode.Embedding.ReembedTest do
 
       assert :ok = perform_job(ReembedSync, %{"source_name" => nil})
       assert_enqueued(worker: ReembedSync, args: %{source_id: stale.id})
+      assert_enqueued(worker: ReembedSync, args: %{source_id: also_stale.id})
       refute_enqueued(worker: ReembedSync, args: %{source_id: current.id})
 
       assert :ok = perform_job(ReembedSync, %{"source_id" => stale.id})
@@ -443,7 +500,7 @@ defmodule RetrievalNode.Embedding.ReembedTest do
     end
   end
 
-  defp wait_until(fun, tries \\ 200) do
+  defp wait_until(fun, tries \\ 500) do
     cond do
       fun.() -> :ok
       tries == 0 -> flunk("condition not met in time")

@@ -187,6 +187,8 @@ defmodule RetrievalNode.Ingest.PendingChunks do
         content_hash: profile,
         metadata: %{"after" => last_chunk_key},
         attempts: 0,
+        last_error: nil,
+        retry_after: nil,
         updated_at: DateTime.utc_now()
       ]
     )
@@ -194,18 +196,9 @@ defmodule RetrievalNode.Ingest.PendingChunks do
     :ok
   end
 
-  @doc """
-  The reembed row `id` if it is still to be finished (backing off or not), or
-  nil once it is done, replaced or given up on.
-  """
-  @spec unfinished_reembed(integer()) :: PendingChunk.t() | nil
-  def unfinished_reembed(id) do
-    from(p in PendingChunk,
-      where: p.id == ^id and p.status == "reembed",
-      where: p.attempts < ^SourceOwner.max_file_attempts()
-    )
-    |> Repo.one()
-  end
+  @doc "The reembed row `id`, or nil once it is finished or replaced."
+  @spec reembed_row(integer()) :: PendingChunk.t() | nil
+  def reembed_row(id), do: Repo.get_by(PendingChunk, id: id, status: "reembed")
 
   @doc "Fetch one staging row by id (raises if missing)."
   @spec fetch!(integer()) :: PendingChunk.t()
@@ -240,14 +233,7 @@ defmodule RetrievalNode.Ingest.PendingChunks do
   """
   @spec drainable(binary(), keyword()) :: [PendingChunk.t()]
   def drainable(source_id, opts \\ []) do
-    query =
-      from(p in PendingChunk,
-        where: p.source_id == ^source_id,
-        where: p.status in @drainable_statuses,
-        where: p.attempts < ^SourceOwner.max_file_attempts(),
-        where: is_nil(p.retry_after) or p.retry_after <= ^DateTime.utc_now(),
-        order_by: [asc: p.id]
-      )
+    query = drainable_query(source_id)
 
     case Keyword.get(opts, :limit) do
       nil -> query
@@ -258,7 +244,17 @@ defmodule RetrievalNode.Ingest.PendingChunks do
 
   @doc "Whether `source_id` has at least one row `drainable/2` would return — cheaper than fetching one to check."
   @spec drainable?(binary()) :: boolean()
-  def drainable?(source_id), do: source_id |> drainable(limit: 1) |> Enum.any?()
+  def drainable?(source_id), do: source_id |> drainable_query() |> Repo.exists?()
+
+  defp drainable_query(source_id) do
+    from(p in PendingChunk,
+      where: p.source_id == ^source_id,
+      where: p.status in @drainable_statuses,
+      where: p.attempts < ^SourceOwner.max_file_attempts(),
+      where: is_nil(p.retry_after) or p.retry_after <= ^DateTime.utc_now(),
+      order_by: [asc: p.id]
+    )
+  end
 
   # Reduce a source's mailbox to one row per file — newest id per natural_key
   # (arrival = version order) — in ONE data-modifying statement: a single CTE
