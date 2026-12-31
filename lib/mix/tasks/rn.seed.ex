@@ -104,16 +104,7 @@ defmodule Mix.Tasks.Rn.Seed do
   def boot do
     Mix.Task.run("app.config")
 
-    Application.put_env(:retrieval_node, :embedding_serving_start, false)
-    Application.put_env(:retrieval_node, :reranking_serving_start, false)
-
-    oban_config = Application.get_env(:retrieval_node, Oban, [])
-
-    Application.put_env(
-      :retrieval_node,
-      Oban,
-      Keyword.merge(oban_config, queues: [], plugins: [])
-    )
+    RetrievalNode.Release.disable_background_work()
 
     {:ok, _} = Application.ensure_all_started(:retrieval_node)
   end

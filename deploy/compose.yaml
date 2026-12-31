@@ -1,0 +1,46 @@
+# The published image plus Postgres. From this directory:
+#
+#   cp ../sources.example.toml sources.toml   # first: then edit it
+#   docker compose up -d
+#
+# See README.md, "Container image".
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: retrieval_node
+    volumes:
+      # pg18 images keep their data in a versioned directory under this path.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: the init-time server only listens on the socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "retrieval_node"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  app:
+    image: ghcr.io/bbangert/slow-henry:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ecto://postgres:${POSTGRES_PASSWORD:-postgres}@db/retrieval_node
+      # The host name clients use; the web UI rejects other origins.
+      PHX_HOST: ${PHX_HOST:-localhost}
+      # Embed through an external llama-server instead of in-process:
+      # EMBEDDING_ENDPOINT: http://llama-server:8089
+    ports:
+      # The app has no authentication: widen this only on a network you trust.
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - app-data:/data
+      - ./sources.toml:/config/sources.toml:ro
+    # The healthcheck is built into the image.
+
+volumes:
+  pgdata:
+  app-data:

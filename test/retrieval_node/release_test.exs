@@ -16,6 +16,12 @@ defmodule RetrievalNode.ReleaseTest do
     assert function_exported?(RetrievalNode.Release, :rollback, 2)
   end
 
+  test "exposes apply_sources/0 and /1" do
+    assert Code.ensure_loaded?(RetrievalNode.Release)
+    assert function_exported?(RetrievalNode.Release, :apply_sources, 0)
+    assert function_exported?(RetrievalNode.Release, :apply_sources, 1)
+  end
+
   test "reads ecto_repos from application env, matching config.exs" do
     assert Application.fetch_env!(:retrieval_node, :ecto_repos) == [RetrievalNode.Repo]
   end

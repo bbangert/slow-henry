@@ -1,0 +1,65 @@
+#!/bin/sh
+# Container entrypoint (see Dockerfile and deploy/README.md, "Container image").
+# `start` migrates, applies sources.toml and starts the server; any other
+# arguments go straight to the release script.
+set -eu
+
+release_root="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$release_root/bin/retrieval_node"
+data_dir="${DATA_DIR:-/data}"
+secret_file="$data_dir/secret_key_base"
+sources_file="${SOURCES_FILE:-/config/sources.toml}"
+
+log() { printf '==> %s\n' "$*"; }
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+# runtime.exs requires SECRET_KEY_BASE for every command. Without one from the
+# operator, generate it once and keep it on the data volume so sessions
+# survive restarts.
+ensure_secret() {
+  [ -z "${SECRET_KEY_BASE:-}" ] || return 0
+
+  if [ ! -s "$secret_file" ]; then
+    [ -w "$data_dir" ] || die "$data_dir is not writable by uid $(id -u): fix the volume's ownership or set SECRET_KEY_BASE"
+    # stderr, so it never mixes into the output of a passed-through command.
+    log "generating SECRET_KEY_BASE, saved to $secret_file" >&2
+    # Written whole then renamed, so an interrupted boot leaves no partial key.
+    (
+      umask 077
+      head -c 48 /dev/urandom | base64 | tr -d '\n' >"$secret_file.tmp"
+    )
+    mv "$secret_file.tmp" "$secret_file"
+  fi
+
+  SECRET_KEY_BASE="$(cat "$secret_file")"
+  export SECRET_KEY_BASE
+}
+
+[ "$#" -gt 0 ] || set -- start
+
+ensure_secret
+
+if [ "$#" -ne 1 ] || [ "$1" != "start" ]; then
+  exec "$bin" "$@"
+fi
+
+case "${SKIP_MIGRATIONS:-}" in
+  true | 1) log "SKIP_MIGRATIONS set, not migrating" ;;
+  *)
+    log "running migrations"
+    "$bin" eval "RetrievalNode.Release.migrate()"
+    ;;
+esac
+
+if [ -f "$sources_file" ]; then
+  log "applying $sources_file"
+  SOURCES_FILE="$sources_file" "$bin" eval "RetrievalNode.Release.apply_sources()"
+else
+  log "no sources file at $sources_file, skipping"
+fi
+
+log "starting server"
+exec "$bin" start

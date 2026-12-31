@@ -1,4 +1,9 @@
-# retrieval_node: production deploy (self-hosted arm64)
+# retrieval_node: production deploy
+
+Two ways to run it: the [container image](#container-image) (amd64 and arm64),
+or a release tarball built on a self-hosted arm64 box, described next.
+
+## Release tarball (self-hosted arm64)
 
 Production target is a self-hosted **aarch64 (ARM64), glibc** Linux host.
 There is no Erlang distribution / peer nodes in v1 — the release runs as a
@@ -148,3 +153,115 @@ Dev runs from the checked-out working tree, not a release:
   `config/dev.exs`) rather than the prod-default 5432.
 - **No `EnvironmentFile`/`/etc/retrieval_node` secrets** — dev reads
   `config/dev.exs` (hardcoded dev `secret_key_base`, etc.) instead.
+
+## Container image
+
+`ghcr.io/bbangert/slow-henry`, built for linux/amd64 and linux/arm64 by
+`.github/workflows/release.yml`.
+
+### Cutting a release
+
+1. Bump `version:` in `mix.exs` and merge it.
+2. Tag that commit and push the tag:
+
+   ```
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+The workflow fails if the tag and `mix.exs` disagree. Otherwise it builds and
+smoke-tests both architectures, then publishes `0.1.0`, `0.1` and `latest`.
+Pull requests that touch image inputs run the same build and smoke test without
+publishing. A new GHCR package starts out private: make it public once in the
+package settings, or `docker login ghcr.io` before pulling.
+
+### Running
+
+With Postgres included:
+
+```
+cd deploy
+cp ../sources.example.toml sources.toml   # then edit it
+docker compose up -d
+```
+
+Create `sources.toml` before the first `up`: Docker makes a directory in place
+of a missing bind-mounted file.
+
+Against your own Postgres (with the `vector` extension available, >= 0.5.0, and
+a role allowed to create it):
+
+```
+docker run -d -p 127.0.0.1:4000:4000 \
+  -e DATABASE_URL=ecto://USER:PASSWORD@HOST/DATABASE \
+  -v retrieval-data:/data \
+  -v "$PWD/sources.toml:/config/sources.toml:ro" \
+  ghcr.io/bbangert/slow-henry:latest
+```
+
+Every start runs the migrations, applies `sources.toml` if present, then starts
+the server. A failure in either step stops the container before the server
+starts. There is no authentication: publish the port only on a network you
+trust.
+
+### What is in the image
+
+The release under `/app` with its tree-sitter grammars, `git`, `gitleaks`,
+`curl` and `tini`. It runs as user `app` (uid and gid 10001). The models are
+**not** included: the first boot downloads about 700 MB into `/data`, and the
+port opens only once they are loaded, so allow several minutes. The built-in
+healthcheck (`/healthz`) has a 20 minute start period.
+
+### Environment
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | (required) | Or `PGHOST` + `PGDATABASE` (with `PGUSER`, `PGPASSWORD`, `PGPORT`). |
+| `SECRET_KEY_BASE` | generated | Generated on first boot and kept in `/data/secret_key_base`. |
+| `PHX_HOST` | `localhost` | Host name clients use to reach the server. |
+| `PORT` | `4000` | HTTP port inside the container. |
+| `SOURCES_FILE` | `/config/sources.toml` | Applied on every start; skipped if absent. |
+| `SKIP_MIGRATIONS` | unset | `true` or `1` to not migrate on start. |
+| `EMBEDDING_ENDPOINT` | unset | External llama-server for embeddings. |
+| `POOL_SIZE`, `ECTO_IPV6` | `20`, unset | Database connection settings. |
+| `GIT_MIRROR_ROOT` | `/data/git-mirrors` | Bare git mirrors. |
+| `BUMBLEBEE_CACHE_DIR` | `/data/bumblebee` | Downloaded models. |
+
+Jira and Drive are not set up through this image: `sources.toml` covers git only.
+
+### Volumes
+
+- `/data`: mirrors, models and the generated secret. A bind mount here must be
+  writable by uid 10001.
+- `/config/sources.toml`: the source list, read-only.
+
+Postgres holds the index and is backed up separately.
+
+### One-off commands
+
+```
+docker compose exec app bin/docker-entrypoint eval 'RetrievalNode.Release.apply_sources()'
+```
+
+Go through `bin/docker-entrypoint` so the generated secret is loaded. Release
+`remote` and `rpc` do not work: Erlang distribution is disabled.
+
+### Private repositories
+
+The app has no credential handling of its own; `git` uses whatever you give it.
+For HTTPS, mount a git config and a credential file:
+
+```
+# gitconfig
+[credential]
+	helper = store --file=/config/git-credentials
+```
+
+```
+# compose volumes
+- ./gitconfig:/home/app/.gitconfig:ro
+- ./git-credentials:/config/git-credentials:ro
+```
+
+`git-credentials` holds lines like `https://USER:TOKEN@github.com` and must be
+readable by uid 10001. `ssh://` URLs do not work: the image has no ssh client.

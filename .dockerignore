@@ -1,0 +1,24 @@
+# Keeps local build output, secrets and private files out of the build context.
+_build
+deps
+cover
+doc
+tmp
+test
+.git
+.github
+.claude
+.devcontainer
+deploy
+scripts
+**/.env
+**/.env.*
+sources.toml
+**/erl_crash.dump
+**/*.ez
+assets/node_modules
+priv/static/assets
+priv/static/cache_manifest.json
+priv/plts
+# Staged by local release builds; the image prefetches its own.
+rel/overlays/grammar-cache

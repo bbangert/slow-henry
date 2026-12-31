@@ -131,16 +131,6 @@ defmodule RetrievalNode.SourcesFile do
   end
 
   @doc """
-  The slug an update pins into `config["mirror_slug"]`, or `nil` when the name
-  is unchanged or a slug is already pinned.
-  """
-  @spec pinned_slug(Source.t(), entry()) :: String.t() | nil
-  def pinned_slug(%Source{} = s, e) do
-    if s.name != e.name and is_nil(Map.get(s.config || %{}, "mirror_slug")),
-      do: Source.mirror_slug(s)
-  end
-
-  @doc """
   Applies `plan/1` in one transaction. The sync job for every added or
   re-activated source is inserted (via `Inventory.enqueue_sync/1`) inside that
   same transaction, so a failed enqueue rolls the source writes back. A source
@@ -200,6 +190,45 @@ defmodule RetrievalNode.SourcesFile do
       {:error, :ineligible} -> :ok
       {:error, reason} -> Repo.rollback(reason)
     end
+  end
+
+  @doc "One human-readable line for a planned or applied change."
+  @spec describe_change(change()) :: String.t()
+  def describe_change({:add, e}),
+    do: "+ #{e.name} (#{e.identifier})#{if e.active, do: ", first sync", else: ", inactive"}"
+
+  def describe_change({:update, s, e}) do
+    diffs =
+      [
+        s.name != e.name && rename(s, e),
+        s.active != e.active && "active #{s.active} -> #{e.active}",
+        (e.active and not s.active) && sync_note(s)
+      ]
+      |> Enum.filter(& &1)
+
+    "~ #{e.name}: #{Enum.join(diffs, ", ")}"
+  end
+
+  def describe_change({:deactivate, s}),
+    do: "- #{s.name}: not in file, deactivated (chunks kept)"
+
+  def describe_change({:unchanged, s}), do: "= #{s.name}"
+
+  defp sync_note(%{policy: :allow}), do: "sync"
+  defp sync_note(%{policy: policy}), do: "not synced (policy #{policy})"
+
+  defp rename(s, e) do
+    case pinned_slug(s, e) do
+      nil -> "name #{s.name} -> #{e.name}"
+      slug -> "name #{s.name} -> #{e.name} (slug #{inspect(slug)} kept)"
+    end
+  end
+
+  # The slug an update pins into `config["mirror_slug"]`, or `nil` when the name
+  # is unchanged or a slug is already pinned.
+  defp pinned_slug(%Source{} = s, e) do
+    if s.name != e.name and is_nil(Map.get(s.config || %{}, "mirror_slug")),
+      do: Source.mirror_slug(s)
   end
 
   # --- reading / validation ---

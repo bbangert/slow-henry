@@ -51,3 +51,9 @@ retrieval_node-*.tar
 # The real list of indexed sources (private repo names).
 # Template: sources.example.toml
 /sources.toml
+
+# Grammar cache staged into the release by scripts/build_arm64.sh
+/rel/overlays/grammar-cache/
+
+# deploy/compose.yaml's copy of the private source list
+/deploy/sources.toml
