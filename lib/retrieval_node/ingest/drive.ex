@@ -72,8 +72,8 @@ defmodule RetrievalNode.Ingest.Drive do
     }
   end
 
-  @doc "Export a Google Doc as markdown text."
-  @spec export_doc(String.t()) :: {:ok, String.t()} | {:error, term()}
+  @doc "Export a Google Doc as markdown text, or `{:snooze, seconds}` on a 429."
+  @spec export_doc(String.t()) :: {:ok, String.t()} | {:snooze, pos_integer()} | {:error, term()}
   def export_doc(file_id) do
     case get(
            # Encode the id as a single path segment — it comes from a Drive API
@@ -82,6 +82,7 @@ defmodule RetrievalNode.Ingest.Drive do
            params: [mimeType: "text/markdown"]
          ) do
       {:ok, %{status: 200, body: body}} -> {:ok, to_string(body)}
+      {:ok, %{status: 429} = resp} -> {:snooze, retry_after(resp)}
       {:ok, %{status: status, body: body}} -> {:error, {:drive_http, status, truncate(body)}}
       {:error, reason} -> {:error, reason}
     end

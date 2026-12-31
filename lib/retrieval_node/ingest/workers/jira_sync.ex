@@ -20,7 +20,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
   `args["rechunk"]` (`Ingest.Rechunk`) first fetches every issue the source
   already holds again and stages it with `force: true`, then syncs as usual —
-  so it can replace a waiting plain sync without losing it.
+  so it can replace a waiting plain sync without losing it. A job that runs
+  again records where to resume in its args (`Ingest.Rechunk.checkpoint/3`).
 
   A 429 returns `{:snooze, seconds}` (parsed from `Retry-After`) so rate
   limits don't burn attempts.
@@ -44,7 +45,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
   alias RetrievalNode.Chunking
   alias RetrievalNode.Ingest
-  alias RetrievalNode.Ingest.{Jira, PendingChunks, SourceOwner}
+  alias RetrievalNode.Ingest.{Jira, PendingChunks, Rechunk, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
@@ -52,38 +53,45 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   @rechunk_batch 50
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"source_id" => source_id} = args}) do
+  def perform(%Oban.Job{args: %{"source_id" => source_id} = args} = job) do
     source = Repo.get!(Source, source_id)
 
     if Source.syncable?(source) do
-      if args["rechunk"], do: rechunk_and_sync(source), else: sync(source)
+      if args["rechunk"], do: rechunk_and_sync(source, job), else: sync(source)
     else
       Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
       {:cancel, :ineligible}
     end
   end
 
-  defp rechunk_and_sync(source) do
-    with :ok <- restage(source), do: sync(source)
+  defp rechunk_and_sync(source, job) do
+    {restaged, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
+    result = with :ok <- restaged, do: sync(source)
+
+    Rechunk.checkpoint(job, from, result)
   end
 
-  defp restage(source) do
+  # Stages the issues from `from` on. Returns the outcome and the first key a
+  # re-run still has to fetch.
+  defp restage(source, from) do
     source.id
     |> Ingest.issue_keys()
+    |> Enum.filter(&(&1 >= from))
+    |> Enum.sort()
     |> Enum.chunk_every(@rechunk_batch)
-    |> Enum.reduce_while(:ok, fn keys, :ok ->
+    |> Enum.reduce_while({:ok, nil}, fn keys, done ->
       case Jira.fetch_keys(keys) do
         {:ok, issues} ->
           rows = Enum.map(issues, &(source |> raw_row(&1) |> Map.put(:force, true)))
           {:ok, _ids} = PendingChunks.insert_raw_all(rows)
           SourceOwner.notify(source.id)
-          {:cont, :ok}
+          {:cont, done}
 
         {:error, {:not_configured, vars}} ->
-          {:halt, not_configured(source, vars)}
+          {:halt, {not_configured(source, vars), hd(keys)}}
 
         other ->
-          {:halt, other}
+          {:halt, {other, hd(keys)}}
       end
     end)
   end

@@ -233,8 +233,9 @@ defmodule RetrievalNode.Ingest do
 
   @doc """
   The Drive documents a source has indexed or has staged, as `%{doc_id, name}`
-  — what a re-chunk has to export again. A staged row's name wins over an
-  indexed one: it is the newer of the two.
+  — what a re-chunk has to export again. The newest staged row for a document
+  decides over what is indexed: its name is the current one, and a staged
+  deletion leaves the document out.
   """
   @spec drive_docs(binary()) :: [%{doc_id: String.t(), name: String.t() | nil}]
   def drive_docs(source_id) do
@@ -244,27 +245,34 @@ defmodule RetrievalNode.Ingest do
         select: %{
           doc_id: fragment("?->>'doc_id'", c.metadata),
           name: fragment("?->>'name'", c.metadata),
-          rank: 1
+          status: type(^"raw", :string),
+          rank: 1,
+          arrival: 0
         }
 
     staged =
       from p in PendingChunk,
-        where: p.source_id == ^source_id and p.status == "raw",
+        where: p.source_id == ^source_id and p.status in ["raw", "deleted"],
         select: %{
           doc_id: fragment("?->>'doc_id'", p.metadata),
           name: fragment("?->>'name'", p.metadata),
-          rank: 0
+          status: p.status,
+          rank: 0,
+          arrival: p.id
         }
 
     # One statement, so the owner moving a row from staged to indexed mid-read
     # can't hide a document.
     from(u in subquery(union(indexed, ^staged)),
       where: not is_nil(u.doc_id),
-      order_by: [u.doc_id, u.rank],
-      select: %{doc_id: u.doc_id, name: u.name}
+      # `pending_chunks.id` is arrival order.
+      order_by: [asc: u.doc_id, asc: u.rank, desc: u.arrival],
+      select: %{doc_id: u.doc_id, name: u.name, status: u.status}
     )
     |> Repo.all()
     |> Enum.uniq_by(& &1.doc_id)
+    |> Enum.reject(&(&1.status == "deleted"))
+    |> Enum.map(&Map.take(&1, [:doc_id, :name]))
   end
 
   @doc "The Jira issue keys a source has indexed or has staged, sorted."

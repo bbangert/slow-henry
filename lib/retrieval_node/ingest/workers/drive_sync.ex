@@ -22,9 +22,11 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   `args["rechunk"]` (`Ingest.Rechunk`) first exports every document the source
   already holds again and stages it with `force: true`, then syncs as usual —
-  so it can replace a waiting plain sync without losing it.
+  so it can replace a waiting plain sync without losing it. A job that runs
+  again records where to resume in its args (`Ingest.Rechunk.checkpoint/3`).
 
-  A 429 returns `{:snooze, seconds}`. An export failure stages the
+  A 429, on the feed or on an export, returns `{:snooze, seconds}` and stops
+  exporting; what was already exported is staged. Any other export failure stages the
   successes (idempotent via `chunk_key` on the owner's side) but does NOT
   advance the cursor — advancing past a Doc that failed to export would skip
   it forever, since it won't reappear in a later Changes page — and returns
@@ -49,7 +51,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   alias RetrievalNode.Chunking
   alias RetrievalNode.Ingest
-  alias RetrievalNode.Ingest.{Drive, PendingChunks, SourceOwner}
+  alias RetrievalNode.Ingest.{Drive, PendingChunks, Rechunk, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
@@ -58,37 +60,76 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   @rechunk_batch 50
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"source_id" => source_id} = args}) do
+  def perform(%Oban.Job{args: %{"source_id" => source_id} = args} = job) do
     source = Repo.get!(Source, source_id)
 
     if Source.syncable?(source) do
-      if args["rechunk"], do: rechunk_and_sync(source), else: sync(source)
+      if args["rechunk"], do: rechunk_and_sync(source, job), else: sync(source)
     else
       Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
       {:cancel, :ineligible}
     end
   end
 
-  # A failed export doesn't hold the sync back; it fails the job, to be retried.
-  defp rechunk_and_sync(source) do
-    restaged = restage(source)
+  # A failed export doesn't hold the sync back; it fails the job, to be
+  # retried. A rate limit does: the sync would run into it too.
+  defp rechunk_and_sync(source, job) do
+    {restaged, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
 
-    with :ok <- sync(source), do: restaged
+    result =
+      case restaged do
+        {:snooze, _} -> restaged
+        _ -> with :ok <- sync(source), do: restaged
+      end
+
+    Rechunk.checkpoint(job, from, result)
   end
 
-  defp restage(source) do
+  # Stages the documents from `from` on. Returns the outcome and the first
+  # document a re-run still has to export.
+  defp restage(source, from) do
     source.id
     |> Ingest.drive_docs()
+    |> Enum.filter(&(&1.doc_id >= from))
+    |> Enum.sort_by(& &1.doc_id)
     |> Enum.chunk_every(@rechunk_batch)
-    |> Enum.reduce(:ok, fn docs, result ->
-      exports = Enum.map(docs, &raw_row(source, &1))
+    |> Enum.reduce_while(nil, fn docs, failed ->
+      {exports, snooze} = export_all(source, docs)
       rows = for {:ok, row} <- exports, do: Map.put(row, :force, true)
 
       {:ok, _ids} = PendingChunks.insert_raw_all(rows)
       SourceOwner.notify(source.id)
 
-      if Enum.any?(exports, &export_failed?/1), do: {:error, :export_incomplete}, else: result
+      failed = failed || first_failed(docs, exports)
+
+      if snooze,
+        do: {:halt, {snooze, failed || Enum.at(docs, length(exports)).doc_id}},
+        else: {:cont, failed}
     end)
+    |> case do
+      {snooze, from} -> {snooze, from}
+      nil -> {:ok, nil}
+      from -> {{:error, :export_incomplete}, from}
+    end
+  end
+
+  defp first_failed(docs, exports) do
+    docs
+    |> Enum.zip(exports)
+    |> Enum.find_value(fn {doc, export} -> export_failed?(export) && doc.doc_id end)
+  end
+
+  # Exports in order up to the first rate limit: {results, nil | snooze}.
+  defp export_all(source, docs) do
+    {results, snooze} =
+      Enum.reduce_while(docs, {[], nil}, fn doc, {results, nil} ->
+        case raw_row(source, doc) do
+          {:snooze, _} = snooze -> {:halt, {results, snooze}}
+          result -> {:cont, {[result | results], nil}}
+        end
+      end)
+
+    {Enum.reverse(results), snooze}
   end
 
   # A document gone since it was indexed is the Changes feed's to remove.
@@ -110,10 +151,17 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   defp ingest(source, state, %{changed: changed, removed: removed, cursor: new_cursor}) do
     deletion_rows = Enum.map(removed, &deletion_row(source, &1))
-    results = Enum.map(changed, &raw_row(source, &1))
+    {results, snooze} = export_all(source, changed)
     content_rows = for {:ok, row} <- results, do: row
 
-    stage_and_maybe_advance(source, state, new_cursor, deletion_rows ++ content_rows, results)
+    outcome =
+      cond do
+        snooze -> snooze
+        Enum.any?(results, &match?({:error, _}, &1)) -> {:error, :export_incomplete}
+        true -> :ok
+      end
+
+    stage_and_maybe_advance(source, state, new_cursor, deletion_rows ++ content_rows, outcome)
   end
 
   defp deletion_row(source, doc_id) do
@@ -149,25 +197,27 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
            }}
         end
 
+      {:snooze, seconds} ->
+        {:snooze, seconds}
+
       {:error, reason} ->
         {:error, {doc.doc_id, reason}}
     end
   end
 
-  # Advancing the cursor past a Doc we failed to export would skip it forever
-  # (it won't reappear in the next Changes page), so the successes are still
-  # staged (idempotent via chunk_key on the owner's side) but the cursor is
-  # left put and {:error, :export_incomplete} is returned so Oban re-runs the
-  # page. Either way, whatever WAS staged is committed and notified — a
-  # partial page isn't held back waiting for the whole page to succeed.
-  defp stage_and_maybe_advance(source, state, new_cursor, rows, export_results) do
+  # Advancing the cursor past a Doc we didn't export would skip it forever (it
+  # won't reappear in the next Changes page), so unless `outcome` is :ok the
+  # successes are still staged (idempotent via chunk_key on the owner's side)
+  # but the cursor is left put, for Oban to re-run the page. Either way,
+  # whatever WAS staged is committed and notified — a partial page isn't held
+  # back waiting for the whole page to succeed.
+  defp stage_and_maybe_advance(source, state, new_cursor, rows, outcome) do
     {:ok, :ok} =
       Repo.transaction(
         fn ->
           if rows != [], do: {:ok, _ids} = PendingChunks.insert_raw_all(rows)
 
-          if not Enum.any?(export_results, &match?({:error, _}, &1)),
-            do: advance_watermark!(state, new_cursor)
+          if outcome == :ok, do: advance_watermark!(state, new_cursor)
 
           :ok
         end,
@@ -176,11 +226,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
     SourceOwner.notify(source.id)
 
-    if Enum.any?(export_results, &match?({:error, _}, &1)) do
-      {:error, :export_incomplete}
-    else
-      :ok
-    end
+    outcome
   end
 
   defp advance_watermark!(_state, nil), do: :ok

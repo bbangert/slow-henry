@@ -40,6 +40,29 @@ defmodule RetrievalNode.Ingest.RechunkTest do
     Req.Test.stub(__MODULE__, fun)
   end
 
+  # Runs a really inserted job (perform_job/2's has no id to update) and returns
+  # its result and the args a re-run would get.
+  defp run_job(worker, args) do
+    {:ok, job} = Oban.insert(worker.new(args))
+    result = worker.perform(job)
+    {result, Repo.reload!(job).args}
+  end
+
+  defp staged_doc(source, doc_id, attrs) do
+    Repo.insert!(
+      struct(
+        %PendingChunk{
+          source: "drive",
+          source_id: source.id,
+          source_type: "drive_folder",
+          natural_key: "drive:#{doc_id}",
+          metadata: %{"doc_id" => doc_id}
+        },
+        attrs
+      )
+    )
+  end
+
   describe "run/0" do
     test "enqueues a full or rechunking sync per syncable source, and writes no chunks" do
       git = source(:git_repo, "git")
@@ -117,26 +140,86 @@ defmodule RetrievalNode.Ingest.RechunkTest do
     test "a failed export fails the job, after the sync has run", %{drive: drive} do
       drive_stub(%{"d1" => {500, "boom"}, "gone" => {200, "# Back"}})
 
-      assert {:error, :export_incomplete} =
-               perform_job(DriveSync, %{"source_id" => drive.id, "rechunk" => true})
+      assert {{:error, :export_incomplete}, args} =
+               run_job(DriveSync, %{"source_id" => drive.id, "rechunk" => true})
 
+      # The retry starts at the document that failed.
+      assert args["rechunk_from"] == "d1"
       assert [%{natural_key: "drive:gone"}] = staged(drive)
       assert Repo.get_by!(SyncState, source_id: drive.id).cursor["start_page_token"] == "tok-1"
     end
 
-    test "a staged document's newer name wins", %{drive: drive} do
-      Repo.insert!(%PendingChunk{
-        source: "drive",
-        source_id: drive.id,
-        source_type: "drive_folder",
-        natural_key: "drive:d1",
-        raw_content: "# Renamed",
-        content_hash: "new",
-        metadata: %{"doc_id" => "d1", "name" => "Renamed"}
-      })
+    test "a rate-limited export stops there, and the re-run resumes there", %{drive: drive} do
+      chunk(drive, %{"doc_id" => "a", "name" => "A"})
+      drive_stub(%{"a" => {200, "# A"}, "d1" => {429, "slow down"}})
 
-      assert [%{doc_id: "d1", name: "Renamed"}, %{doc_id: "gone", name: "Gone"}] =
-               RetrievalNode.Ingest.drive_docs(drive.id)
+      # "gone" sorts after "d1": the stub would raise if it were exported.
+      assert {{:snooze, 60}, args} =
+               run_job(DriveSync, %{"source_id" => drive.id, "rechunk" => true})
+
+      assert args == %{"source_id" => drive.id, "rechunk" => true, "rechunk_from" => "d1"}
+      assert [%{natural_key: "drive:a"}] = staged(drive)
+      assert Repo.get_by!(SyncState, source_id: drive.id).cursor["start_page_token"] == "tok-0"
+
+      # "a" isn't stubbed any more, so exporting it again would raise.
+      drive_stub(%{"d1" => {200, "# One"}, "gone" => {404, "not found"}})
+
+      assert :ok = perform_job(DriveSync, args)
+      assert ["drive:a", "drive:d1"] = Enum.map(staged(drive), & &1.natural_key)
+    end
+
+    test "a feed rate-limited after the re-chunk leaves a plain sync to run", %{drive: drive} do
+      stub(:drive_req_options, fn conn ->
+        if conn.request_path =~ "export",
+          do: Plug.Conn.send_resp(conn, 200, "# Doc"),
+          else: Plug.Conn.send_resp(conn, 429, "slow down")
+      end)
+
+      assert {{:snooze, 60}, args} =
+               run_job(DriveSync, %{"source_id" => drive.id, "rechunk" => true})
+
+      assert args == %{"source_id" => drive.id}
+    end
+
+    test "a plain sync snoozes on a rate-limited export, keeping its cursor", %{drive: drive} do
+      changes =
+        for id <- ["x", "y", "z"] do
+          %{
+            "fileId" => id,
+            "file" => %{
+              "id" => id,
+              "name" => id,
+              "mimeType" => "application/vnd.google-apps.document"
+            }
+          }
+        end
+
+      stub(:drive_req_options, fn conn ->
+        cond do
+          conn.request_path =~ "/x/export" -> Plug.Conn.send_resp(conn, 200, "# X")
+          conn.request_path =~ "/y/export" -> Plug.Conn.send_resp(conn, 429, "slow down")
+          conn.request_path =~ "export" -> raise "exported past the rate limit"
+          true -> Req.Test.json(conn, %{"newStartPageToken" => "tok-1", "changes" => changes})
+        end
+      end)
+
+      assert {:snooze, 60} = perform_job(DriveSync, %{"source_id" => drive.id})
+      assert [%{natural_key: "drive:x", force: false}] = staged(drive)
+      assert Repo.get_by!(SyncState, source_id: drive.id).cursor["start_page_token"] == "tok-0"
+    end
+
+    test "the newest staged row decides a document's name, or drops it", %{drive: drive} do
+      for name <- ["Renamed", "Renamed again"] do
+        staged_doc(drive, "d1", %{
+          raw_content: "# x",
+          content_hash: name,
+          metadata: %{"doc_id" => "d1", "name" => name}
+        })
+      end
+
+      staged_doc(drive, "gone", %{status: "deleted"})
+
+      assert [%{doc_id: "d1", name: "Renamed again"}] = RetrievalNode.Ingest.drive_docs(drive.id)
     end
   end
 
@@ -170,14 +253,44 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       assert_received {:jql, "project = " <> _, nil}
     end
 
-    test "a 429 snoozes the job" do
+    test "a 429 snoozes the job, which resumes at the batch it stopped on" do
       jira = source(:jira_project, "jira", %{identifier: "P"})
-      chunk(jira, %{"issue_key" => "P-1"})
+      # Zero-padded, so key order is number order: 50 in the first batch.
+      for n <- 101..160, do: chunk(jira, %{"issue_key" => "P-#{n}"})
+      test_pid = self()
 
-      stub(:jira_req_options, fn conn -> Plug.Conn.send_resp(conn, 429, "slow down") end)
+      jira_stub = fn limited? ->
+        stub(:jira_req_options, fn conn ->
+          jql = Plug.Conn.fetch_query_params(conn).query_params["jql"]
+          send(test_pid, {:jql, jql})
+          keys = Regex.scan(~r/P-\d+/, jql)
 
-      assert {:snooze, 60} = perform_job(JiraSync, %{"source_id" => jira.id, "rechunk" => true})
-      assert staged(jira) == []
+          if limited?.(jql) do
+            Plug.Conn.send_resp(conn, 429, "slow down")
+          else
+            Req.Test.json(conn, %{
+              "issues" => for([key] <- keys, do: %{"key" => key, "fields" => %{}})
+            })
+          end
+        end)
+      end
+
+      jira_stub.(&(&1 =~ "P-151"))
+
+      assert {{:snooze, 60}, args} =
+               run_job(JiraSync, %{"source_id" => jira.id, "rechunk" => true})
+
+      assert args["rechunk_from"] == "P-151"
+      assert length(staged(jira)) == 50
+
+      assert_received {:jql, _}
+      assert_received {:jql, _}
+
+      jira_stub.(fn _ -> false end)
+      assert :ok = perform_job(JiraSync, args)
+
+      assert_received {:jql, "key in (\"P-151\"" <> _}
+      assert length(staged(jira)) == 60
     end
   end
 
@@ -193,8 +306,8 @@ defmodule RetrievalNode.Ingest.RechunkTest do
     chunk(drive, %{"doc_id" => "d1"})
 
     for {worker, held} <- [{JiraSync, jira}, {DriveSync, drive}] do
-      assert {:cancel, {:not_configured, [_ | _]}} =
-               perform_job(worker, %{"source_id" => held.id, "rechunk" => true})
+      assert {{:cancel, {:not_configured, [_ | _]}}, _args} =
+               run_job(worker, %{"source_id" => held.id, "rechunk" => true})
 
       assert staged(held) == []
     end

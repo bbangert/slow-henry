@@ -343,6 +343,37 @@ defmodule RetrievalNode.Chunking.MarkdownImplTest do
     end
   end
 
+  describe "where a fence ends" do
+    # A `#` line is a heading only outside a fence, so the breadcrumb of the
+    # text after it tells whether the fence had closed.
+    defp crumbs(source), do: source |> chunk() |> Enum.map(& &1.breadcrumb) |> Enum.uniq()
+
+    defp fenced(opener, closer) do
+      "# Top\n\n#{paragraph(100)}\n\n#{opener}\n#{paragraph(100)}\n#{closer}\n# Next\n\n#{paragraph(200)}"
+    end
+
+    test "a closer is indented at most three columns past its opener" do
+      for {opener, closer} <- [
+            {"```", "```"},
+            {"```", "   ```  "},
+            {"  ```", "     ```"},
+            {"- ```sh", "  ```"},
+            {"1. ~~~", "   ~~~"},
+            {"10. ```", "    ```"}
+          ] do
+        assert "Next" in crumbs(fenced(opener, closer)), inspect({opener, closer})
+      end
+
+      for {opener, closer} <- [{"```", "    ```"}, {"```", "\t```"}, {"  ```", "      ```"}] do
+        refute "Next" in crumbs(fenced(opener, closer)), inspect({opener, closer})
+      end
+    end
+
+    test "a list item's inline triple backticks don't open a fence" do
+      assert "Next" in crumbs(fenced("- ```mix test``` runs the suite", ""))
+    end
+  end
+
   test "a backtick line with a backtick after the fence is inline code, not a fence" do
     source = "```mix test``` runs them.\n\n#{paragraph(80)}\n\n# Real\n\n#{paragraph(80)}\n"
 

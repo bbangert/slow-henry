@@ -54,7 +54,9 @@ defmodule RetrievalNode.Chunking.MarkdownImpl do
   @heading ~r/\A {0,3}(\#{1,6})(?=[ \t]|\z)/
   # A backtick fence's info string can't contain a backtick: that line is
   # inline code, and reading it as a fence would swallow the rest of the file.
-  @fence ~r/\A {0,3}(?:(`{3,})[^`]*|(~{3,}).*)\z/
+  # A fence may follow a list marker (`- ```sh`); missing that opener would read
+  # its closer as one, to the same effect.
+  @fence ~r/\A( {0,3}(?:(?:[-+*]|\d{1,9}[.)])[ \t]{1,4})?)(?:(`{3,})[^`]*|(~{3,}).*)\z/
   # Emphasis around a run of text (`**Notes**`, `_Draft_`), not inside a word,
   # so `process_payment` keeps its underscore.
   @emphasis ~r/(?<![\w*])(\*{1,3}|_{1,3})(?=\S)(.+?)(?<=\S)\1(?![\w*])/u
@@ -187,19 +189,24 @@ defmodule RetrievalNode.Chunking.MarkdownImpl do
     |> String.replace(@escape, "\\1")
   end
 
+  # {the run of backticks or tildes, the column it starts at}, or nil.
   defp fence_opener(line) do
     case Regex.run(@fence, line) do
-      [_ | markers] -> Enum.find(markers, &(&1 != ""))
+      [_, prefix | runs] -> {Enum.find(runs, &(&1 != "")), byte_size(prefix)}
       nil -> nil
     end
   end
 
-  # Closed by a line of the same character, at least as long, and nothing else.
-  defp closes_fence?(line, opener) do
-    trimmed = String.trim(line)
+  # Closed by a run of the same character, at least as long, alone on its line
+  # and indented at most three columns past the opener's: deeper than that it
+  # is the fence's content.
+  defp closes_fence?(line, {run, column}) do
+    unindented = String.trim_leading(line, " ")
+    closer = String.trim_trailing(unindented)
 
-    String.starts_with?(trimmed, opener) and
-      String.trim_leading(trimmed, String.first(opener)) == ""
+    byte_size(line) - byte_size(unindented) <= column + 3 and
+      String.starts_with?(closer, run) and
+      String.trim_leading(closer, String.first(run)) == ""
   end
 
   # Each block gets the heading trail it sits under (a heading, its own).
