@@ -28,7 +28,12 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: ecto://postgres:${POSTGRES_PASSWORD:-postgres}@db/retrieval_node
+      # Separate variables, not DATABASE_URL: a password containing URL
+      # delimiters (/, @, :, #) would otherwise need percent-encoding.
+      PGHOST: db
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      PGDATABASE: retrieval_node
       # The host name clients use; the web UI rejects other origins.
       PHX_HOST: ${PHX_HOST:-localhost}
       # Embed through an external llama-server instead of in-process:

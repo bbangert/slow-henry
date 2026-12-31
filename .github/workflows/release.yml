@@ -125,8 +125,11 @@ jobs:
           test "$(docker exec app awk '/^Uid:/ {print $2}' /proc/1/status)" = 10001
           test "$(docker exec db psql -U postgres -d retrieval_node -Atc 'select count(*) > 0 from schema_migrations')" = t
           test "$(docker exec db psql -U postgres -d retrieval_node -Atc "select name from sources")" = hello-world
+          # Every executable the app shells out to. `env` bypasses the shell's
+          # kill builtin, which the BEAM cannot use.
           docker exec app gitleaks version
           docker exec app git --version
+          docker exec app env kill -0 1
 
       - name: Container logs
         if: failure()

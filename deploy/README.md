@@ -216,7 +216,7 @@ healthcheck (`/healthz`) has a 20 minute start period.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | (required) | Or `PGHOST` + `PGDATABASE` (with `PGUSER`, `PGPASSWORD`, `PGPORT`). |
+| `DATABASE_URL` | (required) | Or `PGHOST` + `PGDATABASE` (with `PGUSER`, `PGPASSWORD`, `PGPORT`), which take the password as-is; in the URL, percent-encode any `/`, `@`, `:` or `#` in it. |
 | `SECRET_KEY_BASE` | generated | Generated on first boot and kept in `/data/secret_key_base`. |
 | `PHX_HOST` | `localhost` | Host name clients use to reach the server. |
 | `PORT` | `4000` | HTTP port inside the container. |
