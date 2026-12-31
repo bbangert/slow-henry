@@ -1,15 +1,32 @@
 defmodule RetrievalNode.SourcesFile do
   @moduledoc """
-  `sources.toml` is the source of truth for the git repos that are indexed.
-  It is git-ignored (it names private repos); `sources.example.toml` is the
-  template.
+  `sources.toml` is the source of truth for the git repos, Jira projects and
+  Drive folders that are indexed. It is git-ignored (it names private repos);
+  `sources.example.toml` is the template.
 
       [[git]]
       name = "adr"                                  # display name; sets the mirror slug at creation
       url = "https://github.com/my-org/adr.git"     # clone URL (the source identity)
       # active = false                              # keep indexed chunks, stop syncing
 
-  The `name` becomes the mirror directory and the `repo` slug on chunks (and in
+      [[jira]]
+      project = "ENG"                               # project key (the source identity)
+      # active = false
+
+      [[drive]]
+      folder = "0AbCdEf"                            # folder id (the source identity)
+      # name = "handbook"                           # default "Drive: <folder>"
+      # active = false
+
+  Credentials are not in the file: see `Ingest.Jira` and `Ingest.Drive`. An
+  entry without them is still registered; its syncs are cancelled with a
+  warning naming the missing variables.
+
+  **A Drive folder id does not restrict what is synced**: it is only the
+  source's identity, and each `[[drive]]` source indexes every Google Doc its
+  credentials see change. So declare one.
+
+  A git `name` becomes the mirror directory and the `repo` slug on chunks (and in
   MCP `list_repos`) when the source is created. Renaming a source later only
   changes its display name: the original slug is pinned in
   `config["mirror_slug"]`. A new entry may not reuse any existing git source's
@@ -21,11 +38,15 @@ defmodule RetrievalNode.SourcesFile do
     * an entry with no matching source is **added** and gets its first sync;
     * a known one whose name or `active` flag differs is **updated**;
       re-activation triggers a sync;
-    * a git source in the database but no longer in the file is
-      **deactivated** — never deleted, so its chunks stay searchable and
-      putting it back resumes from its cursor.
+    * a source of a **managed type** that is in the database but no longer in
+      the file is **deactivated** — never deleted, so its chunks stay
+      searchable and putting it back resumes from its cursor.
 
-  Jira and Drive are still registered by `mix rn.seed` from their credentials.
+  Git is always managed. Jira and Drive are each managed only while the file
+  has at least one table of that type, so a file that never mentions them
+  leaves sources registered by `mix rn.seed` alone. It follows that removing
+  the last `[[jira]]` or `[[drive]]` table deactivates nothing: keep the table
+  with `active = false` instead.
   """
 
   import Ecto.Query
@@ -35,16 +56,21 @@ defmodule RetrievalNode.SourcesFile do
   alias RetrievalNode.Retrieval.Source
 
   @default_path "sources.toml"
-  @managed_types [:git_repo]
+  @always_managed [:git_repo]
   # One optional leading dot (GitHub's org-profile repo is `.github`), then an
   # alphanumeric: `.`, `..`, `./x` and `../x` stay rejected. The name is also the
   # default mirror slug; GitMirror.mirror_path/1 adds Path.safe_relative/1.
   @name_format ~r/\A\.?[A-Za-z0-9][A-Za-z0-9._-]*\z/
   @url_schemes ~w(https:// http:// ssh:// git:// file://)
+  # Also keeps the key safe to interpolate into JQL.
+  @project_format ~r/\A[A-Z][A-Z0-9_]*\z/
+  @folder_format ~r/\A[A-Za-z0-9_-]+\z/
+  # Section => what its identifier is called, for error messages.
+  @sections [{"git", "url"}, {"jira", "project"}, {"drive", "folder"}]
 
   @typedoc "A source as the file wants it."
   @type entry :: %{
-          source_type: :git_repo,
+          source_type: :git_repo | :jira_project | :drive_folder,
           identifier: String.t(),
           name: String.t(),
           active: boolean()
@@ -71,11 +97,8 @@ defmodule RetrievalNode.SourcesFile do
   @spec parse(map()) :: {:ok, [entry()]} | {:error, String.t()}
   def parse(doc) do
     with :ok <- known_sections(doc),
-         {:ok, raw} <- git_tables(doc),
-         {:ok, git} <- collect(raw),
-         :ok <- unique(git, :name),
-         :ok <- unique(git, :identifier) do
-      {:ok, git}
+         {:ok, sections} <- map_while(@sections, &section(doc, &1)) do
+      {:ok, Enum.concat(sections)}
     end
   end
 
@@ -85,7 +108,8 @@ defmodule RetrievalNode.SourcesFile do
   """
   @spec plan([entry()]) :: {:ok, [change()]} | {:error, String.t()}
   def plan(entries) do
-    existing = Repo.all(from s in Source, where: s.source_type in ^@managed_types)
+    managed = Enum.uniq(@always_managed ++ Enum.map(entries, & &1.source_type))
+    existing = Repo.all(from s in Source, where: s.source_type in ^managed)
     by_key = Map.new(existing, &{{&1.source_type, &1.identifier}, &1})
     wanted = MapSet.new(entries, &{&1.source_type, &1.identifier})
 
@@ -112,10 +136,11 @@ defmodule RetrievalNode.SourcesFile do
   defp same?(s, e), do: s.name == e.name and s.active == e.active
 
   defp check_slugs(planned, existing) do
-    by_slug = Map.new(existing, &{Source.mirror_slug(&1), &1})
+    by_slug =
+      for %{source_type: :git_repo} = s <- existing, into: %{}, do: {Source.mirror_slug(s), s}
 
     Enum.find_value(planned, :ok, fn
-      {:add, e} -> slug_conflict(e, Map.get(by_slug, e.name))
+      {:add, %{source_type: :git_repo} = e} -> slug_conflict(e, Map.get(by_slug, e.name))
       _ -> nil
     end)
   end
@@ -226,10 +251,12 @@ defmodule RetrievalNode.SourcesFile do
 
   # The slug an update pins into `config["mirror_slug"]`, or `nil` when the name
   # is unchanged or a slug is already pinned.
-  defp pinned_slug(%Source{} = s, e) do
+  defp pinned_slug(%Source{source_type: :git_repo} = s, e) do
     if s.name != e.name and is_nil(Map.get(s.config || %{}, "mirror_slug")),
       do: Source.mirror_slug(s)
   end
+
+  defp pinned_slug(%Source{}, _entry), do: nil
 
   # --- reading / validation ---
 
@@ -258,68 +285,115 @@ defmodule RetrievalNode.SourcesFile do
   end
 
   defp known_sections(doc) do
-    case Map.keys(doc) -- ~w(git) do
+    case Map.keys(doc) -- Enum.map(@sections, &elem(&1, 0)) do
       [] -> :ok
       unknown -> {:error, "unknown section(s) #{Enum.join(unknown, ", ")}"}
     end
   end
 
-  defp git_tables(doc) do
-    case Map.get(doc, "git", []) do
-      list when is_list(list) -> {:ok, list}
-      _ -> {:error, "`git` must be an array of tables ([[git]])"}
+  defp section(doc, {name, identifier_label}) do
+    with {:ok, raw} <- tables(doc, name),
+         {:ok, entries} <- map_while(Enum.with_index(raw, 1), &positioned(name, &1)),
+         # Jira names derive from the project, so check identifiers first.
+         :ok <- unique(entries, :identifier, identifier_label),
+         :ok <- unique(entries, :name, "name") do
+      {:ok, entries}
     end
   end
 
-  defp collect(raw) do
-    raw
-    |> Enum.with_index(1)
-    |> Enum.reduce_while({:ok, []}, fn {item, i}, {:ok, acc} ->
-      case git_entry(item) do
-        {:ok, e} -> {:cont, {:ok, [e | acc]}}
-        {:error, msg} -> {:halt, {:error, "[[git]] ##{i}: #{msg}"}}
+  defp tables(doc, name) do
+    case Map.get(doc, name, []) do
+      list when is_list(list) -> {:ok, list}
+      _ -> {:error, "`#{name}` must be an array of tables ([[#{name}]])"}
+    end
+  end
+
+  defp positioned(section, {item, i}) do
+    case entry(section, item) do
+      {:ok, e} -> {:ok, e}
+      {:error, msg} -> {:error, "[[#{section}]] ##{i}: #{msg}"}
+    end
+  end
+
+  # Maps over `list`, stopping at the first `{:error, _}`.
+  defp map_while(list, fun) do
+    list
+    |> Enum.reduce_while({:ok, []}, fn item, {:ok, acc} ->
+      case fun.(item) do
+        {:ok, value} -> {:cont, {:ok, [value | acc]}}
+        error -> {:halt, error}
       end
     end)
     |> case do
-      {:ok, entries} -> {:ok, Enum.reverse(entries)}
+      {:ok, values} -> {:ok, Enum.reverse(values)}
       error -> error
     end
   end
 
-  defp git_entry(%{"name" => name, "url" => url} = item)
+  defp entry("git", %{"name" => name, "url" => url} = item)
        when is_binary(name) and is_binary(url) do
-    active = Map.get(item, "active", true)
-    unknown = Map.keys(item) -- ~w(name url active)
-
     cond do
-      unknown != [] ->
-        {:error, "unknown key(s) #{Enum.join(unknown, ", ")}"}
-
       not Regex.match?(@name_format, name) ->
         {:error, "invalid name #{inspect(name)}"}
 
       not Enum.any?(@url_schemes, &String.starts_with?(url, &1)) ->
         {:error, "invalid url #{inspect(url)}"}
 
+      true ->
+        build(item, ~w(name url), :git_repo, url, name)
+    end
+  end
+
+  defp entry("git", _), do: {:error, "`name` and `url` are required strings"}
+
+  defp entry("jira", %{"project" => project} = item) when is_binary(project) do
+    if Regex.match?(@project_format, project),
+      do: build(item, ~w(project), :jira_project, project, "Jira: #{project}"),
+      else: {:error, "invalid project key #{inspect(project)} (e.g. \"ENG\")"}
+  end
+
+  defp entry("jira", _), do: {:error, "`project` is a required string"}
+
+  defp entry("drive", %{"folder" => folder} = item) when is_binary(folder) do
+    name = Map.get(item, "name", "Drive: #{folder}")
+
+    cond do
+      not Regex.match?(@folder_format, folder) ->
+        {:error, "invalid folder id #{inspect(folder)}"}
+
+      not is_binary(name) or String.trim(name) == "" ->
+        {:error, "`name` must be a non-empty string"}
+
+      true ->
+        build(item, ~w(folder name), :drive_folder, folder, name)
+    end
+  end
+
+  defp entry("drive", _), do: {:error, "`folder` is a required string"}
+
+  # The checks every table shares: no unknown keys, a boolean `active`.
+  defp build(item, keys, source_type, identifier, name) do
+    active = Map.get(item, "active", true)
+    unknown = Map.keys(item) -- ["active" | keys]
+
+    cond do
+      unknown != [] ->
+        {:error, "unknown key(s) #{Enum.join(unknown, ", ")}"}
+
       not is_boolean(active) ->
         {:error, "`active` must be true or false"}
 
       true ->
-        {:ok, %{source_type: :git_repo, identifier: url, name: name, active: active}}
+        {:ok, %{source_type: source_type, identifier: identifier, name: name, active: active}}
     end
   end
 
-  defp git_entry(_), do: {:error, "`name` and `url` are required strings"}
-
-  defp unique(entries, key) do
+  defp unique(entries, key, label) do
     case entries
          |> Enum.frequencies_by(&Map.fetch!(&1, key))
          |> Enum.find(fn {_, n} -> n > 1 end) do
-      nil ->
-        :ok
-
-      {value, _} ->
-        {:error, "duplicate #{if key == :identifier, do: "url", else: key} #{inspect(value)}"}
+      nil -> :ok
+      {value, _} -> {:error, "duplicate #{label} #{inspect(value)}"}
     end
   end
 end

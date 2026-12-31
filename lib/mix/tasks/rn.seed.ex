@@ -15,11 +15,9 @@ defmodule Mix.Tasks.Rn.Seed do
 
   ## Jira / Drive (only when credentials are present)
 
-  Neither client reads credentials from the environment on its own (see
-  `RetrievalNode.Ingest.Jira`/`Drive` moduledocs — they read
-  `config :retrieval_node, :jira/:drive`, normally set at deploy time). This
-  task is the one place that maps env vars to that config, so credentials can
-  be supplied straight from the shell for a first seed:
+  `sources.toml` (see `RetrievalNode.SourcesFile`) registers these too, and is
+  the only way in a release. The app reads the same credential variables at boot
+  (`config/runtime.exs`); this task also sets the config for its own VM:
 
     * Jira: `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PROJECT_KEY`
       (all four required — the last becomes the JQL project and the source's
@@ -29,10 +27,11 @@ defmodule Mix.Tasks.Rn.Seed do
       Drive regardless, so this is a display slug, not a filter).
 
   Whichever process actually *runs* the enqueued sync job (the dev server or
-  the production Oban instance) needs these same env vars at its own boot —
-  setting them only for this task's shell configures the source, not that
-  other process. When a var is missing, the source is left unregistered and a
-  `SKIPPED` line names exactly what to set.
+  the production Oban instance) needs the credential variables at its own boot.
+  Drive can instead use a refresh token there (`GOOGLE_*`, see
+  `RetrievalNode.Google.OAuth`), but this task only registers Drive when
+  `DRIVE_ACCESS_TOKEN` is set. When a var is missing, the source is left
+  unregistered and a `SKIPPED` line names exactly what to set.
 
   ## Idempotency
 

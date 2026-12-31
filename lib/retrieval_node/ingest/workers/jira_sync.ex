@@ -73,6 +73,9 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
       {:snooze, seconds} ->
         {:snooze, seconds}
 
+      {:error, {:not_configured, vars}} ->
+        not_configured(source, vars)
+
       {:error, reason} ->
         {:error, reason}
     end
@@ -147,6 +150,17 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
       last_synced_at: DateTime.utc_now()
     })
     |> Repo.update!()
+  end
+
+  # Retrying can't help until the server restarts with credentials. Cancelling
+  # records the reason on the job and leaves `last_synced_at` alone; the next
+  # cron tick tries again.
+  defp not_configured(source, vars) do
+    Logger.warning(
+      "source=#{source.name} not synced: credentials missing, set #{Enum.join(vars, ", ")}"
+    )
+
+    {:cancel, {:not_configured, vars}}
   end
 
   defp get_or_create_sync_state(source_id) do

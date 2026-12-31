@@ -223,11 +223,55 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `SOURCES_FILE` | `/config/sources.toml` | Applied on every start; skipped if absent. |
 | `SKIP_MIGRATIONS` | unset | `true` or `1` to not migrate on start. |
 | `EMBEDDING_ENDPOINT` | unset | External llama-server for embeddings. |
+| `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira Cloud (`https://you.atlassian.net`); all three are needed. |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; see below. |
+| `DRIVE_ACCESS_TOKEN` | unset | Static Drive token instead of the three above; expires after about an hour. |
 | `POOL_SIZE`, `ECTO_IPV6` | `20`, unset | Database connection settings. |
 | `GIT_MIRROR_ROOT` | `/data/git-mirrors` | Bare git mirrors. |
 | `BUMBLEBEE_CACHE_DIR` | `/data/bumblebee` | Downloaded models. |
 
-Jira and Drive are not set up through this image: `sources.toml` covers git only.
+A blank variable counts as unset.
+
+### Jira and Drive
+
+Declare them in `sources.toml` next to the git repos (see
+`sources.example.toml`) and set the variables above. An entry whose credentials
+are missing does not stop the boot: its syncs are cancelled with a warning that
+names the variables.
+
+The file deactivates Jira (or Drive) sources it does not list only while it has
+at least one `[[jira]]` (or `[[drive]]`) table. Sources registered earlier by
+`mix rn.seed` are otherwise left alone; to stop the last one, keep its table
+with `active = false`.
+
+Drive indexes every Google Doc the account sees change after the first sync; the
+`folder` id does not restrict it.
+
+#### Getting a Google refresh token
+
+The app has no consent screen, so do this once on your own machine.
+
+1. In the Google Cloud console, enable the Drive API, set up the OAuth consent
+   screen and create an OAuth client of type **Desktop app**. Use an *Internal*
+   audience, or publish the app: refresh tokens of an external app left in
+   *Testing* expire after 7 days.
+2. Open this URL (with your client id) and grant access:
+
+   ```
+   https://accounts.google.com/o/oauth2/v2/auth?client_id=CLIENT_ID&redirect_uri=http://127.0.0.1:8765&response_type=code&scope=https://www.googleapis.com/auth/drive.readonly&access_type=offline&prompt=consent
+   ```
+
+3. The browser lands on a page that fails to load. Copy the `code` parameter
+   from its address bar and exchange it:
+
+   ```
+   curl https://oauth2.googleapis.com/token \
+     -d client_id=CLIENT_ID -d client_secret=CLIENT_SECRET \
+     -d code=CODE -d redirect_uri=http://127.0.0.1:8765 \
+     -d grant_type=authorization_code
+   ```
+
+4. Set `refresh_token` from the response as `GOOGLE_REFRESH_TOKEN`.
 
 ### Volumes
 
