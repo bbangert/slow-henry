@@ -32,9 +32,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   one owner ever exists per `source_id` at a time (`Registry, keys: :unique`
   is the actual uniqueness guarantee — nothing else enforces it). It stops
   itself after `@idle_ms` of inactivity (90 active sources should not mean 90
-  live processes between syncs), except while a `"reembed"` row is backing off
-  after a failure: an inactive or denied source has no sync to start an owner
-  for it again. `:transient` restart means that normal stop
+  live processes between syncs) — `:transient` restart means that normal stop
   is left alone, but a crash (a poison file this process's own `try/rescue`
   didn't contain, a NIF-level fault) is restarted by `SourceSupervisor`.
 
@@ -321,8 +319,6 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     cond do
       paused?(state) -> {:noreply, state}
       PendingChunks.drainable?(state.source_id) -> {:noreply, state, {:continue, :drain}}
-      # Backing off: stay, and look again after another idle period.
-      PendingChunks.reembed_pending?(state.source_id) -> {:noreply, state, @idle_ms}
       true -> {:stop, :normal, state}
     end
   end

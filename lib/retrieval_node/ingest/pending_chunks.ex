@@ -180,12 +180,12 @@ defmodule RetrievalNode.Ingest.PendingChunks do
   only means something for `profile`, the space the batch was embedded in, so
   both are written together.
   """
-  @spec advance_reembed(PendingChunk.t(), Ecto.UUID.t(), String.t()) :: :ok
-  def advance_reembed(%PendingChunk{status: "reembed"} = row, last_chunk_id, profile) do
+  @spec advance_reembed(PendingChunk.t(), String.t(), String.t()) :: :ok
+  def advance_reembed(%PendingChunk{status: "reembed"} = row, last_chunk_key, profile) do
     Repo.update_all(by_ids([row.id]),
       set: [
         content_hash: profile,
-        metadata: %{"after" => last_chunk_id},
+        metadata: %{"after" => last_chunk_key},
         attempts: 0,
         updated_at: DateTime.utc_now()
       ]
@@ -195,16 +195,16 @@ defmodule RetrievalNode.Ingest.PendingChunks do
   end
 
   @doc """
-  Whether `source_id` has a reembed row still to be finished, including one that
-  is backing off and so not yet `drainable?/1`.
+  The reembed row `id` if it is still to be finished (backing off or not), or
+  nil once it is done, replaced or given up on.
   """
-  @spec reembed_pending?(binary()) :: boolean()
-  def reembed_pending?(source_id) do
+  @spec unfinished_reembed(integer()) :: PendingChunk.t() | nil
+  def unfinished_reembed(id) do
     from(p in PendingChunk,
-      where: p.source_id == ^source_id and p.status == "reembed",
+      where: p.id == ^id and p.status == "reembed",
       where: p.attempts < ^SourceOwner.max_file_attempts()
     )
-    |> Repo.exists?()
+    |> Repo.one()
   end
 
   @doc "Fetch one staging row by id (raises if missing)."
@@ -312,11 +312,10 @@ defmodule RetrievalNode.Ingest.PendingChunks do
   end
 
   @doc """
-  Distinct `source_id`s with at least one drainable row, or a reembed row that
-  is backing off — `Ingest.ResumeCoordinator`'s boot-time query, so a restart
-  drains every source that still has staged work (bounded concurrency) rather
-  than waiting for that source's next discovery run, which a reembed row's
-  source may not have.
+  Distinct `source_id`s with at least one drainable row — `Ingest.ResumeCoordinator`'s
+  boot-time query, so a restart drains every source that still has staged work
+  (bounded concurrency) rather than waiting for that source's next discovery
+  run.
   """
   @spec pending_source_ids() :: [binary()]
   def pending_source_ids do
@@ -325,9 +324,7 @@ defmodule RetrievalNode.Ingest.PendingChunks do
     from(p in PendingChunk,
       where: p.status in @drainable_statuses,
       where: p.attempts < ^max_attempts,
-      where:
-        p.status == "reembed" or is_nil(p.retry_after) or
-          p.retry_after <= ^DateTime.utc_now(),
+      where: is_nil(p.retry_after) or p.retry_after <= ^DateTime.utc_now(),
       distinct: true,
       select: p.source_id
     )

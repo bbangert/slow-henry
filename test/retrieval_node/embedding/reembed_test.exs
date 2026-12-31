@@ -207,6 +207,8 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       switch_profile()
 
       assert Reembed.hand_over(source.id) == :ok
+      [row] = mailbox()
+      assert {:snooze, _} = perform_job(ReembedSync, %{"row_id" => row.id})
       wait_until(fn -> mailbox() == [] end)
       Enum.each(stale, &assert_reembedded/1)
     end
@@ -299,7 +301,25 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       assert mailbox() == []
     end
 
-    test "an owner stays, and a restart finds it, while a reembed row backs off" do
+    test "the row and its wake-up job are staged together" do
+      source = source()
+      chunk(source, "stale")
+      switch_profile()
+
+      assert Reembed.hand_over(source.id) == :ok
+      assert [row] = mailbox()
+      assert_enqueued(worker: ReembedSync, args: %{row_id: row.id})
+
+      # A newer row replaces it and has a job of its own.
+      assert Reembed.hand_over(source.id) == :ok
+      [_, newer] = mailbox()
+      assert_enqueued(worker: ReembedSync, args: %{row_id: newer.id})
+      PendingChunks.collapse_source(source.id)
+      assert perform_job(ReembedSync, %{"row_id" => row.id}) == :ok
+    end
+
+    test "the wake-up job repeats until the row is finished, however it was missed" do
+      Application.put_env(:retrieval_node, :source_owner_notify, true)
       source = source(active: false)
       stale = chunk(source, "stale")
       switch_profile()
@@ -307,26 +327,21 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       later = DateTime.add(DateTime.utc_now(), 3600)
       :ok = PendingChunks.mark_failure(row, :boom, later)
 
-      refute PendingChunks.drainable?(source.id)
-      assert PendingChunks.pending_source_ids() == [source.id]
+      # Backing off: nothing to drain yet, but the job stays.
+      assert {:snooze, seconds} = perform_job(ReembedSync, %{"row_id" => row.id})
+      assert seconds > 0
+      SourceOwner.stop(source.id)
+      assert [%{status: "reembed"}] = mailbox()
 
-      assert {:ok, %{applied: 0}} = SourceOwner.drain(source.id)
-      owner = SourceOwner.whereis(source.id)
-      send(owner, :timeout)
-      assert %{source_id: _} = :sys.get_state(owner)
-
-      # Once due, the next idle period picks it up.
+      # Due, with no owner running: the next wake-up starts one.
       Repo.update_all(PendingChunk, set: [retry_after: nil])
-      send(owner, :timeout)
+      assert {:snooze, _} = perform_job(ReembedSync, %{"row_id" => row.id})
       wait_until(fn -> mailbox() == [] end)
       assert_reembedded(stale)
-
-      ref = Process.monitor(owner)
-      send(owner, :timeout)
-      assert_receive {:DOWN, ^ref, :process, ^owner, :normal}
+      assert perform_job(ReembedSync, %{"row_id" => row.id}) == :ok
     end
 
-    test "a row that was given up on holds neither an owner nor a restart" do
+    test "the wake-up job ends when the row is given up on" do
       source = source()
       row = PendingChunks.insert_reembed(source, @other)
 
@@ -334,8 +349,7 @@ defmodule RetrievalNode.Embedding.ReembedTest do
         set: [attempts: SourceOwner.max_file_attempts()]
       )
 
-      refute PendingChunks.reembed_pending?(source.id)
-      assert PendingChunks.pending_source_ids() == []
+      assert perform_job(ReembedSync, %{"row_id" => row.id}) == :ok
     end
 
     test "any other failure marks the row and keeps its place" do

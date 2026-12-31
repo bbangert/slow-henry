@@ -15,6 +15,8 @@ defmodule RetrievalNode.Embedding.Reembed do
     * any other source (Jira, Drive, inactive or denied git) has no content to
       re-stage, so it gets one `"reembed"` row in its `pending_chunks` mailbox,
       and its owner re-embeds the stored chunks a batch at a time (`apply/1`).
+      Such a source may have no sync to wake its owner, so the row gets a job
+      of its own that does, until the row is finished (`wake/1`).
 
   Both resume by themselves after a restart or an embedding outage, and only
   stale chunks are redone.
@@ -38,6 +40,8 @@ defmodule RetrievalNode.Embedding.Reembed do
   @scan_timeout :timer.minutes(10)
   # How long to wait for a running sync before asking it for a full one again.
   @busy_snooze_s 60
+  # How often a reembed row's owner is woken.
+  @wake_s 60
 
   @doc """
   Queues the re-embed of every source with stale chunks, or only of the
@@ -126,9 +130,36 @@ defmodule RetrievalNode.Embedding.Reembed do
     end
   end
 
+  # The row and the job that wakes its owner commit together, so there is never
+  # one without the other. Each row has its own job: one that is just finishing
+  # for an older row can't stand in for this one.
   defp stage(source, profile) do
-    PendingChunks.insert_reembed(source, profile)
-    SourceOwner.notify(source.id)
+    {:ok, _job} =
+      Repo.transaction(fn ->
+        row = PendingChunks.insert_reembed(source, profile)
+        {:ok, job} = Oban.insert(ReembedSync.new(%{"row_id" => row.id}))
+        job
+      end)
+
+    :ok
+  end
+
+  @doc """
+  Wakes the owner of a `"reembed"` row, and asks to be run again while the row
+  is unfinished. `SourceOwner.notify/1` is only a hint: it can reach an owner
+  that is stopping, and nothing else starts one for a row that is backing off.
+  The result is an Oban `perform/1` return value.
+  """
+  @spec wake(integer()) :: :ok | {:snooze, pos_integer()}
+  def wake(row_id) do
+    case PendingChunks.unfinished_reembed(row_id) do
+      nil ->
+        :ok
+
+      row ->
+        SourceOwner.notify(row.source_id)
+        {:snooze, @wake_s}
+    end
   end
 
   @doc """
@@ -151,9 +182,10 @@ defmodule RetrievalNode.Embedding.Reembed do
       |> where(source_id: ^row.source_id)
       |> Chunk.stale(profile)
       |> past(cursor(row, profile))
-      |> order_by([c], c.id)
+      # By chunk_key, which the (source_id, chunk_key) index serves directly.
+      |> order_by([c], c.chunk_key)
       |> limit(^size)
-      |> select([c], struct(c, [:id, :context_breadcrumb, :content, :metadata]))
+      |> select([c], struct(c, [:id, :chunk_key, :context_breadcrumb, :content, :metadata]))
       |> Repo.all()
 
     embedded = embed(chunks)
@@ -164,7 +196,7 @@ defmodule RetrievalNode.Embedding.Reembed do
 
         if length(chunks) < size,
           do: PendingChunks.delete_by_ids([row.id]),
-          else: PendingChunks.advance_reembed(row, List.last(chunks).id, profile)
+          else: PendingChunks.advance_reembed(row, List.last(chunks).chunk_key, profile)
 
         :ok
       end)
@@ -178,7 +210,7 @@ defmodule RetrievalNode.Embedding.Reembed do
   defp cursor(_row, _profile), do: nil
 
   defp past(query, nil), do: query
-  defp past(query, id), do: where(query, [c], c.id > ^id)
+  defp past(query, key), do: where(query, [c], c.chunk_key > ^key)
 
   # The embedder input is rebuilt from the stored breadcrumb and content. That
   # is exact for every chunk except top-level tree-sitter code, whose "defines:"
