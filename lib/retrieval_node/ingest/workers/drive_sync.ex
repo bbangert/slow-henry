@@ -21,16 +21,19 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   batch.
 
   `args["rechunk"]` (`Ingest.Rechunk`) first exports every document the source
-  already holds again and stages it with `force: true`, then syncs as usual —
-  so it can replace a waiting plain sync without losing it. A job that runs
-  again records where to resume in its args (`Ingest.Rechunk.checkpoint/3`).
+  already holds again and stages it with `force: true`, one batch per run
+  (`Ingest.Rechunk.checkpoint/2`), then syncs as usual — so it can replace a
+  waiting plain sync without losing it. A document that fails to export there
+  keeps its old chunks and is logged; a batch in which nothing could be
+  exported fails the job, to be retried.
 
-  A 429, on the feed or on an export, returns `{:snooze, seconds}` and stops
-  exporting; what was already exported is staged. Any other export failure stages the
-  successes (idempotent via `chunk_key` on the owner's side) but does NOT
-  advance the cursor — advancing past a Doc that failed to export would skip
-  it forever, since it won't reappear in a later Changes page — and returns
-  `{:error, :export_incomplete}` so Oban retries the whole page.
+  A rate limit, on the feed or on an export, returns `{:snooze, seconds}` and
+  stops exporting; what was already exported is staged. In the usual sync, any
+  other export failure stages the successes (idempotent via `chunk_key` on the
+  owner's side) but does NOT advance the cursor — advancing past a Doc that
+  failed to export would skip it forever, since it won't reappear in a later
+  Changes page — and returns `{:error, :export_incomplete}` so Oban retries the
+  whole page.
   """
   use Oban.Worker,
     queue: :sync,
@@ -55,8 +58,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
-  # Staged and handed to the owner this many at a time, so a large folder is
-  # applied while it is still being exported.
+  # Documents a re-chunking job exports per run: few enough to finish well
+  # within Lifeline's rescue.
   @rechunk_batch 50
 
   @impl Oban.Worker
@@ -71,52 +74,66 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     end
   end
 
-  # A failed export doesn't hold the sync back; it fails the job, to be
-  # retried. A rate limit does: the sync would run into it too.
   defp rechunk_and_sync(source, job) do
-    {restaged, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
+    {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
+    :ok = Rechunk.checkpoint(job, from)
 
-    result =
-      case restaged do
-        {:snooze, _} -> restaged
-        _ -> with :ok <- sync(source), do: restaged
-      end
-
-    Rechunk.checkpoint(job, from, result)
-  end
-
-  # Stages the documents from `from` on. Returns the outcome and the first
-  # document a re-run still has to export.
-  defp restage(source, from) do
-    source.id
-    |> Ingest.drive_docs()
-    |> Enum.filter(&(&1.doc_id >= from))
-    |> Enum.sort_by(& &1.doc_id)
-    |> Enum.chunk_every(@rechunk_batch)
-    |> Enum.reduce_while(nil, fn docs, failed ->
-      {exports, snooze} = export_all(source, docs)
-      rows = for {:ok, row} <- exports, do: Map.put(row, :force, true)
-
-      {:ok, _ids} = PendingChunks.insert_raw_all(rows)
-      SourceOwner.notify(source.id)
-
-      failed = failed || first_failed(docs, exports)
-
-      if snooze,
-        do: {:halt, {snooze, failed || Enum.at(docs, length(exports)).doc_id}},
-        else: {:cont, failed}
-    end)
-    |> case do
-      {snooze, from} -> {snooze, from}
-      nil -> {:ok, nil}
-      from -> {{:error, :export_incomplete}, from}
+    cond do
+      outcome != :ok -> outcome
+      from -> {:snooze, 1}
+      true -> sync(source)
     end
   end
 
-  defp first_failed(docs, exports) do
-    docs
-    |> Enum.zip(exports)
-    |> Enum.find_value(fn {doc, export} -> export_failed?(export) && doc.doc_id end)
+  # Stages one batch of the documents from `from` on. Returns the outcome and
+  # the first document a later run still has to export, nil when none is left.
+  defp restage(source, from) do
+    {batch, rest} =
+      source.id
+      |> Ingest.drive_docs()
+      |> Enum.filter(&(&1.doc_id >= from))
+      |> Enum.sort_by(& &1.doc_id)
+      |> Enum.split(@rechunk_batch)
+
+    {exports, snooze} = export_all(source, batch)
+    rows = for {:ok, row} <- exports, do: Map.put(row, :force, true)
+
+    {:ok, _ids} = PendingChunks.insert_raw_all(rows)
+    SourceOwner.notify(source.id)
+
+    # A document gone since it was indexed is the Changes feed's to remove.
+    failures =
+      for {:error, {_id, reason} = failure} <- exports,
+          not match?({:drive_http, 404, _}, reason),
+          do: failure
+
+    unconfigured = Enum.find_value(failures, &unconfigured_vars/1)
+
+    cond do
+      snooze ->
+        {snooze, Enum.at(batch, length(exports)).doc_id}
+
+      unconfigured ->
+        {not_configured(source, unconfigured), from}
+
+      # Nothing came through: an outage, not one bad document.
+      failures != [] and rows == [] ->
+        {{:error, :export_incomplete}, from}
+
+      true ->
+        Enum.each(failures, &log_skipped(source, &1))
+        {:ok, rest |> List.first(%{}) |> Map.get(:doc_id)}
+    end
+  end
+
+  defp unconfigured_vars({_doc_id, {:not_configured, vars}}), do: vars
+  defp unconfigured_vars(_failure), do: nil
+
+  defp log_skipped(source, {doc_id, reason}) do
+    Logger.warning(
+      "source=#{source.name} rechunk: doc=#{doc_id} keeps its old chunks, " <>
+        "export failed: #{inspect(reason)}"
+    )
   end
 
   # Exports in order up to the first rate limit: {results, nil | snooze}.
@@ -131,11 +148,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
     {Enum.reverse(results), snooze}
   end
-
-  # A document gone since it was indexed is the Changes feed's to remove.
-  defp export_failed?({:error, {_doc_id, {:drive_http, 404, _}}}), do: false
-  defp export_failed?({:error, _}), do: true
-  defp export_failed?({:ok, _}), do: false
 
   defp sync(%Source{id: source_id} = source) do
     state = get_or_create_sync_state(source_id)

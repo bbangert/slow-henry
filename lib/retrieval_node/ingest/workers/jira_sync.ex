@@ -19,9 +19,9 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   batch.
 
   `args["rechunk"]` (`Ingest.Rechunk`) first fetches every issue the source
-  already holds again and stages it with `force: true`, then syncs as usual —
-  so it can replace a waiting plain sync without losing it. A job that runs
-  again records where to resume in its args (`Ingest.Rechunk.checkpoint/3`).
+  already holds again and stages it with `force: true`, one search page per run
+  (`Ingest.Rechunk.checkpoint/2`), then syncs as usual — so it can replace a
+  waiting plain sync without losing it.
 
   A 429 returns `{:snooze, seconds}` (parsed from `Retry-After`) so rate
   limits don't burn attempts.
@@ -65,35 +65,50 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   end
 
   defp rechunk_and_sync(source, job) do
-    {restaged, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
-    result = with :ok <- restaged, do: sync(source)
+    {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
+    :ok = Rechunk.checkpoint(job, from)
 
-    Rechunk.checkpoint(job, from, result)
+    cond do
+      outcome != :ok -> outcome
+      from -> {:snooze, 1}
+      true -> sync(source)
+    end
   end
 
-  # Stages the issues from `from` on. Returns the outcome and the first key a
-  # re-run still has to fetch.
+  # Stages one batch of the issues from `from` on. Returns the outcome and the
+  # first key a later run still has to fetch, nil when none is left.
   defp restage(source, from) do
     source.id
     |> Ingest.issue_keys()
     |> Enum.filter(&(&1 >= from))
     |> Enum.sort()
-    |> Enum.chunk_every(@rechunk_batch)
-    |> Enum.reduce_while({:ok, nil}, fn keys, done ->
-      case Jira.fetch_keys(keys) do
-        {:ok, issues} ->
-          rows = Enum.map(issues, &(source |> raw_row(&1) |> Map.put(:force, true)))
-          {:ok, _ids} = PendingChunks.insert_raw_all(rows)
-          SourceOwner.notify(source.id)
-          {:cont, done}
+    |> Enum.split(@rechunk_batch)
+    |> case do
+      {[], []} -> {:ok, nil}
+      {keys, rest} -> restage(source, keys, List.first(rest))
+    end
+  end
 
-        {:error, {:not_configured, vars}} ->
-          {:halt, {not_configured(source, vars), hd(keys)}}
+  defp restage(source, keys, next) do
+    case Jira.fetch_keys(keys) do
+      {:ok, issues} ->
+        # A moved issue answers to its old key under its new one: staging that
+        # would index it a second time.
+        rows =
+          for issue <- issues,
+              issue.key in keys,
+              do: source |> raw_row(issue) |> Map.put(:force, true)
 
-        other ->
-          {:halt, {other, hd(keys)}}
-      end
-    end)
+        {:ok, _ids} = PendingChunks.insert_raw_all(rows)
+        SourceOwner.notify(source.id)
+        {:ok, next}
+
+      {:error, {:not_configured, vars}} ->
+        {not_configured(source, vars), hd(keys)}
+
+      stop ->
+        {stop, hd(keys)}
+    end
   end
 
   defp sync(%Source{id: source_id} = source) do

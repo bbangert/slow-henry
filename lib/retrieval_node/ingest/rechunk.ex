@@ -20,10 +20,11 @@ defmodule RetrievalNode.Ingest.Rechunk do
 
   A sync still waiting is replaced by the re-chunking one (`:upgraded`); one
   already executing can't be, so its source comes back in `:busy` — run again
-  once it is done. Running twice is harmless.
+  once it is done. Running it again is harmless, but starts over.
 
-  A Drive or Jira job that runs again (rate limit, failed fetch) doesn't start
-  over: `checkpoint/3` records in its args what is left.
+  A Drive or Jira job stages one batch per run and snoozes until the next, so
+  none outlives `Oban.Plugins.Lifeline`'s rescue; `checkpoint/2` records in its
+  args what is left. A restart or a retry redoes at most one batch.
   """
 
   import Ecto.Query
@@ -54,22 +55,18 @@ defmodule RetrievalNode.Ingest.Rechunk do
   end
 
   @doc """
-  Returns a re-chunking sync job's `result`, first recording in its args what a
-  re-run still has to stage: from `from` on, or nothing (`nil`), which leaves a
-  plain sync.
+  Records in a re-chunking sync job's args what is left to stage: everything
+  from `from` on, or nothing (`nil`), which leaves a plain sync.
   """
-  @spec checkpoint(Oban.Job.t(), String.t() | nil, result) :: result
-        when result: Oban.Worker.result()
-  def checkpoint(_job, _from, :ok), do: :ok
-
-  def checkpoint(%Oban.Job{args: args} = job, from, result) do
+  @spec checkpoint(Oban.Job.t(), String.t() | nil) :: :ok
+  def checkpoint(%Oban.Job{args: args} = job, from) do
     args =
       if from,
         do: Map.put(args, "rechunk_from", from),
         else: Map.drop(args, ["rechunk", "rechunk_from"])
 
     {:ok, _job} = Oban.update_job(job, %{args: args})
-    result
+    :ok
   end
 
   @doc "What `run/0` did, for an operator."

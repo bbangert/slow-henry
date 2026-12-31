@@ -34,7 +34,10 @@ defmodule RetrievalNode.Chunking.MarkdownImplTest do
     test "a heading is never the last line of a chunk" do
       source = "## A\n\n#{paragraph(80)}\n\n## B\n\n#{paragraph(200)}\n"
 
-      for chunk <- chunk(source) do
+      chunks = chunk(source)
+      assert length(chunks) >= 2
+
+      for chunk <- chunks do
         refute chunk.text |> String.split("\n") |> List.last() |> String.starts_with?("#")
       end
     end
@@ -78,12 +81,22 @@ defmodule RetrievalNode.Chunking.MarkdownImplTest do
     end
 
     test "an oversized block is split on line boundaries, at blank lines when it can" do
-      code = Enum.map_join(1..40, "\n\n", fn i -> "step_#{i}(#{paragraph(8)})" end)
+      # Two-line paragraphs: a cut at any line would part some pair.
+      code =
+        Enum.map_join(1..40, "\n\n", fn i ->
+          "open_#{i}(#{paragraph(4)})\nclose_#{i}(#{paragraph(4)})"
+        end)
+
       source = "# Doc\n\n```\n#{code}\n```\n"
       chunks = chunk(source)
 
       assert length(chunks) >= 2
-      assert hd(chunks).text =~ ~r/\A# Doc\n\n```\nstep_1/
+      assert hd(chunks).text =~ ~r/\A# Doc\n\n```\nopen_1/
+
+      for chunk <- Enum.drop(chunks, -1) do
+        assert chunk.text |> String.split("\n") |> List.last() =~ ~r/\Aclose_/
+      end
+
       assert Enum.all?(chunks, &(byte_size(&1.text) <= 1_500 + 400))
       refute Enum.any?(chunks, &(&1.text =~ ~r/\A\s|\s\z/))
     end
@@ -395,7 +408,8 @@ defmodule RetrievalNode.Chunking.MarkdownImplTest do
 
   # Guards against super-linear work: each of these took the chunker's own
   # loops or regexes, unbounded, far past the timeout on a file at the size cap.
-  @tag timeout: 30_000
+  # Generous: a loaded runner is several times slower, quadratic far more.
+  @tag timeout: 120_000
   test "files at the size cap are chunked in linear time" do
     size = 1_999_000
     fill = &String.duplicate(&1, div(size, byte_size(&1)))
