@@ -18,6 +18,10 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   `Ingest.SourceOwner.notify/1` wakes (or starts) the owner that applies the
   batch.
 
+  `args["rechunk"]` (`Ingest.Rechunk`) first fetches every issue the source
+  already holds again and stages it with `force: true`, then syncs as usual —
+  so it can replace a waiting plain sync without losing it.
+
   A 429 returns `{:snooze, seconds}` (parsed from `Retry-After`) so rate
   limits don't burn attempts.
   """
@@ -39,20 +43,49 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   require Logger
 
   alias RetrievalNode.Chunking
+  alias RetrievalNode.Ingest
   alias RetrievalNode.Ingest.{Jira, PendingChunks, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
+  # One search page per batch of keys.
+  @rechunk_batch 50
+
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"source_id" => source_id}}) do
+  def perform(%Oban.Job{args: %{"source_id" => source_id} = args}) do
     source = Repo.get!(Source, source_id)
 
     if Source.syncable?(source) do
-      sync(source)
+      if args["rechunk"], do: rechunk_and_sync(source), else: sync(source)
     else
       Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
       {:cancel, :ineligible}
     end
+  end
+
+  defp rechunk_and_sync(source) do
+    with :ok <- restage(source), do: sync(source)
+  end
+
+  defp restage(source) do
+    source.id
+    |> Ingest.issue_keys()
+    |> Enum.chunk_every(@rechunk_batch)
+    |> Enum.reduce_while(:ok, fn keys, :ok ->
+      case Jira.fetch_keys(keys) do
+        {:ok, issues} ->
+          rows = Enum.map(issues, &(source |> raw_row(&1) |> Map.put(:force, true)))
+          {:ok, _ids} = PendingChunks.insert_raw_all(rows)
+          SourceOwner.notify(source.id)
+          {:cont, :ok}
+
+        {:error, {:not_configured, vars}} ->
+          {:halt, not_configured(source, vars)}
+
+        other ->
+          {:halt, other}
+      end
+    end)
   end
 
   defp sync(%Source{id: source_id} = source) do
@@ -112,7 +145,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
         source: "jira",
         source_id: source.id,
         source_type: "jira_project",
-        lang: nil,
+        # Flattened ADF, not markdown: `#` is not a heading here.
+        lang: "text",
         natural_key: "jira:#{issue.key}",
         content_hash: :crypto.hash(:sha256, issue.text) |> Base.encode16(case: :lower),
         raw_content: issue.text,

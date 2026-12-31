@@ -20,6 +20,10 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   `Ingest.SourceOwner.notify/1` wakes (or starts) the owner that applies the
   batch.
 
+  `args["rechunk"]` (`Ingest.Rechunk`) first exports every document the source
+  already holds again and stages it with `force: true`, then syncs as usual —
+  so it can replace a waiting plain sync without losing it.
+
   A 429 returns `{:snooze, seconds}`. An export failure stages the
   successes (idempotent via `chunk_key` on the owner's side) but does NOT
   advance the cursor — advancing past a Doc that failed to export would skip
@@ -44,21 +48,53 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   require Logger
 
   alias RetrievalNode.Chunking
+  alias RetrievalNode.Ingest
   alias RetrievalNode.Ingest.{Drive, PendingChunks, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
+  # Staged and handed to the owner this many at a time, so a large folder is
+  # applied while it is still being exported.
+  @rechunk_batch 50
+
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"source_id" => source_id}}) do
+  def perform(%Oban.Job{args: %{"source_id" => source_id} = args}) do
     source = Repo.get!(Source, source_id)
 
     if Source.syncable?(source) do
-      sync(source)
+      if args["rechunk"], do: rechunk_and_sync(source), else: sync(source)
     else
       Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
       {:cancel, :ineligible}
     end
   end
+
+  # A failed export doesn't hold the sync back; it fails the job, to be retried.
+  defp rechunk_and_sync(source) do
+    restaged = restage(source)
+
+    with :ok <- sync(source), do: restaged
+  end
+
+  defp restage(source) do
+    source.id
+    |> Ingest.drive_docs()
+    |> Enum.chunk_every(@rechunk_batch)
+    |> Enum.reduce(:ok, fn docs, result ->
+      exports = Enum.map(docs, &raw_row(source, &1))
+      rows = for {:ok, row} <- exports, do: Map.put(row, :force, true)
+
+      {:ok, _ids} = PendingChunks.insert_raw_all(rows)
+      SourceOwner.notify(source.id)
+
+      if Enum.any?(exports, &export_failed?/1), do: {:error, :export_incomplete}, else: result
+    end)
+  end
+
+  # A document gone since it was indexed is the Changes feed's to remove.
+  defp export_failed?({:error, {_doc_id, {:drive_http, 404, _}}}), do: false
+  defp export_failed?({:error, _}), do: true
+  defp export_failed?({:ok, _}), do: false
 
   defp sync(%Source{id: source_id} = source) do
     state = get_or_create_sync_state(source_id)
@@ -105,7 +141,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
              source: "drive",
              source_id: source.id,
              source_type: "drive_folder",
-             lang: nil,
+             lang: "markdown",
              natural_key: "drive:#{doc.doc_id}",
              content_hash: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower),
              raw_content: text,

@@ -139,16 +139,25 @@ defmodule RetrievalNode.Ingest do
   # dependent and raised on "scheduled" in `mix rn.graph.backfill`'s lean boot.
   @waiting_state_atoms [:available, :scheduled, :retryable]
 
-  # `replace: [args: ...]` for the waiting states only: a conflicting job that
-  # is still queued is upgraded in place (Oban returns it with `conflict?`),
-  # while one already executing keeps its args and is reported busy.
-  defp resync_sources(sources) do
+  defp resync_sources(sources), do: enqueue_resync(sources, RepoSync, %{"full" => true})
+
+  @doc """
+  Enqueues one `worker` sync per source, with `args` plus its `"source_id"`.
+  `worker` must be unique per source: see `force_full_resync_git_sources/0` for
+  what `:enqueued`, `:upgraded` and `:busy` mean.
+  """
+  @spec enqueue_resync([Source.t()], module(), map()) ::
+          {:ok, resync_summary()} | {:error, term()}
+  def enqueue_resync(sources, worker, args) do
+    # `replace: [args: ...]` for the waiting states only: a conflicting job that
+    # is still queued is upgraded in place (Oban returns it with `conflict?`),
+    # while one already executing keeps its args and is reported busy.
     Enum.reduce_while(sources, {:ok, %{enqueued: 0, upgraded: 0, busy: []}}, fn source,
                                                                                 {:ok, acc} ->
       job =
-        RepoSync.new(%{"source_id" => source.id, "full" => true},
-          replace: Enum.map(@waiting_state_atoms, &{&1, [:args]})
-        )
+        args
+        |> Map.put("source_id", source.id)
+        |> worker.new(replace: Enum.map(@waiting_state_atoms, &{&1, [:args]}))
 
       case Oban.insert(job) do
         {:ok, %Oban.Job{conflict?: false}} ->
@@ -218,6 +227,65 @@ defmodule RetrievalNode.Ingest do
       entity_edges: Repo.aggregate(EntityEdge, :count, :id),
       chunks: Repo.aggregate(Chunk, :count, :id)
     }
+  end
+
+  # --- what a source holds -----------------------------------------------------
+
+  @doc """
+  The Drive documents a source has indexed or has staged, as `%{doc_id, name}`
+  — what a re-chunk has to export again. A staged row's name wins over an
+  indexed one: it is the newer of the two.
+  """
+  @spec drive_docs(binary()) :: [%{doc_id: String.t(), name: String.t() | nil}]
+  def drive_docs(source_id) do
+    indexed =
+      from c in Chunk,
+        where: c.source_id == ^source_id,
+        select: %{
+          doc_id: fragment("?->>'doc_id'", c.metadata),
+          name: fragment("?->>'name'", c.metadata),
+          rank: 1
+        }
+
+    staged =
+      from p in PendingChunk,
+        where: p.source_id == ^source_id and p.status == "raw",
+        select: %{
+          doc_id: fragment("?->>'doc_id'", p.metadata),
+          name: fragment("?->>'name'", p.metadata),
+          rank: 0
+        }
+
+    # One statement, so the owner moving a row from staged to indexed mid-read
+    # can't hide a document.
+    from(u in subquery(union(indexed, ^staged)),
+      where: not is_nil(u.doc_id),
+      order_by: [u.doc_id, u.rank],
+      select: %{doc_id: u.doc_id, name: u.name}
+    )
+    |> Repo.all()
+    |> Enum.uniq_by(& &1.doc_id)
+  end
+
+  @doc "The Jira issue keys a source has indexed or has staged, sorted."
+  @spec issue_keys(binary()) :: [String.t()]
+  def issue_keys(source_id) do
+    indexed =
+      from c in Chunk,
+        where: c.source_id == ^source_id,
+        select: %{key: fragment("?->>'issue_key'", c.metadata)}
+
+    staged =
+      from p in PendingChunk,
+        where: p.source_id == ^source_id and p.status == "raw",
+        select: %{key: fragment("?->>'issue_key'", p.metadata)}
+
+    from(u in subquery(union(indexed, ^staged)),
+      where: not is_nil(u.key),
+      order_by: u.key,
+      select: u.key
+    )
+    |> Repo.all()
   end
 
   # --- file-identity chunk reconciliation ---

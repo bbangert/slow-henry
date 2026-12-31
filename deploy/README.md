@@ -290,6 +290,21 @@ docker compose exec app bin/docker-entrypoint eval 'RetrievalNode.Release.apply_
 Go through `bin/docker-entrypoint` so the generated secret is loaded. Release
 `remote` and `rpc` do not work: Erlang distribution is disabled.
 
+### After a chunker change
+
+A sync skips files that didn't change, so already indexed content keeps its old
+chunks until it is re-chunked. When a release changes the chunker, run this
+once, with the server up:
+
+```
+docker compose exec app bin/docker-entrypoint eval 'RetrievalNode.Release.rechunk()'
+```
+
+On the tarball install it is `bin/retrieval_node eval
+"RetrievalNode.Release.rechunk()"`, with `/etc/retrieval_node/env` loaded. It
+only enqueues syncs, which the server works through while search keeps
+answering. A source it lists as busy had a sync running: run it again later.
+
 ### Private repositories
 
 The app has no credential handling of its own; `git` uses whatever you give it.
