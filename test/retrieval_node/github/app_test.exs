@@ -61,6 +61,14 @@ defmodule RetrievalNode.GitHub.AppTest do
     {secrets["github_access_token"], secrets["github_refresh_token"]}
   end
 
+  defp flush_changes do
+    receive do
+      {:github_app, :changed} -> flush_changes()
+    after
+      0 -> :ok
+    end
+  end
+
   # Does now what the timer would do in a minute.
   defp poll(app) do
     send(app, {:poll, :sys.get_state(app).device.ref})
@@ -126,6 +134,7 @@ defmodule RetrievalNode.GitHub.AppTest do
         app = start_app()
         stub([@device, answer])
         {:ok, _code} = App.connect(app)
+        flush_changes()
         assert poll(app) == %{connected: true, code: nil, refused: error, error: nil}
         assert_received {:github_app, :changed}
       end
@@ -333,6 +342,12 @@ defmodule RetrievalNode.GitHub.AppTest do
       store!(2, 0)
       assert App.status(app).error == nil
       assert App.token(app) == {:ok, "acc-3"}
+    end
+
+    test "without a client id an unusable secrets file, which may only be Jira's, is no error" do
+      File.mkdir_p!(Path.dirname(Secrets.path()))
+      File.write!(Secrets.path(), "broken")
+      assert App.token(start_app([])) == nil
     end
 
     test "an owner that doesn't answer is an error, not an exit" do

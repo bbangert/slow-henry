@@ -39,6 +39,14 @@ defmodule RetrievalNode.GitHubTest do
     end)
   end
 
+  test "without an App or a token nothing is set up, also when the secrets can't be read" do
+    config([])
+    File.mkdir_p!(Path.dirname(Secrets.path()))
+    File.write!(Secrets.path(), "broken")
+    assert GitHub.credential() == nil
+    assert {:error, {:not_configured, _}} = Client.graphql("query", %{})
+  end
+
   test "a blank token is none" do
     for config <- [[], [token: nil], [token: " "], [client_id: "cid"]] do
       config(config)

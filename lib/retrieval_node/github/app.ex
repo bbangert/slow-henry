@@ -135,6 +135,10 @@ defmodule RetrievalNode.GitHub.App do
     # For terminate/2: tokens that aren't stored yet are the only ones that work.
     Process.flag(:trap_exit, true)
 
+    # After a restart, pages that are open still show what the last process knew: a code
+    # nobody waits for any more.
+    changed()
+
     # `store_error` is why the secrets can't be read or written. `failure` is why the
     # last refresh failed, with the refresh token it was of (another one, also when the
     # file was replaced by hand, is tried at once) and when to try that one again.
@@ -270,8 +274,9 @@ defmodule RetrievalNode.GitHub.App do
   ## The tokens: a map of `Secrets` names and values
 
   defp valid_token(state) do
-    with {:ok, %{} = tokens} <- tokens(state),
-         {:ok, id} <- client_id(config(state)) do
+    # The client id first: without one there is no App, whatever the secrets file is like.
+    with {:ok, id} <- client_id(config(state)),
+         {:ok, %{} = tokens} <- tokens(state) do
       cond do
         valid_for?(tokens, @expiry_margin_s) -> {{:ok, tokens[@access]}, readable(state)}
         retry_later?(tokens, state) -> {unrefreshed(tokens, state.failure.reason), state}

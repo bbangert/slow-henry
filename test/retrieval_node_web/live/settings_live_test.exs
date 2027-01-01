@@ -576,6 +576,22 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
       assert GitHub.credential() == nil
     end
 
+    test "a code is gone from open pages when its process restarts", %{conn: conn} do
+      stub_github(@device)
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      render_async(view)
+      view |> element("#connect-github") |> render_click()
+      settle(view)
+      assert has_element?(view, "#github-code")
+
+      :ok = App.subscribe()
+      :ok = Supervisor.terminate_child(RetrievalNode.Supervisor, App)
+      {:ok, _pid} = Supervisor.restart_child(RetrievalNode.Supervisor, App)
+      assert_receive {:github_app, :changed}
+      settle(view)
+      refute has_element?(view, "#github-code")
+    end
+
     test "a refusal is explained", %{conn: conn} do
       stub_github(%{"error" => "device_flow_disabled"})
       {:ok, view, _html} = live(conn, ~p"/settings")
