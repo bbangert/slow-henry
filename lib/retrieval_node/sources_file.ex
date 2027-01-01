@@ -12,7 +12,8 @@ defmodule RetrievalNode.SourcesFile do
       # pull_requests = true                        # also index merged PRs (github.com; default false)
       # open_pull_requests = true                   # and the open ones, drafts included (default false)
       # bot_pull_requests = true                    # and the open ones of bots (default false)
-      # max_age = "2y"                              # only PRs merged, or open and updated, since (Ingest.MaxAge)
+      # issues = true                               # also index issues, open and closed (github.com; default false)
+      # max_age = "2y"                              # only PRs merged, issues closed, or either open and updated, since
 
       [[jira]]
       project = "ENG"                               # project key (the source identity)
@@ -80,13 +81,15 @@ defmodule RetrievalNode.SourcesFile do
   alias RetrievalNode.Retrieval.Source
 
   # The `[[git]]` options kept in `config`. One left at its default has no key.
-  @git_options ~w(exclude pull_requests open_pull_requests bot_pull_requests max_age)
-  @git_booleans ~w(pull_requests open_pull_requests bot_pull_requests)
-  # {option, the one it has no effect without}
+  @git_options ~w(exclude pull_requests open_pull_requests bot_pull_requests issues max_age)
+  @git_booleans ~w(pull_requests open_pull_requests bot_pull_requests issues)
+  # Those read from GitHub.
+  @git_github ~w(pull_requests issues)
+  # {option, those without any of which it has no effect}
   @git_needs [
-    {"open_pull_requests", "pull_requests"},
-    {"bot_pull_requests", "open_pull_requests"},
-    {"max_age", "pull_requests"}
+    {"open_pull_requests", ["pull_requests"]},
+    {"bot_pull_requests", ["open_pull_requests"]},
+    {"max_age", @git_github}
   ]
 
   @default_path "sources.toml"
@@ -447,7 +450,9 @@ defmodule RetrievalNode.SourcesFile do
   # What is wrong with the options about GitHub, nil if nothing.
   defp github_error(item, url) do
     not_boolean = Enum.find(@git_booleans, &(not is_boolean(Map.get(item, &1, false))))
-    unmet = Enum.find(@git_needs, fn {option, needed} -> item[option] && !item[needed] end)
+    on? = &(item[&1] == true)
+    unmet = Enum.find(@git_needs, fn {option, any} -> item[option] && not Enum.any?(any, on?) end)
+    github = Enum.find(@git_github, on?)
 
     cond do
       not_boolean ->
@@ -457,10 +462,10 @@ defmodule RetrievalNode.SourcesFile do
         "`max_age` must be a number from 1 to 999 and d, w, m or y, like \"2y\""
 
       unmet ->
-        "`#{elem(unmet, 0)}` needs `#{elem(unmet, 1)} = true`"
+        "`#{elem(unmet, 0)}` needs " <> Enum.map_join(elem(unmet, 1), " or ", &"`#{&1} = true`")
 
-      item["pull_requests"] && is_nil(GitHub.repo(url)) ->
-        "`pull_requests` needs a github.com url"
+      github && is_nil(GitHub.repo(url)) ->
+        "`#{github}` needs a github.com url"
 
       true ->
         nil

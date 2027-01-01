@@ -589,7 +589,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
       commit(ctx.src, [{"a.py", "def a(): pass\n"}])
       sync_and_drain(ctx)
 
-      pull_request = GitHubDocs.row(ctx.source, ".git/pulls/1", "# Fix", %{"name" => "PR #1"})
+      pull_request = GitHubDocs.row(ctx.source, "pulls", 1, "# Fix", %{"name" => "PR #1"})
       {:ok, _} = PendingChunks.insert_raw_all([pull_request])
       SyncCursor.put!(ctx.source.id, %{"pull_requests" => %{"watermark" => "w"}})
 

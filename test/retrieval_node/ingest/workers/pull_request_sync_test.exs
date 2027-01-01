@@ -139,8 +139,10 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
   # No name, as a file staged before this existed.
   defp stage!(source, path) do
-    row = GitHubDocs.row(source, path, "text", %{"name" => "PR"})
-    {:ok, _} = PendingChunks.insert_raw_all([%{row | metadata: %{"path" => path}}])
+    row = GitHubDocs.row(source, "pulls", 1, "text", %{"name" => "PR"})
+    key = "repo:#{source.id}:#{path}"
+    row = %{row | natural_key: key, metadata: %{"path" => path}}
+    {:ok, _} = PendingChunks.insert_raw_all([row])
   end
 
   test "stages every merged pull request, across pages", %{source: source} do
@@ -283,7 +285,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
       conn, _variables -> list(conn, prs, nil)
     end)
 
-    assert {:error, :pull_request_missing} = sync(source)
+    assert {:error, :item_missing} = sync(source)
     assert cursor(source) == nil
 
     slow.(&("PR_2" in &1 and length(&1) > 1))
