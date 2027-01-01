@@ -208,7 +208,8 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
     # The second was accepted once.
     for {url, shown} <- [
           {"https://me:s3'cret@github.com/acme/a.git", "https://…@github.com/acme/a.git"},
-          {"https://me:s3'cret", "https://…"}
+          {"https://me:s3'cret", "https://…"},
+          {"https://me: s3cret", "https://…"}
         ] do
       source = Repo.insert!(%Source{source_type: :git_repo, name: "a", identifier: url})
 
@@ -230,7 +231,7 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
           "git://[::1]:22/a",
           "drive:me",
           "unable to access 'https://h:8443': timeout",
-          "https://h:80: refused, https://h: refused (https://h:1)"
+          "https://h:80: refused (https://h:1)"
         ],
         do: assert(Source.hide_password(text) == text)
 
@@ -240,6 +241,10 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
           {"https://me:1:s3cret", "https://…"},
           {"https://me:12'cret", "https://…"},
           {"https://me:1234567", "https://…"},
+          {"https://me: s3cret", "https://…"},
+          {"https://me:12 s3cret", "https://…"},
+          {"fatal: unable to access 'https://me: s3cret/': rejected",
+           "fatal: unable to access 'https://…"},
           {"https://h/a and ssh://:s3 cret", "https://h/a and ssh://…"}
         ],
         do: assert(Source.hide_password(text) == shown)
