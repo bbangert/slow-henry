@@ -10,6 +10,9 @@ defmodule RetrievalNode.SourcesFile do
       # active = false                              # keep indexed chunks, stop syncing
       # exclude = ["docs/*", "!docs/adr"]           # paths not to index (Ingest.PathFilter)
       # pull_requests = true                        # also index merged PRs (github.com; default false)
+      # open_pull_requests = true                   # and the open ones, drafts included (default false)
+      # bot_pull_requests = true                    # and the open ones of bots (default false)
+      # max_age = "2y"                              # only PRs merged, or open and updated, since (Ingest.MaxAge)
 
       [[jira]]
       project = "ENG"                               # project key (the source identity)
@@ -71,13 +74,20 @@ defmodule RetrievalNode.SourcesFile do
   import Ecto.Query
 
   alias RetrievalNode.GitHub
-  alias RetrievalNode.Ingest.{Jira, PathFilter}
+  alias RetrievalNode.Ingest.{Jira, MaxAge, PathFilter}
   alias RetrievalNode.Inventory
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.Source
 
   # The `[[git]]` options kept in `config`. One left at its default has no key.
-  @git_options ~w(exclude pull_requests)
+  @git_options ~w(exclude pull_requests open_pull_requests bot_pull_requests max_age)
+  @git_booleans ~w(pull_requests open_pull_requests bot_pull_requests)
+  # {option, the one it has no effect without}
+  @git_needs [
+    {"open_pull_requests", "pull_requests"},
+    {"bot_pull_requests", "open_pull_requests"},
+    {"max_age", "pull_requests"}
+  ]
 
   @default_path "sources.toml"
   @always_managed [:git_repo]
@@ -434,6 +444,29 @@ defmodule RetrievalNode.SourcesFile do
     end
   end
 
+  # What is wrong with the options about GitHub, nil if nothing.
+  defp github_error(item, url) do
+    not_boolean = Enum.find(@git_booleans, &(not is_boolean(Map.get(item, &1, false))))
+    unmet = Enum.find(@git_needs, fn {option, needed} -> item[option] && !item[needed] end)
+
+    cond do
+      not_boolean ->
+        "`#{not_boolean}` must be true or false"
+
+      not MaxAge.valid?(Map.get(item, "max_age", "1y")) ->
+        "`max_age` must be a number up to 999 and d, w, m or y, like \"2y\""
+
+      unmet ->
+        "`#{elem(unmet, 0)}` needs `#{elem(unmet, 1)} = true`"
+
+      item["pull_requests"] && is_nil(GitHub.repo(url)) ->
+        "`pull_requests` needs a github.com url"
+
+      true ->
+        nil
+    end
+  end
+
   defp entry("git", %{"name" => name, "url" => url} = item)
        when is_binary(name) and is_binary(url) do
     cond do
@@ -446,11 +479,8 @@ defmodule RetrievalNode.SourcesFile do
       not PathFilter.valid?(Map.get(item, "exclude", [])) ->
         {:error, "`exclude` must be a list of path patterns"}
 
-      not is_boolean(Map.get(item, "pull_requests", false)) ->
-        {:error, "`pull_requests` must be true or false"}
-
-      item["pull_requests"] && is_nil(GitHub.repo(url)) ->
-        {:error, "`pull_requests` needs a github.com url"}
+      error = github_error(item, url) ->
+        {:error, error}
 
       true ->
         options =

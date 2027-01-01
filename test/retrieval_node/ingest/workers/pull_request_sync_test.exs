@@ -48,6 +48,9 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
         "title" => "Change #{number}",
         "body" => "Why #{number}.",
         "url" => "https://github.com/acme/app/pull/#{number}",
+        "state" => "MERGED",
+        "isDraft" => false,
+        "createdAt" => "2025-12-31T00:00:00Z",
         "mergedAt" => "2026-01-01T00:00:00Z",
         "updatedAt" => updated,
         "author" => user("alice"),
@@ -63,14 +66,15 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     Req.Test.stub(__MODULE__, fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       %{"query" => query, "variables" => variables} = Jason.decode!(body)
-      assert variables["ids"] || query =~ "pullRequests(states: MERGED,"
+      assert variables["ids"] || query =~ "pullRequests(states: $states,"
       fun.(conn, variables)
     end)
   end
 
   defp list(conn, prs, next) do
     info = %{"hasNextPage" => next != nil, "endCursor" => next}
-    items = %{"nodes" => Enum.map(prs, &Map.take(&1, ~w(id updatedAt))), "pageInfo" => info}
+    fields = ~w(id number state updatedAt mergedAt author)
+    items = %{"nodes" => Enum.map(prs, &Map.take(&1, fields)), "pageInfo" => info}
     Req.Test.json(conn, %{"data" => %{"repository" => %{"items" => items}}})
   end
 
@@ -88,6 +92,8 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
       conn, variables ->
         send(parent, {:request, variables})
+
+        prs = Enum.filter(prs, &(&1["state"] in variables["states"]))
 
         prs =
           case Map.values(variables["order"]) do
@@ -459,6 +465,184 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
       assert {:ok, %{enqueued: 5}} = Rechunk.run()
       assert queued.() == expected
     end
+  end
+
+  describe "open pull requests" do
+    @open Map.put(@on, "open_pull_requests", true)
+    @bots Map.put(@open, "bot_pull_requests", true)
+
+    defp configure!(source, config),
+      do: source |> Repo.reload!() |> Ecto.Changeset.change(config: config) |> Repo.update!()
+
+    defp open(number, updated, extra \\ %{}),
+      do: pr(number, updated, Map.merge(%{"state" => "OPEN", "mergedAt" => nil}, extra))
+
+    # What the last sync staged, now applied: each number and what came of it.
+    defp changes(source) do
+      for row <- staged(source) do
+        same? = FileIngest.apply(row, []) == {:skipped, :unchanged}
+        PendingChunks.delete_by_ids([row.id])
+        {Path.basename(row.metadata["path"]), if(same?, do: "same", else: row.status)}
+      end
+    end
+
+    test "come and go with the options that let them in", %{source: source} do
+      serve([
+        pr(1, "2026-02-01T00:00:00Z"),
+        open(2, "2026-02-02T00:00:00Z"),
+        open(3, "2026-02-03T00:00:00Z", %{"author" => user("dependabot", "Bot")}),
+        pr(4, "2026-02-04T00:00:00Z", %{"state" => "CLOSED", "mergedAt" => nil})
+      ])
+
+      steps = [
+        {@on, [{"1", "raw"}]},
+        # More is let in: everything is read again, also what the watermark is past.
+        {@open, [{"2", "raw"}, {"1", "same"}]},
+        {@bots, [{"3", "raw"}, {"2", "same"}, {"1", "same"}]},
+        # Less: only the overlap with the watermark is.
+        {@open, [{"3", "deleted"}]},
+        {@on, [{"2", "deleted"}]}
+      ]
+
+      for {config, expected} <- steps do
+        source = configure!(source, config)
+        assert :ok = sync(source)
+        assert changes(source) == expected
+
+        assert cursor(source)["scope"] ==
+                 if(config != @on, do: Map.delete(config, "pull_requests"))
+
+        assert :ok = sync(source)
+        refute Enum.any?(changes(source), &match?({_, "deleted"}, &1))
+      end
+    end
+
+    test "say so, and how old they are", %{source: source} do
+      source = configure!(source, @bots)
+      bot = %{"isDraft" => true, "author" => user("renovate", "Bot")}
+      serve([open(1, "2026-02-01T00:00:00Z"), open(2, "2026-02-02T00:00:00Z", bot)])
+      assert :ok = sync(source)
+      assert [draft, ready] = staged(source)
+
+      assert draft.raw_content =~ "by @renovate, draft, opened 2025-12-31\n"
+      assert ready.raw_content =~ "by @alice, opened 2025-12-31, not merged\n"
+      assert %{"draft" => true, "bot" => true, "name" => "PR #2 [open]"} = draft.metadata
+      assert %{"state" => "open", "updated_at" => "2026-02-01T00:00:00Z"} = ready.metadata
+      for key <- ~w(draft bot merged_at), do: refute(is_map_key(ready.metadata, key))
+    end
+
+    test "are replaced when merged, removed when closed", %{source: source} do
+      source = configure!(source, @open)
+      serve(for n <- 1..2, do: open(n, "2026-02-01T00:00:00Z"))
+      assert :ok = sync(source)
+      assert changes(source) == [{"1", "raw"}, {"2", "raw"}]
+
+      closed = &pr(&1, "2026-02-03T00:00:00Z", %{"state" => "CLOSED", "mergedAt" => nil})
+      # 3 was never indexed.
+      serve([pr(1, "2026-02-02T00:00:00Z"), closed.(2), closed.(3)])
+      assert :ok = sync(source)
+      assert changes(source) == [{"2", "deleted"}, {"1", "raw"}]
+      assert [%{metadata: %{"state" => "merged", "name" => "PR #1"}}] = chunks(source)
+    end
+
+    test "turned off, one staged as merged stays, though indexed as open", %{source: source} do
+      source = configure!(source, @open)
+      serve([open(1, "2026-02-01T00:00:00Z")])
+      assert :ok = sync(source)
+      changes(source)
+      serve([pr(1, "2026-02-02T00:00:00Z")])
+      assert :ok = sync(source)
+      source = configure!(source, @on)
+      assert :ok = sync(source)
+      assert [%{status: "raw"} | _] = staged(source)
+      refute Enum.any?(staged(source), &(&1.status == "deleted"))
+    end
+
+    test "closed between being listed and being read, it waits for the next pass",
+         %{source: source} do
+      source = configure!(source, @open)
+
+      github(fn
+        conn, %{"ids" => _} ->
+          read(conn, [open(1, "2026-02-01T00:00:00Z", %{"state" => "CLOSED"})])
+
+        conn, _variables ->
+          list(conn, [open(1, "2026-02-01T00:00:00Z")], nil)
+      end)
+
+      assert :ok = sync(source)
+      assert staged(source) == []
+    end
+  end
+
+  describe "max_age" do
+    defp ago(days), do: "#{Date.add(Date.utc_today(), -days)}T12:00:00Z"
+
+    defp merged(number, updated, merged),
+      do: pr(number, ago(updated), %{"mergedAt" => ago(merged)})
+
+    test "leaves out and removes what is older, and reads no further", %{source: source} do
+      prs = [
+        open(1, ago(1)),
+        # Commented on lately, but merged long ago.
+        merged(2, 2, 400),
+        merged(3, 3, 20),
+        open(4, ago(40)),
+        merged(5, 50, 50),
+        merged(6, 60, 60)
+      ]
+
+      serve(prs)
+      aged = &Map.put(@open, "max_age", &1)
+      source = configure!(source, aged.("30d"))
+      assert :ok = sync(source)
+      assert changes(source) == [{"1", "raw"}, {"3", "raw"}]
+      assert requests() == [nil, "2"]
+      assert_received {:read, ["PR_1"]}
+
+      # Longer, then none: older ones are read.
+      source = configure!(source, aged.("8w"))
+      assert :ok = sync(source)
+      assert changes(source) == [{"1", "same"}, {"3", "same"}, {"4", "raw"}, {"5", "raw"}]
+      source = configure!(source, @open)
+      assert :ok = sync(source)
+      assert for({n, "raw"} <- changes(source), do: n) == ~w(2 6)
+
+      # Shorter: by the date of the merge or, when open, of the last update.
+      source = configure!(source, aged.("30d"))
+      requests()
+      assert :ok = sync(source)
+      deleted = for {n, "deleted"} <- changes(source), do: n
+      assert Enum.sort(deleted) == ~w(2 4 5 6)
+      assert requests() == [nil]
+    end
+
+    test "holds for a re-chunk too", %{source: source} do
+      source = configure!(source, Map.put(@open, "max_age", "30d"))
+      serve([open(1, ago(40)), merged(2, 1, 40), merged(3, 1, 1)])
+      GitHubDocs.rechunk!(source, "pull_requests")
+      assert :ok = sync(source)
+      assert Enum.uniq(take_staged(source)) == [3]
+    end
+  end
+
+  test "other options in the middle of a pass or a re-chunk start the listing over",
+       %{source: source} do
+    SyncCursor.put!(source.id, %{
+      "pull_requests" => %{
+        "scope" => %{"open_pull_requests" => true},
+        "watermark" => "2026-02-01T00:00:00Z",
+        "pass" => %{"until" => "2026-01-31T00:00:00Z", "after" => "7", "newest" => "x"},
+        "rechunk" => %{"after" => "9"}
+      }
+    })
+
+    # Less is let in: back to where the pass had to go, and no further.
+    serve([pr(1, "2026-02-02T00:00:00Z"), pr(2, "2026-01-30T00:00:00Z")], 1)
+    assert :ok = sync(source)
+    assert requests() == [nil, "1", nil, "1"]
+    assert take_staged(source) == [1, 2, 1]
+    assert cursor(source) == %{"watermark" => "2026-02-02T00:00:00Z"}
   end
 
   test "a re-chunk stages everything again with force, whatever is updated meanwhile",
