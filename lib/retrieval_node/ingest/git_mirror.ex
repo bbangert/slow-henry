@@ -32,6 +32,8 @@ defmodule RetrievalNode.Ingest.GitMirror do
   Errors surface as `{:error, reason}` tuples so callers need no bare rescue.
   """
 
+  require Logger
+
   alias RetrievalNode.GitHub
   alias RetrievalNode.Retrieval.Source
 
@@ -316,6 +318,9 @@ defmodule RetrievalNode.Ingest.GitMirror do
   non-zero). `ls-tree`'s type column and `diff --raw`'s mode columns are what let
   us tell a gitlink from a real file (`--name-only`/`--name-status` alone can't),
   so submodules are filtered out here, before any caller ever tries to fetch one.
+
+  Paths are as git has them, not as it quotes them. One that is not UTF-8 can't be
+  stored, and is logged and left out.
   """
   @spec changed_files(repo, String.t() | nil, String.t()) ::
           {:ok, [String.t()]} | {:error, reason}
@@ -323,13 +328,13 @@ defmodule RetrievalNode.Ingest.GitMirror do
     with {:ok, new_sha} <- safe_ref(new_sha),
          {:ok, path} <- mirror_path(slug),
          {:ok, out} <- git(["--git-dir", path, "ls-tree", "-r", "--end-of-options", new_sha]) do
-      {:ok, parse_ls_tree(lines(out))}
+      {:ok, out |> lines() |> parse_ls_tree() |> Enum.filter(&storable?/1)}
     end
   end
 
   def changed_files(slug, old_sha, new_sha) do
     with {:ok, entries} <- diff_raw_entries(slug, old_sha, new_sha) do
-      {:ok, Enum.map(entries, &entry_path/1)}
+      {:ok, entries |> Enum.map(&entry_path/1) |> Enum.filter(&storable?/1)}
     end
   end
 
@@ -350,7 +355,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
   def changed_entries(slug, old_sha, new_sha) do
     with {:ok, entries} <- diff_raw_entries(slug, old_sha, new_sha) do
-      {:ok, Enum.flat_map(entries, &entry_statuses/1)}
+      {:ok, for(e <- entries, {_, path} = entry <- entry_statuses(e), storable?(path), do: entry)}
     end
   end
 
@@ -380,7 +385,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
   defp ls_tree_entry(meta, path) do
     case String.split(meta, " ", trim: true) do
-      [_mode, "blob", _sha] -> [path]
+      [_mode, "blob", _sha] -> [unquoted(path)]
       _ -> []
     end
   end
@@ -392,11 +397,40 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp parse_diff_raw(lines) do
     Enum.flat_map(lines, fn line ->
       case String.split(line, "\t") do
-        [meta, path] -> raw_entry(meta, path, path)
-        [meta, old_path, new_path] -> raw_entry(meta, old_path, new_path)
+        [meta, path] -> raw_entry(meta, unquoted(path), unquoted(path))
+        [meta, old_path, new_path] -> raw_entry(meta, unquoted(old_path), unquoted(new_path))
         _ -> []
       end
     end)
+  end
+
+  # git puts a name with a quote, a backslash, a control character or a byte beyond ASCII
+  # in quotes and escapes these. `-z` would do without, but a warning, which is printed
+  # into the same output, could then not be told from the entry after it.
+  @escapes %{
+    "a" => "\a",
+    "b" => "\b",
+    "t" => "\t",
+    "n" => "\n",
+    "v" => "\v",
+    "f" => "\f",
+    "r" => "\r"
+  }
+
+  defp unquoted("\"" <> quoted) do
+    Regex.replace(~r/\\([0-7]{3}|.)/, String.replace_suffix(quoted, "\"", ""), fn
+      _, <<_, _, _>> = octal -> <<String.to_integer(octal, 8)>>
+      _, char -> Map.get(@escapes, char, char)
+    end)
+  end
+
+  defp unquoted(path), do: path
+
+  # git allows any byte but NUL in a name, Postgres and JSON only UTF-8.
+  defp storable?(path) do
+    valid? = String.valid?(path)
+    if not valid?, do: Logger.warning("skipping a file whose name is not UTF-8: #{inspect(path)}")
+    valid?
   end
 
   defp raw_entry(meta, old_path, new_path) do
