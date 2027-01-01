@@ -448,7 +448,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
            git(
              ["--git-dir", path | args] ++ ["--end-of-options" | revisions],
              [0],
-             network_timeout(),
+             history_timeout(),
              @log_max_bytes
            ) do
       # It can be in any encoding too.
@@ -470,7 +470,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp yes_or_no(slug, args, shas) do
     with {:ok, path} <- mirror_path(slug),
          true <- Enum.all?(shas, &match?({:ok, _}, safe_ref(&1))) do
-      case sync_git(path, args ++ shas) do
+      case git(["--git-dir", path | args] ++ shas, [0], history_timeout()) do
         {:ok, _} -> {:ok, true}
         {:error, {:git, 1, _}} -> {:ok, false}
         error -> error
@@ -522,7 +522,9 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp tagged(path, options) do
     args = ["for-each-ref", "--format=%(objectname) %(*objectname)" | options]
 
-    with {:ok, out} <- sync_git(path, args ++ ["refs/tags"]),
+    command = ["--git-dir", path | args] ++ ["refs/tags"]
+
+    with {:ok, out} <- git(command, [0], history_timeout()),
          do: {:ok, MapSet.new(String.split(out))}
   end
 
@@ -618,6 +620,10 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
   # `max_bytes` bounds the output, which is held in memory. Any number is less than
   # `:infinity`.
+  # For a walk through the history of a big repository, which a sync job makes for many
+  # releases: if each took longer, the job would be killed before it saved any.
+  defp history_timeout, do: min(network_timeout(), :timer.minutes(1))
+
   defp git(args, ok_codes \\ [0], timeout \\ default_timeout(), max_bytes \\ :infinity) do
     with {:ok, git} <- find_git(), do: run_git(git, args, ok_codes, timeout, max_bytes)
   end

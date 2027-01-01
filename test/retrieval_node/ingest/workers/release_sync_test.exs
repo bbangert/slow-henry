@@ -4,6 +4,8 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
   use RetrievalNode.DataCase, async: false
   use Oban.Testing, repo: RetrievalNode.Repo
 
+  import ExUnit.CaptureLog
+
   alias RetrievalNode.GitHub.Cooldown
   alias RetrievalNode.Ingest.{FileIngest, GitHubDocs, GitMirror, PendingChunks}
   alias RetrievalNode.Ingest.{Rechunk, SyncCursor}
@@ -130,6 +132,27 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
 
       Req.Test.json(conn, %{"data" => data})
     end)
+  end
+
+  # Lists them, and fails to read any.
+  defp stub_reads_fail(releases) do
+    info = %{"hasNextPage" => false, "endCursor" => nil}
+    page = %{"nodes" => releases, "pageInfo" => info}
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+      if body =~ "nodes(ids",
+        do: Req.Test.json(conn, %{"errors" => [%{"message" => "Something broke"}]}),
+        else: Req.Test.json(conn, %{"data" => %{"repository" => %{"releases" => page}}})
+    end)
+  end
+
+  # A fetch leaves single files, a clone packs.
+  defp remove_object!(sha) do
+    {:ok, mirror} = GitMirror.mirror_path("app")
+    <<directory::binary-size(2), file::binary>> = sha
+    File.rm!(Path.join([mirror, "objects", directory, file]))
   end
 
   defp node(releases, id, asked) do
@@ -295,19 +318,48 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     assert SyncCursor.get(ctx.source.id, "releases") == %{}
   end
 
-  test "a pass that fails begins again, with what is published since", ctx do
-    commit = commit!(ctx.src, ["Start"], "v1")
-    fetch!(ctx.src)
-    # The unfinished pass is at 9, and GitHub no longer finds the next one by its node.
-    SyncCursor.put!(ctx.source.id, %{"releases" => %{"pass" => %{"after" => 9}}})
-    listed = for n <- 1..20, do: release(n, "v#{n}", commit)
-    serve(listed, ["RE_8"])
-    assert {:error, :item_missing} = sync(ctx.source)
-    assert SyncCursor.get(ctx.source.id, "releases") == %{}
-    assert {:error, :item_missing} = sync(ctx.source)
+  for mode <- ~w(pass rechunk) do
+    test "one that always fails keeps no other out of a #{mode}", ctx do
+      commit!(ctx.src, ["Start"])
+      fetch!(ctx.src)
+      middle = commit!(ctx.src, ["Middle"])
+      bad = commit!(ctx.src, ["Bad"], "v8")
+      git!(ctx.src, ["checkout", "-q", "--orphan", "other"])
+      good = commit!(ctx.src, ["Good"], "good")
+      fetch!(ctx.src)
+      remove_object!(middle)
+      releases = for n <- 1..9, do: release(n, "v#{n}", if(n == 8, do: bad, else: good))
 
-    assert for(row <- staged(ctx.source), do: row.metadata["release"]) ==
-             for(n <- 20..13//-1, do: "v#{n}")
+      # It is the next one of a run that was stopped.
+      SyncCursor.put!(ctx.source.id, %{"releases" => %{unquote(mode) => %{"after" => 9}}})
+      serve(releases, ["RE_7"])
+      log = capture_log(fn -> assert {:error, _} = sync(ctx.source) end)
+      assert log =~ "release 8 skipped: {:git, " and log =~ "release 7 skipped: :item_missing"
+      staged = for row <- staged(ctx.source), do: {row.metadata["release"], row.force}
+      assert staged == for(n <- 6..1//-1, do: {"v#{n}", unquote(mode == "rechunk")})
+      assert SyncCursor.get(ctx.source.id, "releases") == %{}
+
+      # Published since: in a batch with the one that fails.
+      Repo.delete_all(PendingChunk)
+      serve([release(21, "v21", good) | releases])
+      capture_log(fn -> assert {:error, {:git, _, _}} = sync(ctx.source) end)
+      assert ["v21", "v9", "v7" | _] = for(row <- staged(ctx.source), do: row.metadata["release"])
+    end
+  end
+
+  test "a pass that GitHub stops begins again, a re-chunk goes on", ctx do
+    commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+
+    for {position, left} <-
+          [{%{"pass" => %{"after" => 9}}, %{}}] ++
+            [{%{"rechunk" => %{"after" => 9}}, %{"rechunk" => %{"after" => 9}}}] do
+      SyncCursor.put!(ctx.source.id, %{"releases" => position})
+      listed = [release(8, "v8", nil)]
+      stub_reads_fail(listed)
+      assert {:error, {:github, "Something broke"}} = sync(ctx.source)
+      assert SyncCursor.get(ctx.source.id, "releases") == left
+    end
   end
 
   test "a re-chunk during a pass stages every one", ctx do
@@ -428,22 +480,6 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     assert {:error, :git_timeout} = sync(ctx.source)
     Application.delete_env(:retrieval_node, :git_network_timeout_ms)
     if prev, do: Application.put_env(:retrieval_node, :git_network_timeout_ms, prev)
-
-    # Deleted between being listed and being read.
-    Req.Test.stub(__MODULE__, fn conn ->
-      {:ok, body, conn} = Plug.Conn.read_body(conn)
-      info = %{"hasNextPage" => false, "endCursor" => nil}
-      page = %{"nodes" => [release(1, "v1", commit)], "pageInfo" => info}
-
-      data =
-        if body =~ "nodes(ids",
-          do: %{"nodes" => [nil]},
-          else: %{"repository" => %{"releases" => page}}
-
-      Req.Test.json(conn, %{"data" => data})
-    end)
-
-    assert {:error, :item_missing} = sync(ctx.source)
 
     Req.Test.stub(__MODULE__, &Req.Test.json(&1, %{"data" => %{"repository" => nil}}))
     assert {:error, {:github_access, _}} = sync(ctx.source)
@@ -588,9 +624,7 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     assert :ok = sync(ctx.source)
     changes(ctx.source)
 
-    {:ok, mirror} = GitMirror.mirror_path("app")
-    <<directory::binary-size(2), file::binary>> = middle
-    File.rm!(Path.join([mirror, "objects", directory, file]))
+    remove_object!(middle)
     serve([release(1, "v1", commit, %{"updatedAt" => "2026-03-01T00:00:00Z"})])
     assert {:error, {:git, _, _}} = sync(ctx.source)
     assert staged(ctx.source) == []

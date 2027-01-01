@@ -11,7 +11,11 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   is no longer listed. What is staged counts as indexed. A run stops after 240 documents
   and the next one continues: they go by id, the highest first, and the cursor has the
   last one done, of a `pass` or of a `rechunk`, which stages every one. What is new or
-  changes behind it waits for the next pass. A pass that fails begins again.
+  changes behind it waits for the next pass.
+
+  A release that fails by itself, as when the mirror is damaged, is logged and left as it
+  is indexed, also by a re-chunk. The job fails once the others are done, so the next
+  tries have only that one to do.
 
   One published since `RepoSync` last fetched is indexed without its changes, and again
   once the mirror has its commit. Without a mirror, the job fails and is tried again. One
@@ -26,6 +30,8 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
       keys: [:source_id],
       states: [:available, :scheduled, :executing, :retryable, :suspended]
     ]
+
+  require Logger
 
   alias RetrievalNode.Ingest.{GitHubDocs, GitHubSync, GitMirror, MaxAge, Releases, SyncCursor}
   alias RetrievalNode.Retrieval.Source
@@ -66,7 +72,11 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
       inside
       |> to_do(indexed, cursor)
       |> Enum.chunk_every(@batch)
-      |> stage(%{source: source, repo: repo, releases: releases, indexed: indexed}, cursor, 1)
+      |> stage(
+        %{source: source, repo: repo, releases: releases, indexed: indexed, failure: nil},
+        cursor,
+        1
+      )
     end
   end
 
@@ -86,35 +96,35 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   defp position(%{"rechunk" => _}), do: "rechunk"
   defp position(_cursor), do: "pass"
 
-  defp stage([], %{source: source}, cursor, _batch),
-    do: SyncCursor.put!(source.id, %{@key => Map.drop(cursor, ["rechunk", "pass"])})
+  defp stage([], sync, cursor, _batch) do
+    SyncCursor.put!(sync.source.id, %{@key => Map.drop(cursor, ["rechunk", "pass"])})
+    sync.failure || :ok
+  end
 
   defp stage(_batches, _sync, _cursor, batch) when batch > @max_batches, do: {:snooze, 1}
 
   defp stage([releases | batches], sync, cursor, batch) do
-    case rows(releases, sync, is_map_key(cursor, "rechunk")) do
-      {:ok, rows} ->
-        cursor = Map.put(cursor, position(cursor), %{"after" => List.last(releases).id})
-        GitHubDocs.stage!(sync.source, @key, rows, cursor)
-        stage(batches, sync, cursor, if(rows == [], do: batch, else: batch + 1))
+    {known, sync} = changes(releases, sync)
+    force? = is_map_key(cursor, "rechunk")
 
-      # One that fails every time must not keep out what is published later: the next
-      # pass begins with it. What was staged is not staged again.
+    changed =
+      Enum.filter(known, fn {release, changes} ->
+        force? or sync.indexed[path(release)] != Releases.revision(release, changes)
+      end)
+
+    case read(sync.repo, changed) do
+      {:ok, documents} ->
+        read = MapSet.new(documents, & &1.id)
+        missing = for {r, _changes} <- changed, r.id not in read, do: r
+        sync = Enum.reduce(missing, sync, &failed(&2, &1, {:error, :item_missing}))
+        cursor = Map.put(cursor, position(cursor), %{"after" => List.last(releases).id})
+        GitHubDocs.stage!(sync.source, @key, rows(documents, sync.source, force?), cursor)
+        stage(batches, sync, cursor, if(documents == [], do: batch, else: batch + 1))
+
+      # GitHub doesn't answer. The next pass begins with what is published since.
       failure ->
         SyncCursor.put!(sync.source.id, %{@key => Map.delete(cursor, "pass")})
         failure
-    end
-  end
-
-  defp rows(releases, sync, force?) do
-    with {:ok, known} <- changes(releases, sync),
-         changed =
-           Enum.filter(known, fn {release, changes} ->
-             force? or sync.indexed[path(release)] != Releases.revision(release, changes)
-           end),
-         {:ok, documents} <- read(sync.repo, changed) do
-      rows = for d <- documents, do: GitHubDocs.row(sync.source, @kind, d.id, d.text, d.metadata)
-      {:ok, if(force?, do: Enum.map(rows, &Map.put(&1, :force, true)), else: rows)}
     end
   end
 
@@ -122,14 +132,27 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   defp changes(releases, sync) do
     slug = Source.mirror_slug(sync.source)
 
-    Enum.reduce_while(Enum.reverse(releases), {:ok, []}, fn release, {:ok, done} ->
+    Enum.flat_map_reduce(releases, sync, fn release, sync ->
       case Releases.changes(slug, release, sync.releases) do
-        {:ok, changes} -> {:cont, {:ok, [{release, changes} | done]}}
-        error -> {:halt, error}
+        {:ok, changes} -> {[{release, changes}], sync}
+        failure -> {[], failed(sync, release, failure)}
       end
     end)
   end
 
+  # It stays as it is indexed, and doesn't keep the others out.
+  defp failed(sync, release, {:error, reason} = failure) do
+    Logger.warning("source=#{sync.source.name} release #{release.id} skipped: #{inspect(reason)}")
+    %{sync | failure: failure}
+  end
+
   defp read(_repo, []), do: {:ok, []}
   defp read(repo, releases), do: Releases.read(repo, releases)
+
+  defp rows(documents, source, force?) do
+    for d <- documents do
+      row = GitHubDocs.row(source, @kind, d.id, d.text, d.metadata)
+      if force?, do: Map.put(row, :force, true), else: row
+    end
+  end
 end

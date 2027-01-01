@@ -189,7 +189,10 @@ defmodule RetrievalNode.Ingest.Releases do
     :crypto.hash(:sha256, data) |> Base.encode16(case: :lower) |> binary_part(0, 16)
   end
 
-  @doc "Reads the notes of `releases`, each with its changes, and renders them, all or none."
+  @doc """
+  Reads the notes of `releases`, each with its changes, and renders them, without those
+  GitHub doesn't find: one may have been deleted since it was listed.
+  """
   @spec read({String.t(), String.t()}, [{listed(), changes() | :unknown}]) ::
           {:ok, [document()]} | Client.failure()
   def read(repo, releases) do
@@ -198,10 +201,14 @@ defmodule RetrievalNode.Ingest.Releases do
     with {:ok, %{"nodes" => nodes}} <- Client.graphql(@read, %{ids: ids}) do
       safe = releases |> Enum.map(fn {release, _} -> release.tag end) |> without_secrets()
 
-      # One that is missing was listed a moment ago: the next try lists them again.
-      if Enum.map(nodes, & &1["id"]) == ids,
-        do: {:ok, Enum.zip_with(releases, nodes, &document(repo, &1, &2, safe))},
-        else: {:error, :item_missing}
+      found = for %{"id" => id} = node <- nodes, into: %{}, do: {id, node}
+
+      {:ok,
+       for(
+         {release, _} = item <- releases,
+         node = found[release.node_id],
+         do: document(repo, item, node, safe)
+       )}
     end
   end
 
