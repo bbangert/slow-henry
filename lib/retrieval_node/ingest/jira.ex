@@ -155,6 +155,9 @@ defmodule RetrievalNode.Ingest.Jira do
       {:ok, %{status: status, body: body}} when status in [401, 403] ->
         {:error, {:unauthorized, status, refusal(body)}}
 
+      {:ok, %{status: 200}} ->
+        {:error, :invalid_response}
+
       {:ok, %{status: status}} ->
         {:error, {:jira_http, status}}
 

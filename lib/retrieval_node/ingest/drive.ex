@@ -301,6 +301,10 @@ defmodule RetrievalNode.Ingest.Drive do
     end
   end
 
+  @doc "Whether there are credentials to send: OAuth's, or the static access token."
+  @spec configured?() :: boolean()
+  def configured?, do: OAuth.missing_vars() == [] or config()[:access_token] not in [nil, ""]
+
   @doc """
   Whether a request failed for good because of the object it asked for (gone,
   forbidden, too large to export). Asking again won't help, and other objects

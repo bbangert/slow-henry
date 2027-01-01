@@ -291,6 +291,18 @@ defmodule RetrievalNode.Embedding.Reembed do
     )
   end
 
+  @doc "How many chunks there are, and how many of them still need re-embedding."
+  @spec coverage() :: %{total: non_neg_integer(), stale: non_neg_integer()}
+  def coverage do
+    stale = Chunk.stale?(Embedding.profile())
+
+    Chunk
+    |> select(
+      ^%{total: dynamic([c], count(c.id)), stale: dynamic([c], filter(count(c.id), ^stale))}
+    )
+    |> Repo.one(timeout: :timer.seconds(60))
+  end
+
   @doc """
   Progress report for `mix rn.reembed --status`: chunk counts per profile and
   mailbox rows per status.

@@ -37,10 +37,7 @@ defmodule RetrievalNodeWeb.HealthController do
 
   alias RetrievalNode.Chunking
   alias RetrievalNode.Chunking.Grammars
-  alias RetrievalNode.Embedding
   alias RetrievalNode.Embedding.Health, as: EmbeddingHealth
-  alias RetrievalNode.Embedding.LlamaCppSidecarImpl
-  alias RetrievalNode.Embedding.Serving, as: EmbeddingServing
   alias RetrievalNode.Repo
   alias RetrievalNode.Reranking.Serving, as: RerankingServing
 
@@ -110,18 +107,10 @@ defmodule RetrievalNodeWeb.HealthController do
   # --- Gate: embedding_warm ------------------------------------------------
 
   defp embedding_warm_check do
-    cond do
-      Embedding.impl() == LlamaCppSidecarImpl ->
-        case EmbeddingHealth.check() do
-          :ok -> ok()
-          {:error, reason} -> error(%{reason: reason})
-        end
-
-      embedding_serving_start?() ->
-        if EmbeddingServing.ready?(), do: ok(), else: error(%{ready: false})
-
-      true ->
-        skipped()
+    case EmbeddingHealth.status() do
+      :ok -> ok()
+      :skipped -> skipped()
+      {:error, detail} -> error(detail)
     end
   end
 

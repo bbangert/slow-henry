@@ -286,12 +286,13 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
     |> Repo.update!()
   end
 
-  # Retrying can't help until the server restarts with credentials. Cancelling
+  # Retrying can't help until someone provides credentials. Cancelling
   # records the reason on the job and leaves `last_synced_at` alone; the next
   # cron tick tries again.
   defp not_configured(source, vars) do
     Logger.warning(
-      "source=#{source.name} not synced: credentials missing, set #{Enum.join(vars, ", ")}"
+      "source=#{source.name} not synced: credentials missing, connect Jira on the " <>
+        "settings page or set #{Enum.join(vars, ", ")}"
     )
 
     {:cancel, {:not_configured, vars}}
