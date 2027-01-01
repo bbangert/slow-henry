@@ -337,7 +337,8 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
       assert log =~ "release 8 skipped: {:git, " and log =~ "release 7 skipped: :item_missing"
       staged = for row <- staged(ctx.source), do: {row.metadata["release"], row.force}
       assert staged == for(n <- 6..1//-1, do: {"v#{n}", unquote(mode == "rechunk")})
-      assert SyncCursor.get(ctx.source.id, "releases") == %{}
+      left = if unquote(mode) == "rechunk", do: %{"force" => [8, 7]}, else: %{}
+      assert SyncCursor.get(ctx.source.id, "releases") == left
 
       # Published since: in a batch with the one that fails.
       Repo.delete_all(PendingChunk)
@@ -345,6 +346,39 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
       capture_log(fn -> assert {:error, {:git, _, _}} = sync(ctx.source) end)
       assert ["v21", "v9", "v7" | _] = for(row <- staged(ctx.source), do: row.metadata["release"])
     end
+  end
+
+  test "a re-chunk that leaves an unchanged one does it once it can", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    releases = for n <- 1..3, do: release(n, "v#{n}", commit)
+    serve(releases)
+    assert :ok = sync(ctx.source)
+    changes(ctx.source)
+
+    GitHubDocs.rechunk!(ctx.source, "releases")
+    serve(releases, ["RE_2", "RE_1"])
+
+    for forced <- [["v3"], []] do
+      capture_log(fn -> assert {:error, :item_missing} = sync(ctx.source) end)
+
+      assert forced ==
+               for(%{force: true} = row <- staged(ctx.source), do: row.metadata["release"])
+
+      Repo.delete_all(PendingChunk)
+    end
+
+    # One of them is no longer listed.
+    serve(tl(releases))
+    assert :ok = sync(ctx.source)
+
+    assert [%{status: "deleted"}, %{force: true, metadata: %{"release" => "v2"}}] =
+             staged(ctx.source)
+
+    assert SyncCursor.get(ctx.source.id, "releases") == %{}
+    Repo.delete_all(where(PendingChunk, status: "raw"))
+    assert :ok = sync(ctx.source)
+    refute Enum.any?(staged(ctx.source), &(&1.status == "raw"))
   end
 
   test "a pass that GitHub stops begins again, a re-chunk goes on", ctx do

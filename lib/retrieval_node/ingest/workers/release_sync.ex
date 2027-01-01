@@ -14,8 +14,8 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   changes behind it waits for the next pass.
 
   A release that fails by itself, as when the mirror is damaged, is logged and left as it
-  is indexed, also by a re-chunk. The job fails once the others are done, so the next
-  tries have only that one to do.
+  is indexed. The job fails once the others are done, so the next tries have only that
+  one to do. One that a re-chunk left is in the cursor, under `force`, until it is done.
 
   One published since `RepoSync` last fetched is indexed without its changes, and again
   once the mirror has its commit. Without a mirror, the job fails and is tried again. One
@@ -64,7 +64,7 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
          {:ok, releases} <- Releases.list(repo) do
       cutoff = MaxAge.cutoff(source.config)
       inside = Enum.filter(releases, &(&1.published_at >= cutoff))
-      cursor = SyncCursor.get(source.id, @key) || %{}
+      cursor = source.id |> SyncCursor.get(@key) |> listed_only(inside)
       indexed = GitHubDocs.revisions(source, @kind)
       gone = Map.keys(indexed) -- Enum.map(inside, &path/1)
       GitHubDocs.remove!(source, @key, gone, cursor)
@@ -80,24 +80,46 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
     end
   end
 
+  defp listed_only(%{"force" => forced} = cursor, releases) do
+    listed = MapSet.new(releases, & &1.id)
+    %{cursor | "force" => Enum.filter(forced, &(&1 in listed))}
+  end
+
+  defp listed_only(cursor, _releases), do: cursor || %{}
+
   defp path(release), do: GitHubDocs.path(@kind, release.id)
 
   # Most are as they were, which takes no look at the mirror.
   defp to_do(releases, indexed, cursor) do
-    force? = is_map_key(cursor, "rechunk")
     last = cursor[position(cursor)]["after"]
 
     releases
-    |> Enum.reject(&(not force? and indexed[path(&1)] == Releases.revision(&1, :known)))
+    |> Enum.reject(
+      &(indexed[path(&1)] == Releases.revision(&1, :known) and not force?(cursor, &1.id))
+    )
     |> Enum.filter(&(last == nil or &1.id < last))
     |> Enum.sort_by(& &1.id, :desc)
+  end
+
+  defp force?(cursor, id), do: is_map_key(cursor, "rechunk") or id in (cursor["force"] || [])
+
+  # Those of a batch that were to be forced, and aren't `done`, still are.
+  defp keep_forced(cursor, releases, done) do
+    ids = Enum.map(releases, & &1.id)
+    left = Enum.filter(ids, &(force?(cursor, &1) and &1 not in done))
+
+    case ((cursor["force"] || []) -- ids) ++ left do
+      [] -> Map.delete(cursor, "force")
+      forced -> Map.put(cursor, "force", forced)
+    end
   end
 
   defp position(%{"rechunk" => _}), do: "rechunk"
   defp position(_cursor), do: "pass"
 
   defp stage([], sync, cursor, _batch) do
-    SyncCursor.put!(sync.source.id, %{@key => Map.drop(cursor, ["rechunk", "pass"])})
+    cursor = cursor |> Map.drop(["rechunk", "pass"]) |> keep_forced([], [])
+    SyncCursor.put!(sync.source.id, %{@key => cursor})
     sync.failure || :ok
   end
 
@@ -105,11 +127,11 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
 
   defp stage([releases | batches], sync, cursor, batch) do
     {known, sync} = changes(releases, sync)
-    force? = is_map_key(cursor, "rechunk")
 
     changed =
       Enum.filter(known, fn {release, changes} ->
-        force? or sync.indexed[path(release)] != Releases.revision(release, changes)
+        force?(cursor, release.id) or
+          sync.indexed[path(release)] != Releases.revision(release, changes)
       end)
 
     case read(sync.repo, changed) do
@@ -117,8 +139,14 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
         read = MapSet.new(documents, & &1.id)
         missing = for {r, _changes} <- changed, r.id not in read, do: r
         sync = Enum.reduce(missing, sync, &failed(&2, &1, {:error, :item_missing}))
-        cursor = Map.put(cursor, position(cursor), %{"after" => List.last(releases).id})
-        GitHubDocs.stage!(sync.source, @key, rows(documents, sync.source, force?), cursor)
+        rows = for d <- documents, do: row(sync.source, d, force?(cursor, d.id))
+
+        cursor =
+          cursor
+          |> keep_forced(releases, read)
+          |> Map.put(position(cursor), %{"after" => List.last(releases).id})
+
+        GitHubDocs.stage!(sync.source, @key, rows, cursor)
         stage(batches, sync, cursor, if(documents == [], do: batch, else: batch + 1))
 
       # GitHub doesn't answer. The next pass begins with what is published since.
@@ -149,10 +177,8 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   defp read(_repo, []), do: {:ok, []}
   defp read(repo, releases), do: Releases.read(repo, releases)
 
-  defp rows(documents, source, force?) do
-    for d <- documents do
-      row = GitHubDocs.row(source, @kind, d.id, d.text, d.metadata)
-      if force?, do: Map.put(row, :force, true), else: row
-    end
+  defp row(source, document, force?) do
+    row = GitHubDocs.row(source, @kind, document.id, document.text, document.metadata)
+    if force?, do: Map.put(row, :force, true), else: row
   end
 end
