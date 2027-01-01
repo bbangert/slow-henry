@@ -4,6 +4,8 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
   use RetrievalNode.DataCase, async: false
   use Oban.Testing, repo: RetrievalNode.Repo
 
+  import ExUnit.CaptureLog
+
   alias RetrievalNode.Ingest.{GitHubDocs, PendingChunks, SourceOwner, SyncCursor}
   alias RetrievalNode.Ingest.Workers.RepoSync
   alias RetrievalNode.Repo
@@ -142,6 +144,73 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
                {"deleted", "app/parts/old.py"},
                {"raw", "app/core.py"}
              ]
+    end
+
+    @odd [
+      "café.md",
+      "日本/メモ.py",
+      "tab\there.md",
+      "a \"quote\".md",
+      "back\\slash.md",
+      "new\nline.md",
+      "end\""
+    ]
+
+    test "names that git quotes are staged, changed and deleted like others", ctx do
+      commit_tree(ctx.src, for(path <- ["plain.md" | @odd], do: {path, "one\n"}))
+      assert sync_staged(ctx.source) == Enum.sort(for p <- ["plain.md" | @odd], do: {"raw", p})
+
+      assert Repo.get_by!(PendingChunk, natural_key: "repo:#{ctx.source.id}:café.md").raw_content ==
+               "one\n"
+
+      commit(ctx.src, [{"café.md", "two\n"}])
+      assert sync_staged(ctx.source) == [{"raw", "café.md"}]
+      git!(ctx.src, ["mv", "café.md", "thé.md"])
+      git!(ctx.src, ["rm", "-q", "日本/メモ.py"])
+      git!(ctx.src, ["commit", "-qm", "c"])
+
+      assert sync_staged(ctx.source) ==
+               [{"deleted", "café.md"}, {"deleted", "日本/メモ.py"}, {"raw", "thé.md"}]
+    end
+
+    test "a source synced before they were gets them with no new commit, once", ctx do
+      exclude!(ctx.source, ["日本"])
+      commit_tree(ctx.src, for(path <- ["plain.md" | @odd], do: {path, "one\n"}))
+      head = String.trim(git!(ctx.src, ["rev-parse", "HEAD"]))
+      SyncCursor.put!(ctx.source.id, %{"last_sha" => head, "exclude" => ["日本"]})
+
+      assert sync_staged(ctx.source) ==
+               Enum.sort(for p <- @odd, p != "日本/メモ.py", do: {"raw", p})
+
+      assert sync_staged(ctx.source) == []
+    end
+
+    test "they come along with commits and a change of exclude", ctx do
+      commit_tree(ctx.src, for(path <- ["plain.md" | @odd], do: {path, "one\n"}))
+      head = String.trim(git!(ctx.src, ["rev-parse", "HEAD"]))
+      SyncCursor.put!(ctx.source.id, %{"last_sha" => head, "exclude" => ["日本"]})
+      exclude!(ctx.source, ["*.md", "end*", "!café.md"])
+      commit(ctx.src, [{"café.md", "two\n"}])
+
+      assert sync_staged(ctx.source) ==
+               [{"deleted", "plain.md"}, {"raw", "café.md"}, {"raw", "日本/メモ.py"}]
+    end
+
+    test "a name that is not UTF-8 is left out, and the others are not", ctx do
+      commit(ctx.src, [{"a.md", "one\n"}, {"b.md", "two\n"}])
+      assert length(sync_staged(ctx.source)) == 2
+      latin = <<"caf", 0xE9, ".md">>
+      # Renamed to it: the old name goes.
+      File.rename!(Path.join(ctx.src, "a.md"), Path.join(ctx.src, latin))
+      commit(ctx.src, [{"b.md", "three\n"}])
+
+      log =
+        capture_log(fn ->
+          assert sync_staged(ctx.source) == [{"deleted", "a.md"}, {"raw", "b.md"}]
+          assert [{"raw", "b.md"}] = sync_staged(ctx.source, %{"full" => true})
+        end)
+
+      assert log =~ "not UTF-8"
     end
 
     test "a rename across the boundary, and a path both modified and re-included", ctx do

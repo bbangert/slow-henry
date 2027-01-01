@@ -53,6 +53,9 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   `HEAD` and stages those that changed sides: a deletion entry for a path that is
   now excluded, its content for one that no longer is. Nothing else is read again.
 
+  In the same way, a cursor without `raw_paths` is from before names that git quotes
+  (`GitMirror`) were read right: the next sync stages those files, never indexed so far.
+
   ## `args["full"]` — graph backfill
 
   `"full" => true` (enqueued by `Ingest.force_full_resync_git_sources/0,1`)
@@ -161,11 +164,13 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
     cursor = sync_state.cursor || %{}
     last_sha = unless full?, do: cursor["last_sha"]
     exclude = Map.get(source.config || %{}, "exclude", [])
-    indexed_exclude = Map.get(cursor, "exclude", [])
+    # What decides which paths are indexed: the patterns, and whether quoted ones are.
+    now = {exclude, true}
+    before = {Map.get(cursor, "exclude", []), Map.get(cursor, "raw_paths", false)}
 
     with {:ok, _path} <- GitMirror.ensure_mirror(slug, source.identifier),
          {:ok, new_sha} <- GitMirror.head_sha(slug) do
-      if new_sha == last_sha and exclude == indexed_exclude do
+      if new_sha == last_sha and before == now do
         # Nothing new, but the sync ran successfully — refresh last_synced_at
         # (cursor unchanged) so operational status doesn't read stale/never for a
         # quiet repo. Still notify: the owner may have staged work from a prior
@@ -174,9 +179,16 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
         SourceOwner.notify(source.id)
         :ok
       else
-        cursor = %{"last_sha" => new_sha, "exclude" => exclude}
-        excludes = {indexed_exclude, exclude}
-        sync_changes(source, slug, {last_sha, new_sha}, excludes, {sync_state, cursor}, full?)
+        cursor = %{"last_sha" => new_sha, "exclude" => exclude, "raw_paths" => true}
+
+        sync_changes(
+          source,
+          slug,
+          {last_sha, new_sha},
+          {before, now},
+          {sync_state, cursor},
+          full?
+        )
       end
     else
       {:error, :empty_repo} ->
@@ -192,10 +204,12 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
     end
   end
 
-  defp sync_changes(source, slug, {last_sha, new_sha}, excludes, {sync_state, cursor}, full?) do
+  defp sync_changes(source, slug, {last_sha, new_sha}, rules, {sync_state, cursor}, full?) do
+    {_before, {exclude, _raw_paths}} = rules
+
     with {:ok, changed} <- GitMirror.changed_entries(slug, last_sha, new_sha),
-         {:ok, moved} <- refiltered_entries(slug, last_sha, new_sha, excludes),
-         entries = changed |> drop_excluded(elem(excludes, 1)) |> add_moved(moved),
+         {:ok, moved} <- refiltered_entries(slug, last_sha, new_sha, rules),
+         entries = changed |> drop_excluded(exclude) |> add_moved(moved),
          entries = Enum.reject(entries, fn {_status, path} -> GitHubDocs.virtual?(path) end),
          {:ok, rows} <- diff_rows(source, slug, entries, new_sha, full?) do
       stage_and_advance(
@@ -224,24 +238,30 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
     entries ++ Enum.reject(moved, fn {_status, path} -> MapSet.member?(present, path) end)
   end
 
-  # The paths at HEAD that a change of `exclude` moved in or out of the index.
+  # The paths at HEAD that a change of the rules moved in or out of the index.
   # A sync from nothing lists every path already (and a full one reconciles).
-  defp refiltered_entries(_slug, nil, _new_sha, _excludes), do: {:ok, []}
+  defp refiltered_entries(_slug, nil, _new_sha, _rules), do: {:ok, []}
   defp refiltered_entries(_slug, _last_sha, _new_sha, {same, same}), do: {:ok, []}
 
   defp refiltered_entries(slug, _last_sha, new_sha, {before, now}) do
-    {before, now} = {PathFilter.compile(before), PathFilter.compile(now)}
+    {before, now} = {included(before), included(now)}
 
     with {:ok, paths} <- GitMirror.changed_files(slug, nil, new_sha) do
       {:ok,
        Enum.flat_map(paths, fn path ->
-         case {PathFilter.excluded?(before, path), PathFilter.excluded?(now, path)} do
-           {true, false} -> [{:added, path}]
-           {false, true} -> [{:deleted, path}]
+         case {before.(path), now.(path)} do
+           {false, true} -> [{:added, path}]
+           {true, false} -> [{:deleted, path}]
            _ -> []
          end
        end)}
     end
+  end
+
+  # Without `raw_paths`, a name that git quotes was taken with its quotes, and not found.
+  defp included({exclude, raw_paths}) do
+    filter = PathFilter.compile(exclude)
+    &(not PathFilter.excluded?(filter, &1) and (raw_paths or not (&1 =~ ~r/[^ -~]|["\\]/)))
   end
 
   defp reconciler(true, source, slug, entries),
