@@ -50,5 +50,6 @@ defmodule RetrievalNode.MCP.Tools.GetDocument do
   defp format_error(:document_not_found),
     do: "document not found — check id and repo (files of a repository: get_file)"
 
+  defp format_error(:withheld), do: "document withheld: it could not be cleared of secrets"
   defp format_error(message) when is_binary(message), do: message
 end

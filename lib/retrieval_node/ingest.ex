@@ -10,7 +10,7 @@ defmodule RetrievalNode.Ingest do
   import Ecto.Query
 
   alias RetrievalNode.Graph.{Entity, EntityEdge, EntityMention}
-  alias RetrievalNode.Ingest.{GitHubDocs, PendingChunks, SourceOwner}
+  alias RetrievalNode.Ingest.{GitHubDocs, PendingChunks, Scrubber, SourceOwner}
   alias RetrievalNode.Ingest.Workers.RepoSync
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
@@ -85,7 +85,8 @@ defmodule RetrievalNode.Ingest do
 
   @doc """
   The text of an indexed document that is not a file of a repository, put together from
-  its chunks: what was scrubbed, not the original. `id` is the virtual path of a GitHub
+  its chunks. It is scrubbed again, since a document may have been indexed when the scan
+  found less, and not every one can be fetched and indexed anew. `id` is the virtual path of a GitHub
   document (`Ingest.GitHubDocs`), which needs `repo`, a Jira issue key or the id of a
   Drive doc. `repo` is as in `list_repos/0`, whose sources are those looked at.
 
@@ -96,7 +97,8 @@ defmodule RetrievalNode.Ingest do
   The first source that has `id`, by type and name, is taken.
   """
   @spec document(String.t(), String.t() | nil) ::
-          {:ok, document()} | {:error, :repo_required | :repo_not_found | :document_not_found}
+          {:ok, document()}
+          | {:error, :repo_required | :repo_not_found | :document_not_found | :withheld}
   def document(id, repo) do
     github? = GitHubDocs.virtual?(id)
     sources = for s <- listed_sources(), repo in [nil, entry(s).repo], do: s
@@ -119,14 +121,21 @@ defmodule RetrievalNode.Ingest do
     with %Ecto.Query{} = query <- ordered_file_chunks_query(source, id),
          [{_, metadata} | _] = chunks <- Repo.all(select(query, [c], {c.content, c.metadata})) do
       %{repo: repo, source_type: source_type} = entry(source)
-      content = Enum.map_join(chunks, "\n\n", &elem(&1, 0))
       metadata = Map.drop(metadata, @chunk_metadata)
+      document = %{id: id, repo: repo, source_type: source_type, metadata: metadata}
 
-      {:ok, %{id: id, repo: repo, source_type: source_type, metadata: metadata, content: content}}
+      case chunks |> Enum.map_join("\n\n", &elem(&1, 0)) |> Scrubber.scrub(scrub_type(source)) do
+        {:ok, %{redacted_content: content}} -> {:ok, Map.put(document, :content, content)}
+        {:cancel, _reason} -> {:error, :withheld}
+      end
     else
       _nothing -> nil
     end
   end
+
+  # Of a git source, `document/2` has only GitHub documents.
+  defp scrub_type(%Source{source_type: :git_repo}), do: :github_doc
+  defp scrub_type(%Source{source_type: source_type}), do: source_type
 
   @type resync_summary :: %{
           enqueued: non_neg_integer(),

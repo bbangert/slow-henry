@@ -39,6 +39,19 @@ defmodule RetrievalNode.MCP.GetDocumentTest do
     })
   end
 
+  # As indexed by another version, or in another order.
+  defp insert_chunk(source, text, metadata) do
+    Repo.insert!(%Chunk{
+      source_id: source.id,
+      source_type: source.source_type,
+      chunk_key: "k#{metadata["chunk_index"]}",
+      content_hash: "h",
+      content: text,
+      context_breadcrumb: "",
+      metadata: metadata
+    })
+  end
+
   defp long_text do
     "# Title\n\n" <>
       Enum.map_join(1..12, "\n\n", fn n ->
@@ -157,20 +170,35 @@ defmodule RetrievalNode.MCP.GetDocumentTest do
     refute content =~ secret
   end
 
+  test "what was indexed when the scan found less is scrubbed when it is returned" do
+    secret = "ghp_" <> String.duplicate("a1B2", 9)
+
+    for {type, field, id} <- [
+          {:jira_project, "issue_key", "PROJ-9"},
+          {:drive_folder, "doc_id", "d1"},
+          {:git_repo, "path", ".git/pulls/9"}
+        ] do
+      type |> source("old") |> insert_chunk("Use #{secret} to log in.", %{field => id})
+
+      assert %{"content" => "Use [REDACTED:" <> rest} = ok(%{id: id, repo: "old"})
+      assert rest =~ "to log in."
+      refute rest =~ secret
+    end
+  end
+
+  test "a document that can't be scanned is withheld" do
+    :jira_project
+    |> source("PROJ")
+    |> insert_chunk(String.duplicate("words ", 1_000_000), %{"issue_key" => "PROJ-1"})
+
+    assert err(%{id: "PROJ-1"}) =~ "withheld"
+  end
+
   test "chunks go by their position, whatever the order they were written in" do
     source = source(:drive_folder, "Google Drive")
 
-    for {text, index} <- [{"eleventh", 10}, {"first", 0}, {"third", 2}] do
-      Repo.insert!(%Chunk{
-        source_id: source.id,
-        source_type: :drive_folder,
-        chunk_key: "k#{index}",
-        content_hash: "h",
-        content: text,
-        context_breadcrumb: "",
-        metadata: %{"doc_id" => "d1", "chunk_index" => index}
-      })
-    end
+    for {text, index} <- [{"eleventh", 10}, {"first", 0}, {"third", 2}],
+        do: insert_chunk(source, text, %{"doc_id" => "d1", "chunk_index" => index})
 
     assert %{"content" => "first\n\nthird\n\neleventh"} = ok(%{id: "d1"})
   end
@@ -187,16 +215,7 @@ defmodule RetrievalNode.MCP.GetDocumentTest do
 
   test "a file of a repository is not served, and get_file sends its caller here" do
     source = source(:git_repo, "acme/app")
-
-    Repo.insert!(%Chunk{
-      source_id: source.id,
-      source_type: :git_repo,
-      chunk_key: "k",
-      content_hash: "h",
-      content: "code",
-      context_breadcrumb: "",
-      metadata: %{"path" => "lib/a.ex"}
-    })
+    insert_chunk(source, "code", %{"path" => "lib/a.ex"})
 
     assert err(%{id: "lib/a.ex", repo: "acme/app"}) =~ "get_file"
 
