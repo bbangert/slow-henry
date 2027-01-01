@@ -8,13 +8,14 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
 
   GitHub can't list releases by their last update, so there is no watermark: each run
   lists them all, stages those whose `revision` is not the one indexed, and removes what
-  is no longer listed. What is staged counts as indexed, so a run that stops after
-  240 documents continues by starting again. Only a re-chunk, which stages every
-  one, keeps its position in the cursor: they go by id, and it is the last one done.
+  is no longer listed. What is staged counts as indexed. A run stops after 240 documents
+  and the next one continues: they go by id, the highest first, and the cursor has the
+  last one done, of a `pass` or of a `rechunk`, which stages every one. What is new or
+  changes behind it waits for the next pass.
 
   One published since `RepoSync` last fetched is indexed without its changes, and again
   once the mirror has its commit. Without a mirror, the job fails and is tried again. One
-  that the scrubber refuses leaves nothing behind, so it is read again by every run.
+  that the scrubber refuses leaves nothing behind, so it is read again by every pass.
   """
   use Oban.Worker,
     queue: :sync,
@@ -71,29 +72,32 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
 
   defp path(release), do: GitHubDocs.path(@kind, release.id)
 
-  defp to_do(releases, _indexed, %{"rechunk" => %{"after" => done}}),
-    do: releases |> Enum.filter(&(&1.id > (done || 0))) |> Enum.sort_by(& &1.id)
-
   # Most are as they were, which takes no look at the mirror.
-  defp to_do(releases, indexed, _cursor),
-    do: Enum.reject(releases, &(indexed[path(&1)] == Releases.revision(&1, :known)))
+  defp to_do(releases, indexed, cursor) do
+    force? = is_map_key(cursor, "rechunk")
+    last = cursor[position(cursor)]["after"]
 
-  defp stage([], %{source: source}, cursor, _batch) do
-    SyncCursor.put!(source.id, %{@key => Map.delete(cursor, "rechunk")})
+    releases
+    |> Enum.reject(&(not force? and indexed[path(&1)] == Releases.revision(&1, :known)))
+    |> Enum.filter(&(last == nil or &1.id < last))
+    |> Enum.sort_by(& &1.id, :desc)
   end
+
+  defp position(%{"rechunk" => _}), do: "rechunk"
+  defp position(_cursor), do: "pass"
+
+  defp stage([], %{source: source}, cursor, _batch),
+    do: SyncCursor.put!(source.id, %{@key => Map.drop(cursor, ["rechunk", "pass"])})
 
   defp stage(_batches, _sync, _cursor, batch) when batch > @max_batches, do: {:snooze, 1}
 
   defp stage([releases | batches], sync, cursor, batch) do
     with {:ok, rows} <- rows(releases, sync, is_map_key(cursor, "rechunk")) do
-      cursor = done(cursor, List.last(releases).id)
+      cursor = Map.put(cursor, position(cursor), %{"after" => List.last(releases).id})
       GitHubDocs.stage!(sync.source, @key, rows, cursor)
       stage(batches, sync, cursor, if(rows == [], do: batch, else: batch + 1))
     end
   end
-
-  defp done(%{"rechunk" => _} = cursor, id), do: %{cursor | "rechunk" => %{"after" => id}}
-  defp done(cursor, _id), do: cursor
 
   defp rows(releases, sync, force?) do
     with {:ok, known} <- changes(releases, sync),

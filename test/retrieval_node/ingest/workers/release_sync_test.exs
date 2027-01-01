@@ -276,6 +276,34 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     end
   end
 
+  test "what leaves nothing behind doesn't keep the others out", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    serve(for n <- 1..250, do: release(n, "v#{n}", commit, %{"publishedAt" => "2026-01-01"}))
+    assert {:snooze, _} = sync(ctx.source)
+    assert SyncCursor.get(ctx.source.id, "releases") == %{"pass" => %{"after" => 11}}
+    # As if the scrubber had refused them all.
+    Repo.delete_all(PendingChunk)
+    assert :ok = sync(ctx.source)
+    assert length(staged(ctx.source)) == 10
+    assert SyncCursor.get(ctx.source.id, "releases") == %{}
+  end
+
+  test "one that is back before its deletion is applied stays", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    serve([release(1, "v1", commit)])
+    assert :ok = sync(ctx.source)
+    changes(ctx.source)
+
+    serve([])
+    assert :ok = sync(ctx.source)
+    serve([release(1, "v1", commit)])
+    assert :ok = sync(ctx.source)
+    assert changes(ctx.source) == [{"1", "deleted"}, {"1", "raw"}]
+    assert [_ | _] = chunks(ctx.source)
+  end
+
   test "knows the releases before it also when their tags aren't fetched yet", ctx do
     one = commit!(ctx.src, ["Shipped (#1)"])
     two = commit!(ctx.src, ["New (#2)"])
@@ -447,10 +475,10 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     Repo.delete_all(PendingChunk)
     args = %{"source_id" => ctx.source.id, "rechunk" => true}
     assert {:snooze, _} = ReleaseSync.perform(Oban.insert!(ReleaseSync.new(args)))
-    assert SyncCursor.get(ctx.source.id, "releases") == %{"rechunk" => %{"after" => 240}}
+    assert SyncCursor.get(ctx.source.id, "releases") == %{"rechunk" => %{"after" => 11}}
     assert :ok = sync(ctx.source)
     forced = for %{force: true} = row <- staged(ctx.source), do: row.metadata["path"]
-    assert forced == for(n <- 1..250, do: ".git/releases/#{n}")
+    assert forced == for(n <- 250..1//-1, do: ".git/releases/#{n}")
     assert SyncCursor.get(ctx.source.id, "releases") == %{}
   end
 

@@ -22,7 +22,8 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
       the next page (`after`). It reads the items in the order they were created, and
       comes before the pass.
 
-  `ReleaseSync` has no scope, watermark or pass, and its `rechunk` is a release's id.
+  `ReleaseSync` has no scope or watermark, and the `after` of its `pass` and `rechunk` is
+  a release's id.
 
   In a pass a listing is read from the latest update back to `until`, and the watermark moves
   only when a pass is complete. An item updated while a pass is running moves to
@@ -250,17 +251,23 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
 
   @doc """
   Each document of `kind`, by path, with the `revision` in its metadata: that of the
-  staged version, if any, also if the owner gave up on it. It would again.
+  staged version, if any, also if the owner gave up on it. It would again. nil for one
+  whose deletion is staged: to keep it, it must be staged again.
   """
   @spec revisions(Source.t(), String.t()) :: %{String.t() => String.t() | nil}
   def revisions(source, kind) do
+    # First: one that the owner deletes before the next query is then just not found.
+    newest = source |> newest(under(kind)) |> subquery()
+    deleted = from p in newest, where: p.status == "deleted", select: p.metadata["path"]
+    deleted = Map.new(Repo.all(deleted, timeout: PendingChunks.insert_timeout()), &{&1, nil})
+
     source
     |> docs(under(kind))
     |> distinct(true)
     |> order_by([d], d.staged)
     |> select([d], {d.path, d.revision, d.staged})
     |> Repo.all(timeout: PendingChunks.insert_timeout())
-    |> Map.new(fn {path, revision, _staged} -> {path, revision} end)
+    |> Map.new(fn {path, revision, _staged} -> {path, Map.get(deleted, path, revision)} end)
   end
 
   @doc "The rows that delete those of the documents `ids` that there are."
@@ -302,9 +309,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   # a deletion staged counts as long as it is indexed, and so does one whose staged
   # version the owner gave up on, which has no content.
   defp docs(source, match) do
-    of_source = &(&1 |> where(source_id: ^source.id) |> where(^match))
-    newest = PendingChunk |> of_source.() |> distinct([p], p.natural_key)
-    newest = from p in newest, order_by: [asc: p.natural_key, desc: p.id]
+    newest = newest(source, match)
 
     staged =
       from p in subquery(newest),
@@ -317,7 +322,9 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
         select: fragment("?->>'path'", p.metadata)
 
     indexed =
-      from c in of_source.(Chunk),
+      from c in Chunk,
+        where: c.source_id == ^source.id,
+        where: ^match,
         where: fragment("?->>'path'", c.metadata) not in subquery(staged_paths),
         select: %{metadata: c.metadata, staged: false}
 
@@ -339,6 +346,15 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
         }
 
     from(d in subquery(docs))
+  end
+
+  # The newest staged row of each document.
+  defp newest(source, match) do
+    from p in PendingChunk,
+      where: p.source_id == ^source.id,
+      where: ^match,
+      distinct: p.natural_key,
+      order_by: [asc: p.natural_key, desc: p.id]
   end
 
   defp sha256(data), do: :crypto.hash(:sha256, data) |> Base.encode16(case: :lower)
