@@ -212,14 +212,9 @@ defmodule RetrievalNode.Inventory do
          do: {:ok, job}
   end
 
-  # One that waits, perhaps hours for a rate limit, is brought forward: with the
-  # option off it only has to remove what is indexed.
   defp enqueue_prs(source) do
-    now = [scheduled: [:scheduled_at], retryable: [:scheduled_at]]
-    opts = [scheduled_at: DateTime.utc_now(), replace: now]
-
     if Source |> where(id: ^source.id) |> PullRequestSync.due() |> Repo.exists?(),
-      do: Oban.insert(PullRequestSync.new(%{"source_id" => source.id}, opts)),
+      do: Oban.insert(PullRequestSync.now(source.id)),
       else: {:ok, nil}
   end
 

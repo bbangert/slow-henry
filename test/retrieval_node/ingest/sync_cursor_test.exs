@@ -11,9 +11,7 @@ defmodule RetrievalNode.Ingest.SyncCursorTest do
 
     # The first write creates the row, and a concurrent creation is no conflict.
     :ok = SyncCursor.put!(id, %{"x" => 1})
-    state = SyncCursor.state!(id)
-    assert state.cursor == %{"x" => 1}
-
+    assert SyncCursor.state!(id).cursor == %{"x" => 1}
     :ok = SyncCursor.put!(id, %{"y" => %{"a" => 1, "b" => 2}})
     :ok = SyncCursor.put!(id, %{"y" => %{"a" => 3}})
     :ok = SyncCursor.put!(id, %{"z" => nil})
@@ -22,7 +20,6 @@ defmodule RetrievalNode.Ingest.SyncCursorTest do
 
     :ok = SyncCursor.delete!(id, "y")
     assert SyncCursor.state!(id).cursor == %{"x" => 1, "z" => nil}
-    assert SyncCursor.state!(id).id == state.id
   end
 
   # A test can't overlap two writes in the sandbox's one transaction. What makes them

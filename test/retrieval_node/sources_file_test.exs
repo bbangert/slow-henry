@@ -574,11 +574,10 @@ defmodule RetrievalNode.SourcesFileTest do
       parse = &SourcesFile.parse(%{"git" => [git("adr", &1, %{"pull_requests" => &2})]})
 
       assert {:error, "[[git]] #1: `pull_requests` must be true or false"} = parse.(@url_a, "yes")
+      assert {:ok, _} = parse.("https://gitlab.com/my-org/adr.git", false)
 
       assert {:error, "[[git]] #1: `pull_requests` needs a github.com url"} =
                parse.("https://gitlab.com/my-org/adr.git", true)
-
-      assert {:ok, _} = parse.("https://gitlab.com/my-org/adr.git", false)
     end
 
     test "rejects an exclude that isn't a list of patterns" do

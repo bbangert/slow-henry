@@ -87,6 +87,8 @@ defmodule RetrievalNode.GitHubClientTest do
     for wait <- [60, 120, 240, 480, 960, 1920, 3600, 3600] do
       Cooldown.start(nil)
       assert_in_delta Cooldown.left(), wait, 2
+      # The answer to a request sent before changes nothing.
+      Cooldown.succeeded()
       # As if the wait were over.
       :sys.replace_state(Cooldown, fn {until, next} -> {until - wait - 1, next} end)
     end
@@ -110,6 +112,8 @@ defmodule RetrievalNode.GitHubClientTest do
     assert {:error, {:github_access, _}} = answer(401, %{"message" => "Bad credentials"})
     assert {:error, :too_costly} = answer(502, %{})
     assert {:error, :too_costly} = answer(504, %{})
+    Req.Test.stub(Client, &Req.Test.transport_error(&1, :timeout))
+    assert {:error, :too_costly} = Client.graphql("q", %{})
 
     assert {:error, :too_costly} =
              answer(200, errors("X", "Resource limits for this query exceeded"))

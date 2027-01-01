@@ -17,8 +17,8 @@ defmodule RetrievalNode.Ingest.GitHub do
   on GitHub, and the token owner's own reviews not submitted yet, which only they can
   see.
 
-  Only `text` is scrubbed for secrets before it is indexed, so the other fields,
-  which become chunk metadata, hold no free text: the title is only in `text`.
+  Only `text` is scrubbed for secrets before it is indexed, so the `metadata` holds
+  no free text: the title is only in `text`.
   """
 
   alias RetrievalNode.GitHub.Client
@@ -81,14 +81,7 @@ defmodule RetrievalNode.Ingest.GitHub do
                 qodo-merge-pro devin-ai-integration cursor claude)
 
   @type listed :: %{id: String.t(), updated_at: String.t()}
-  @type pull_request :: %{
-          number: pos_integer(),
-          url: String.t(),
-          merged_at: String.t(),
-          author: String.t(),
-          reviewers: [String.t()],
-          text: String.t()
-        }
+  @type pull_request :: %{number: pos_integer(), text: String.t(), metadata: map()}
 
   @doc """
   Lists one page of the merged pull requests of `{owner, name}`, after the cursor
@@ -207,15 +200,18 @@ defmodule RetrievalNode.Ingest.GitHub do
     })
   end
 
-  defp pull_request(repo, node) do
-    %{
-      number: node["number"],
-      url: node["url"],
-      merged_at: node["mergedAt"],
-      author: login(node["author"]),
-      reviewers: reviewers(node),
-      text: render(repo, node)
+  defp pull_request(repo, %{"number" => number} = node) do
+    metadata = %{
+      "name" => "PR ##{number}",
+      "pr" => number,
+      "url" => node["url"],
+      "state" => "merged",
+      "merged_at" => node["mergedAt"],
+      "author" => login(node["author"]),
+      "reviewers" => reviewers(node)
     }
+
+    %{number: number, text: render(repo, node), metadata: metadata}
   end
 
   # Everyone who reviewed, also without a comment, except the author.

@@ -27,9 +27,16 @@ defmodule RetrievalNode.GitHub.Cooldown do
     end)
   end
 
-  @doc "A request succeeded: the next wait without a time is the first one again."
+  @doc """
+  A request succeeded: the next wait without a time is the first one again. Not
+  during a wait: then the request was sent before the one that was refused.
+  """
   @spec succeeded() :: :ok
-  def succeeded, do: Agent.update(__MODULE__, fn {until, _next} -> {until, @first} end)
+  def succeeded do
+    Agent.update(__MODULE__, fn {until, next} ->
+      {until, if(until > now(), do: next, else: @first)}
+    end)
+  end
 
   @doc "The seconds left, 0 when requests may be sent."
   @spec left() :: non_neg_integer()

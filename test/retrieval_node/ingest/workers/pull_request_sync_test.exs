@@ -62,7 +62,9 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
   defp github(fun) do
     Req.Test.stub(__MODULE__, fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
-      fun.(conn, Jason.decode!(body)["variables"])
+      %{"query" => query, "variables" => variables} = Jason.decode!(body)
+      assert variables["ids"] || query =~ "pullRequests(states: MERGED,"
+      fun.(conn, variables)
     end)
   end
 
@@ -88,12 +90,9 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
         send(parent, {:request, variables})
 
         prs =
-          case variables["order"] do
-            %{"field" => "UPDATED_AT", "direction" => "DESC"} ->
-              Enum.sort_by(prs, & &1["updatedAt"], :desc)
-
-            %{"field" => "CREATED_AT", "direction" => "ASC"} ->
-              Enum.sort_by(prs, & &1["number"])
+          case Map.values(variables["order"]) do
+            ["DESC", "UPDATED_AT"] -> Enum.sort_by(prs, & &1["updatedAt"], :desc)
+            ["ASC", "CREATED_AT"] -> Enum.sort_by(prs, & &1["number"])
           end
 
         from = String.to_integer(variables["after"] || "0")
@@ -181,7 +180,8 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     prs = for n <- 1..130, do: pr(n, same)
     serve(prs)
 
-    # A run is bounded; the next one continues.
+    # A run is bounded, below Lifeline's 20 minutes; the next one continues.
+    assert PullRequestSync.timeout(%Oban.Job{}) < :timer.minutes(20)
     assert {:snooze, _} = sync(source)
     assert length(take_staged(source)) == 120
     assert %{"pass" => %{"after" => "120", "newest" => ^same}} = cursor(source)
@@ -230,7 +230,6 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
     # GitHub hands back the cursor it was given.
     github(fn conn, _variables -> list(conn, [], "2") end)
-
     assert {:error, :invalid_cursor} = sync(source)
     assert cursor(source) == %{cursor | "pass" => begun}
   end
@@ -409,9 +408,14 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
       source = source |> Ecto.Changeset.change(config: %{}) |> Repo.update!()
 
       # Not when the rate limit its sync waits for is over, but now.
-      job = Oban.insert!(PullRequestSync.new(%{"source_id" => source.id}, schedule_in: 9999))
-      assert {:ok, _} = Inventory.enqueue_sync(source)
-      assert DateTime.diff(Repo.reload!(job).scheduled_at, DateTime.utc_now()) <= 0
+      cron = fn -> perform_job(SyncScheduler, %{"kind" => "git_prs"}) end
+
+      for enqueue <- [cron, fn -> Inventory.enqueue_sync(source) end] do
+        job = Oban.insert!(PullRequestSync.new(%{"source_id" => source.id}, schedule_in: 9999))
+        enqueue.()
+        assert DateTime.diff(Repo.reload!(job).scheduled_at, DateTime.utc_now()) <= 0
+        Repo.delete!(job)
+      end
 
       # No stub: GitHub is not asked.
       assert :ok = sync(source)
@@ -550,9 +554,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
   test "stops with a reason when it can't work", %{source: source} do
     fail([%{"type" => "NOT_FOUND", "message" => "Could not resolve to a Repository"}])
 
-    log =
-      capture_log(fn -> assert {:error, {:github_access, "Could not" <> _}} = sync(source) end)
-
+    log = capture_log(fn -> assert {:error, {:github_access, _}} = sync(source) end)
     assert log =~ "source=app pull requests not synced: Could not resolve"
 
     Application.put_env(:retrieval_node, :github, [])
@@ -563,9 +565,5 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     assert {:cancel, :not_on_github} = sync(source)
     source |> Ecto.Changeset.change(active: false) |> Repo.update!()
     assert {:cancel, :ineligible} = sync(source)
-  end
-
-  test "a run ends before Lifeline would start a second one" do
-    assert PullRequestSync.timeout(%Oban.Job{}) < :timer.minutes(20)
   end
 end

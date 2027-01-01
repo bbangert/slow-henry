@@ -2,10 +2,8 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   @moduledoc """
   Indexes the merged pull requests of a git source on github.com that has
   `pull_requests = true` in sources.toml, each as one document (`Ingest.GitHub`
-  renders it, `Ingest.GitHubDocs` stages it and keeps the position).
-
-  A pull request that gets a comment or a review after its merge counts as updated,
-  so the next sync stages it again.
+  renders it, `Ingest.GitHubDocs` stages it and keeps the position). A comment or a
+  review after the merge counts as an update, so the next sync stages it again.
 
   With the option off, every indexed one is staged for deletion, without asking
   GitHub. `due/1` keeps selecting a source until none is left, so turning the
@@ -15,8 +13,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   `force: true`. It is moved into the cursor first, so a retry doesn't start over.
 
   A run is bounded by pages, then snoozes, and is killed after 18 minutes, before
-  Lifeline (20) would start a second one beside it. Every page is saved. A failed
-  one is retried after a minute, then twice as long each time.
+  Lifeline (20) would start a second one beside it. Every page is saved.
   """
   use Oban.Worker,
     queue: :sync,
@@ -52,6 +49,16 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
       where:
         fragment("? @> ?", s.config, ^%{@key => true}) or
           fragment("jsonb_exists(?, ?)", st.cursor, ^@key)
+  end
+
+  @doc """
+  The job that syncs a source now. One that waits, perhaps hours for a rate limit, is
+  brought forward: the option may be off since, and removing needs no request.
+  """
+  @spec now(Ecto.UUID.t()) :: Oban.Job.changeset()
+  def now(source_id) do
+    replace = [scheduled: [:scheduled_at], retryable: [:scheduled_at]]
+    new(%{"source_id" => source_id}, scheduled_at: DateTime.utc_now(), replace: replace)
   end
 
   @impl Oban.Worker
@@ -115,15 +122,6 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   defp warn(source, message),
     do: Logger.warning("source=#{source.name} pull requests not synced: #{message}")
 
-  defp row(source, pr) do
-    GitHubDocs.row(source, GitHubDocs.path(@kind, pr.number), pr.text, %{
-      "name" => "PR ##{pr.number}",
-      "pr" => pr.number,
-      "url" => pr.url,
-      "state" => "merged",
-      "merged_at" => pr.merged_at,
-      "author" => pr.author,
-      "reviewers" => pr.reviewers
-    })
-  end
+  defp row(source, pr),
+    do: GitHubDocs.row(source, GitHubDocs.path(@kind, pr.number), pr.text, pr.metadata)
 end

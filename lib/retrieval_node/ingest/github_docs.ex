@@ -184,10 +184,14 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   """
   @spec purge!(Source.t(), String.t(), String.t()) :: :ok
   def purge!(source, kind, key) do
-    case paths(source, path(kind, "")) do
-      [] -> SyncCursor.delete!(source.id, key)
-      paths -> stage!(source, key, Enum.map(paths, &deletion_row(source, &1)), %{})
-    end
+    paths = paths(source, path(kind, ""))
+    if paths == [], do: SyncCursor.delete!(source.id, key)
+
+    # In batches, each of which counts even if a later one fails.
+    for batch <- Enum.chunk_every(paths, 1000),
+        do: stage!(source, key, Enum.map(batch, &deletion_row(source, &1)), %{})
+
+    :ok
   end
 
   # One statement, so the owner moving a row from staged to indexed can't hide it.

@@ -1,9 +1,7 @@
 defmodule RetrievalNode.GitHub.Client do
   @moduledoc """
   One GraphQL request to GitHub with `GitHub.token/0`, and what its answer means
-  for a sync job.
-
-  While one request is rate limited, none is sent for any source (`Cooldown`).
+  for a sync job. While one is rate limited, none is sent for any source (`Cooldown`).
 
   GitHub reports most failures, an exhausted rate limit included, with status 200
   and an `errors` list, so both are read here:
@@ -16,7 +14,7 @@ defmodule RetrievalNode.GitHub.Client do
     * `{:error, {:github_access, message}}`: the token was refused, or can't see
       the repository or the field asked for.
     * `{:error, :too_costly}`: GitHub gave up on the query (it stops one after 10
-      seconds), or the answer is too big to hold; a smaller page may pass.
+      seconds) or didn't answer, or the answer is too big; a smaller page may pass.
     * `{:error, :invalid_cursor}`: the `after` cursor is no longer accepted.
 
   Oban stores a job's error, so no term holds the token or a whole response body.
@@ -56,7 +54,7 @@ defmodule RetrievalNode.GitHub.Client do
       {:ok, resp} ->
         refused(resp)
 
-      {:error, :too_costly} ->
+      {:error, reason} when reason == :too_costly or reason.reason == :timeout ->
         {:error, :too_costly}
 
       {:error, exception} ->

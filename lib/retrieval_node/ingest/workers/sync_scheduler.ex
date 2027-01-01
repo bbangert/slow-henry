@@ -34,7 +34,7 @@ defmodule RetrievalNode.Ingest.Workers.SyncScheduler do
       # A unique-constraint overlap comes back as {:ok, %{conflict?: true}} — fine.
       # A genuine {:error, _} would otherwise be swallowed and the cron tick would
       # look healthy despite the fan-out failing; surface it so Oban retries.
-      case Oban.insert(worker.new(%{"source_id" => source.id})) do
+      case Oban.insert(job(worker, source.id)) do
         {:ok, _job} -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, reason}}
       end
@@ -43,4 +43,7 @@ defmodule RetrievalNode.Ingest.Workers.SyncScheduler do
 
   defp due(query, PullRequestSync), do: PullRequestSync.due(query)
   defp due(query, _worker), do: query
+
+  defp job(PullRequestSync, source_id), do: PullRequestSync.now(source_id)
+  defp job(worker, source_id), do: worker.new(%{"source_id" => source_id})
 end
