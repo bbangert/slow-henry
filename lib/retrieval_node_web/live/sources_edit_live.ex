@@ -166,10 +166,10 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
     item =
       Map.merge(item, %{"name" => text(values, "name"), "max_age" => text(values, "max_age")})
 
-    exclude = values |> text("exclude") |> String.replace("\r\n", "\n")
+    exclude = values |> text("exclude") |> sent_lines()
 
     # Patterns that weren't touched stay as they are, with what a line can't show.
-    if exclude == String.trim(row.exclude) do
+    if exclude == row.exclude |> String.trim() |> sent_lines() do
       %{row | item: item}
     else
       patterns =
@@ -178,6 +178,9 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
       %{row | item: Map.put(item, "exclude", patterns), exclude: exclude}
     end
   end
+
+  # Browsers have their own line breaks, also for one within a pattern.
+  defp sent_lines(text), do: String.replace(text, ~r/\r\n?/, "\n")
 
   defp document(socket) do
     git = for %{item: item} <- socket.assigns.rows, do: Map.reject(item, &(&1 == {"max_age", ""}))

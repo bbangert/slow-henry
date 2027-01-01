@@ -155,6 +155,18 @@ defmodule RetrievalNodeWeb.SourcesEditLiveTest do
     refute conn |> open() |> has_element?("main button[type=submit][disabled]")
   end
 
+  test "a pattern with a line break in it stays when it isn't touched", ctx do
+    pattern = ~S("dir\r\nfile", "a\rb", "c\nd")
+    File.write!(ctx.path, String.replace(@body, ~s("docs/*", "!docs/adr"), pattern))
+    watch(ctx.path)
+    view = open(ctx.conn)
+    sent = "dir\r\nfile\r\na\r\nb\r\nc\r\nd"
+    review(view, %{"kept-0" => %{"name" => "z", "exclude" => sent}})
+    capture_log(fn -> view |> element("#save-sources") |> render_click() end)
+    capture_log(fn -> assert_redirect(view, "/") end)
+    assert entries(ctx.path)["z"].options["exclude"] == ["dir\r\nfile", "a\rb", "c\nd"]
+  end
+
   test "what the file doesn't allow is said, and can't be saved", %{conn: conn, path: path} do
     watch(path)
     view = open(conn)
