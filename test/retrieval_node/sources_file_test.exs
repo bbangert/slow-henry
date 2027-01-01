@@ -570,14 +570,17 @@ defmodule RetrievalNode.SourcesFileTest do
       assert queued.() == [source.id]
     end
 
-    test "rejects a pull_requests that isn't a boolean, or outside github.com" do
-      parse = &SourcesFile.parse(%{"git" => [git("adr", &1, %{"pull_requests" => &2})]})
+    test "rejects a pull_requests or issues that isn't a boolean, or outside github.com" do
+      for key <- ~w(pull_requests issues) do
+        parse = &SourcesFile.parse(%{"git" => [git("adr", &1, %{key => &2})]})
 
-      assert {:error, "[[git]] #1: `pull_requests` must be true or false"} = parse.(@url_a, "yes")
-      assert {:ok, _} = parse.("https://gitlab.com/my-org/adr.git", false)
+        assert {:error, "[[git]] #1: `#{key}` must be true or false"} == parse.(@url_a, "yes")
+        assert {:ok, [%{options: %{^key => true}}]} = parse.(@url_a, true)
+        assert {:ok, _} = parse.("https://gitlab.com/my-org/adr.git", false)
 
-      assert {:error, "[[git]] #1: `pull_requests` needs a github.com url"} =
-               parse.("https://gitlab.com/my-org/adr.git", true)
+        assert {:error, "[[git]] #1: `#{key}` needs a github.com url"} ==
+                 parse.("https://gitlab.com/my-org/adr.git", true)
+      end
     end
 
     test "checks the other options about pull requests, and what each needs" do
@@ -588,6 +591,7 @@ defmodule RetrievalNode.SourcesFileTest do
                parse.(Map.merge(on, %{"bot_pull_requests" => false, "max_age" => "2y"}))
 
       assert options == Map.put(on, "max_age", "2y")
+      assert {:ok, _} = parse.(%{"issues" => true, "max_age" => "2y"})
 
       for {options, error} <- [
             {%{on | "open_pull_requests" => 1}, "`open_pull_requests` must be true or false"},
@@ -595,7 +599,7 @@ defmodule RetrievalNode.SourcesFileTest do
              "`open_pull_requests` needs `pull_requests = true`"},
             {%{"pull_requests" => true, "bot_pull_requests" => true},
              "`bot_pull_requests` needs `open_pull_requests = true`"},
-            {%{"max_age" => "2y"}, "`max_age` needs `pull_requests = true`"},
+            {%{"max_age" => "2y"}, "`max_age` needs `pull_requests = true` or `issues = true`"},
             {Map.put(on, "max_age", "2 years"),
              ~s(`max_age` must be a number from 1 to 999 and d, w, m or y, like "2y")}
           ],

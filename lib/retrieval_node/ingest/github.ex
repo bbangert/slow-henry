@@ -1,36 +1,36 @@
 defmodule RetrievalNode.Ingest.GitHub do
   @moduledoc """
-  The pull requests of a GitHub repository, rendered as markdown.
+  The pull requests and the issues of a GitHub repository, rendered as markdown.
 
-  They are read from the repository's `pullRequests` connection rather than from
-  GitHub's search, which returns at most 1,000 results, finds nothing (instead of
-  failing) in a repository the token can't see, and doesn't follow a rename.
+  They are read from the repository's `pullRequests` and `issues` connections rather
+  than from GitHub's search, which returns at most 1,000 results, finds nothing
+  (instead of failing) in a repository the token can't see, and doesn't follow a rename.
 
-  A document is the title, who wrote it, when it was merged or opened, the description,
-  then the comments and the reviews that have a text, as long as the whole stays
-  within 256 KB: anyone can comment on a public repository, and an oversized document
-  would not be indexed at all. The description is never cut. The comments on lines of
-  the diff are not read. What people wrote is not escaped, so a text can imitate a
-  review; `reviewers` is what GitHub says.
+  A document is the title, who wrote it, when it was opened, merged or closed, an
+  issue's labels and assignees, the description, then the comments and the reviews that
+  have a text, as long as the whole stays within 256 KB: anyone can comment on a public
+  repository, and an oversized document would not be indexed at all. The description is
+  never cut. The comments on lines of the diff are not read. What people wrote is not
+  escaped, so a text can imitate a review; `reviewers` is what GitHub says.
 
   Left out of the discussion and of `reviewers`: bots, AI reviewers, comments hidden
   on GitHub, and the token owner's own reviews not submitted yet, which only they can
   see.
 
   Only `text` is scrubbed for secrets before it is indexed, so the `metadata` holds
-  no free text: the title is only in `text`.
+  no free text: the title and the labels are only in `text`.
   """
 
   alias RetrievalNode.GitHub.Client
 
-  # What is read of each pull request.
+  # What is read of each.
   @comments 100
   @reviews 50
-  # Pull requests per page. The position is saved after each page, so one must be
-  # read well within a job's 18 minutes, even if GitHub takes its 10 seconds for each
+  # Items per page. The position is saved after each page, so one must be read
+  # well within a job's 18 minutes, even if GitHub takes its 10 seconds for each
   # request: 8 at once, then each alone, then each in 10 parts make 89 requests.
   @listed 8
-  # {pull requests, comments, reviews} per request. When GitHub gives up on a query,
+  # {items, comments, reviews} per request. When GitHub gives up on a query,
   # the next, smaller, size is tried. With the last one, the rest of the discussion
   # takes more requests (`complete/2`).
   @sizes [{@listed, @comments, @reviews}, {1, @comments, @reviews}, {1, 10, 10}]
@@ -43,7 +43,7 @@ defmodule RetrievalNode.Ingest.GitHub do
   # What a document has besides its introduction and its entries.
   @headings "\n\n## Comments\n\n## Reviews\n"
 
-  @list """
+  @list_pulls """
   query($owner: String!, $name: String!, $states: [PullRequestState!], $order: IssueOrder!,
         $first: Int!, $after: String) {
     repository(owner: $owner, name: $name) {
@@ -55,6 +55,25 @@ defmodule RetrievalNode.Ingest.GitHub do
   }
   """
 
+  @list_issues """
+  query($owner: String!, $name: String!, $states: [IssueState!], $order: IssueOrder!,
+        $first: Int!, $after: String) {
+    repository(owner: $owner, name: $name) {
+      items: issues(states: $states, first: $first, after: $after, orderBy: $order) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id number state updatedAt closedAt author { login __typename } }
+      }
+    }
+  }
+  """
+
+  @lists %{
+    merged_pulls: {@list_pulls, ~w(MERGED)},
+    all_pulls: {@list_pulls, ~w(OPEN CLOSED MERGED)},
+    issues: {@list_issues, ~w(OPEN CLOSED)}
+  }
+
+  # The two types of `state` differ, so they can't share a name.
   @read """
   query($ids: [ID!]!, $comments: Int!, $reviews: Int!,
         $commentsAfter: String, $reviewsAfter: String,
@@ -72,6 +91,16 @@ defmodule RetrievalNode.Ingest.GitHub do
           nodes { body state isMinimized author { login __typename } }
         }
       }
+      ... on Issue {
+        id number title body url issueState: state stateReason createdAt updatedAt closedAt
+        author { login __typename }
+        labels(first: 20) { nodes { name } }
+        assignees(first: 10) { nodes { login } }
+        comments(first: $comments, after: $commentsAfter) @include(if: $moreComments) {
+          pageInfo { hasNextPage endCursor }
+          nodes { body isMinimized author { login __typename } }
+        }
+      }
     }
   }
   """
@@ -81,30 +110,33 @@ defmodule RetrievalNode.Ingest.GitHub do
                 gemini-code-assist sourcery-ai greptile-apps ellipsis-dev
                 qodo-merge-pro devin-ai-integration cursor claude)
 
-  @typedoc "`state` is open, merged or closed; `merged_at` is nil unless merged."
+  @typedoc """
+  `state` is open, merged or closed; `ended_at` is when a pull request was merged or an
+  issue closed, nil if it wasn't.
+  """
   @type listed :: %{
           id: String.t(),
           number: pos_integer(),
           state: String.t(),
           updated_at: String.t(),
-          merged_at: String.t() | nil,
+          ended_at: String.t() | nil,
           bot?: boolean()
         }
-  @type pull_request :: %{number: pos_integer(), text: String.t(), metadata: map()}
+  @type document :: %{number: pos_integer(), text: String.t(), metadata: map()}
 
   @doc """
-  Lists one page of the pull requests of `{owner, name}`, `:merged` ones or `:all`,
-  after the cursor `after_cursor` (nil for the first page): latest update first, or in
-  the order they were `:created`. Returns them with the next page's cursor, nil on the
-  last one.
+  Lists one page of the pull requests or the issues of `{owner, name}`, after the cursor
+  `after_cursor` (nil for the first page): latest update first, or in the order they
+  were `:created`. Returns them with the next page's cursor, nil on the last one.
   """
-  @spec list({String.t(), String.t()}, :merged | :all, :updated | :created, String.t() | nil) ::
+  @spec list({String.t(), String.t()}, which, :updated | :created, String.t() | nil) ::
           {:ok, [listed()], String.t() | nil} | Client.failure()
+        when which: :merged_pulls | :all_pulls | :issues
   def list({owner, name}, which, order, after_cursor) do
-    states = if which == :all, do: ~w(OPEN CLOSED MERGED), else: ~w(MERGED)
+    {query, states} = @lists[which]
     page = %{states: states, order: @orders[order], first: @listed, after: after_cursor}
 
-    case Client.graphql(@list, Map.merge(page, %{owner: owner, name: name})) do
+    case Client.graphql(query, Map.merge(page, %{owner: owner, name: name})) do
       {:ok, %{"repository" => %{"items" => %{"nodes" => nodes, "pageInfo" => info}}}} ->
         listed = for %{} = node <- nodes, do: listed(node)
         next = if info["hasNextPage"], do: info["endCursor"]
@@ -125,17 +157,17 @@ defmodule RetrievalNode.Ingest.GitHub do
       number: node["number"],
       state: String.downcase(node["state"]),
       updated_at: node["updatedAt"],
-      merged_at: node["mergedAt"],
+      ended_at: node["mergedAt"] || node["closedAt"],
       bot?: bot?(node["author"])
     }
   end
 
   @doc """
-  Reads listed pull requests of `repo`, all or none. One that GitHub can't return even
-  in parts fails them all: skipping it would, when GitHub is down, skip every one.
+  Reads listed items of `repo`, all or none. One that GitHub can't return even in parts
+  fails them all: skipping it would, when GitHub is down, skip every one.
   """
   @spec read({String.t(), String.t()}, [listed()]) ::
-          {:ok, [pull_request()]} | Client.failure()
+          {:ok, [document()]} | Client.failure()
   def read(repo, listed) do
     listed |> Enum.map(& &1.id) |> read_sized(repo, @sizes)
   end
@@ -147,13 +179,13 @@ defmodule RetrievalNode.Ingest.GitHub do
     |> Enum.reduce_while({:ok, []}, fn ids, {:ok, done} ->
       result =
         case nodes(%{ids: ids, comments: comments, reviews: reviews}) do
-          {:ok, nodes} -> {:ok, Enum.map(nodes, &pull_request(repo, &1))}
+          {:ok, nodes} -> {:ok, Enum.map(nodes, &document(repo, &1))}
           {:error, :too_costly} when smaller != [] -> read_sized(ids, repo, smaller)
           failure -> failure
         end
 
       case result do
-        {:ok, prs} -> {:cont, {:ok, done ++ prs}}
+        {:ok, documents} -> {:cont, {:ok, done ++ documents}}
         failure -> {:halt, failure}
       end
     end)
@@ -164,7 +196,7 @@ defmodule RetrievalNode.Ingest.GitHub do
     with {:ok, %{"nodes" => nodes}} <- Client.graphql(@read, variables) do
       if Enum.map(nodes, & &1["id"]) == ids,
         do: complete(nodes, variables),
-        else: {:error, :pull_request_missing}
+        else: {:error, :item_missing}
     end
   end
 
@@ -195,7 +227,7 @@ defmodule RetrievalNode.Ingest.GitHub do
           else: complete([joined], variables)
 
       {:ok, _missing} ->
-        {:error, :pull_request_missing}
+        {:error, :item_missing}
 
       # Not the listing's cursor, for which the whole pass would start over.
       {:error, :invalid_cursor} ->
@@ -222,7 +254,23 @@ defmodule RetrievalNode.Ingest.GitHub do
     })
   end
 
-  defp pull_request(repo, %{"number" => number} = node) do
+  defp document(repo, %{"issueState" => state, "number" => number} = node) do
+    state = String.downcase(state)
+
+    metadata =
+      Map.merge(issue_metadata(state, node), %{
+        "name" => "Issue ##{number} [#{state}]",
+        "issue" => number,
+        "url" => node["url"],
+        "state" => state,
+        "author" => login(node["author"]),
+        "assignees" => node |> nodes("assignees") |> Enum.map(&login/1)
+      })
+
+    %{number: number, text: render(repo, node), metadata: metadata}
+  end
+
+  defp document(repo, %{"number" => number} = node) do
     state = String.downcase(node["state"])
 
     metadata =
@@ -235,6 +283,15 @@ defmodule RetrievalNode.Ingest.GitHub do
       })
 
     %{number: number, text: render(repo, node), metadata: metadata}
+  end
+
+  # `GitHubDocs` removes by the date what is older than the source's `max_age`.
+  defp issue_metadata("open", node), do: %{"updated_at" => node["updatedAt"]}
+
+  defp issue_metadata("closed", node) do
+    reason = node["stateReason"]
+    metadata = %{"closed_at" => node["closedAt"]}
+    if reason, do: Map.put(metadata, "state_reason", String.downcase(reason)), else: metadata
   end
 
   defp state_metadata("merged", node),
@@ -259,17 +316,30 @@ defmodule RetrievalNode.Ingest.GitHub do
   defp render({owner, name}, node) do
     header =
       "# #{text(node["title"])}\n\n" <>
-        "Pull request ##{node["number"]} in #{owner}/#{name} by @#{login(node["author"])}, " <>
-        status(node)
+        "#{if node["issueState"], do: "Issue", else: "Pull request"} ##{node["number"]} " <>
+        "in #{owner}/#{name} by @#{login(node["author"])}, " <>
+        status(node) <>
+        named("Labels", for(label <- nodes(node, "labels"), do: text(label["name"]))) <>
+        named("Assignees", for(user <- nodes(node, "assignees"), do: "@#{login(user)}"))
 
     intro = Enum.join([header | List.delete([text(node["body"])], "")], "\n\n")
     comments = entries(node, "comments", &"@#{login(&1["author"])}")
-    reviews = entries(node, "reviews", &"@#{login(&1["author"])} (#{verdict(&1["state"])})")
+    reviews = entries(node, "reviews", &"@#{login(&1["author"])} (#{words(&1["state"])})")
     {reviews, left} = fit(reviews, @max_bytes - byte_size(intro <> @headings))
     {comments, _left} = fit(comments, left)
 
     Enum.join([intro | section("Comments", comments) ++ section("Reviews", reviews)], "\n\n") <>
       "\n"
+  end
+
+  defp named(_title, []), do: ""
+  defp named(title, names), do: "\n#{title}: #{Enum.join(names, ", ")}"
+
+  defp status(%{"issueState" => "OPEN"} = node), do: "opened #{date(node["createdAt"])}"
+
+  defp status(%{"issueState" => _closed} = node) do
+    reason = if node["stateReason"], do: " as #{words(node["stateReason"])}"
+    "opened #{date(node["createdAt"])}, closed #{date(node["closedAt"])}#{reason}"
   end
 
   defp status(%{"state" => "MERGED"} = node), do: "merged #{date(node["mergedAt"])}"
@@ -297,14 +367,16 @@ defmodule RetrievalNode.Ingest.GitHub do
   defp section(_title, []), do: []
   defp section(title, entries), do: ["## #{title}" | entries]
 
-  defp verdict(state), do: state |> String.downcase() |> String.replace("_", " ")
+  defp words(state), do: state |> String.downcase() |> String.replace("_", " ")
 
   defp discussion(node, key) do
-    Enum.reject(get_in(node, [key, "nodes"]) || [], fn item ->
-      is_nil(item) or item["isMinimized"] == true or item["state"] == "PENDING" or
+    Enum.reject(nodes(node, key), fn item ->
+      item["isMinimized"] == true or item["state"] == "PENDING" or
         bot?(item["author"])
     end)
   end
+
+  defp nodes(node, key), do: for(%{} = item <- get_in(node, [key, "nodes"]) || [], do: item)
 
   defp bot?(%{"__typename" => "Bot"}), do: true
 

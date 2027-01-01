@@ -1,10 +1,11 @@
 defmodule RetrievalNode.MCP.Tools.SemanticSearch do
   @moduledoc """
-  Hybrid semantic + keyword search across indexed code, GitHub pull requests,
-  Jira issues, and Drive docs. Returns ranked back-links — `{source_type, repo,
+  Hybrid semantic + keyword search across indexed code, GitHub pull requests
+  and issues, Jira issues, and Drive docs. Returns ranked back-links — `{source_type, repo,
   breadcrumb, metadata, score}` — **not** full content; expand a hit with
   `get_file`. A hit with `pr` in its metadata is a pull request, not a file:
-  its `url` is there instead, and its `state` ("merged" or "open").
+  its `url` is there instead, and its `state` ("merged" or "open"). So is one with
+  `issue`, whose `state` is "open" or "closed".
 
   Optional `rerank: true` reranks the top RRF candidates with a cross-encoder
   (experimental; adds latency and is off by default). When active, each result

@@ -12,7 +12,8 @@ defmodule RetrievalNode.Embedding.Reembed do
 
     * a syncable git source gets a full `RepoSync`: every file is re-staged and
       `FileIngest` re-embeds the stale chunks from exactly the input ingest uses.
-      Its pull requests, which are no files, get a re-chunking `PullRequestSync`;
+      Its pull requests and issues, which are no files, get a re-chunking
+      `PullRequestSync` and `IssueSync`;
     * any other source (Jira, Drive, inactive or denied git) has no content to
       re-stage, so it gets one `"reembed"` row in its `pending_chunks` mailbox,
       and its owner re-embeds the stored chunks a batch at a time (`apply/1`).
@@ -35,7 +36,7 @@ defmodule RetrievalNode.Embedding.Reembed do
   alias RetrievalNode.Embedding.Rejected
   alias RetrievalNode.Ingest
   alias RetrievalNode.Ingest.{PendingChunks, SourceOwner}
-  alias RetrievalNode.Ingest.Workers.{PullRequestSync, ReembedSync}
+  alias RetrievalNode.Ingest.Workers.{IssueSync, PullRequestSync, ReembedSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
 
@@ -126,14 +127,13 @@ defmodule RetrievalNode.Embedding.Reembed do
     end
   end
 
-  # Queues both syncs or, while one of them is running, neither: each starts over
+  # Queues all its syncs or, while one of them is running, none: each starts over
   # every time this asks for it.
   defp full_resync(source) do
-    due = Source |> where(id: ^source.id) |> PullRequestSync.due() |> Repo.all()
-
     Repo.transaction(fn ->
       with {:ok, %{busy: []}} <- Ingest.force_full_resync_git_source(source),
-           {:ok, %{busy: []}} <- Ingest.enqueue_resync(due, PullRequestSync, %{"rechunk" => true}) do
+           {:ok, %{busy: []}} <- rechunk(source, PullRequestSync),
+           {:ok, %{busy: []}} <- rechunk(source, IssueSync) do
         :ok
       else
         {:ok, _busy} -> Repo.rollback(:busy)
@@ -145,6 +145,11 @@ defmodule RetrievalNode.Embedding.Reembed do
       {:error, :busy} -> {:snooze, @busy_snooze_s}
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  defp rechunk(source, worker) do
+    due = Source |> where(id: ^source.id) |> worker.due() |> Repo.all()
+    Ingest.enqueue_resync(due, worker, %{"rechunk" => true})
   end
 
   # The row and the job that wakes its owner commit together, so there is never

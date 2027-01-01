@@ -1,7 +1,7 @@
 defmodule RetrievalNode.Ingest.GitHubDocs do
   @moduledoc """
   Documents of a git source that are not files of its repository: what GitHub
-  holds beside the code (today pull requests, `Workers.PullRequestSync`).
+  holds beside the code (pull requests and issues, `Ingest.GitHubSync`).
 
   Each has a **virtual path**, `.git/<kind>/<id>` (`.git/pulls/12`). Git doesn't
   check out a path under `.git`, and `RepoSync` ignores one in a repository, so no
@@ -58,10 +58,6 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
                    {:ok, [item()], String.t() | nil} | term()),
           rows: ([item()] -> {:ok, [map()]} | term())
         }
-
-  @doc "The virtual path of a document. `id` is a number."
-  @spec path(String.t(), non_neg_integer()) :: String.t()
-  def path(kind, id), do: "#{@root}#{kind}/#{id}"
 
   @doc "Whether `path` is virtual, rather than that of a file of the repository."
   @spec virtual?(String.t() | nil) :: boolean()
@@ -189,14 +185,14 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   end
 
   @doc """
-  The row for a document: `text` is markdown, and `metadata` must hold no free text
+  The row for the document `id` of `kind`: `text` is markdown, and `metadata` must hold no free text
   (it is not scrubbed), with a `name` to show. A change of either replaces the
   document.
   """
-  @spec row(Source.t(), String.t(), String.t(), map()) :: map()
-  def row(source, path, text, %{"name" => _} = metadata) do
+  @spec row(Source.t(), String.t(), pos_integer(), String.t(), map()) :: map()
+  def row(source, kind, id, text, %{"name" => _} = metadata) do
     source
-    |> identity(path, metadata)
+    |> identity(path(kind, id), metadata)
     |> Map.merge(%{
       lang: "markdown",
       content_hash: sha256([text, Jason.encode!(metadata)]),
@@ -257,6 +253,8 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     |> Repo.all(timeout: PendingChunks.insert_timeout())
   end
 
+  defp path(kind, id), do: "#{@root}#{kind}/#{id}"
+
   # The range is for the index on paths: a source may have a great many chunks of code.
   # Ids are numbers, so it holds in any collation.
   defp under(kind) do
@@ -299,7 +297,13 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
           path: fragment("?->>'path'", d.metadata),
           state: fragment("?->>'state'", d.metadata),
           bot: fragment("jsonb_exists(?, 'bot')", d.metadata),
-          dated: fragment("coalesce(?->>'updated_at', ?->>'merged_at')", d.metadata, d.metadata)
+          dated:
+            fragment(
+              "coalesce(?->>'updated_at', ?->>'merged_at', ?->>'closed_at')",
+              d.metadata,
+              d.metadata,
+              d.metadata
+            )
         }
 
     from(d in subquery(docs))
