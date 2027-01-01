@@ -8,6 +8,9 @@ defmodule RetrievalNode.Retrieval.Chunk do
   """
   use Ecto.Schema
   import Ecto.Changeset
+  import Ecto.Query
+
+  alias RetrievalNode.Embedding
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
@@ -22,6 +25,10 @@ defmodule RetrievalNode.Retrieval.Chunk do
     field :context_breadcrumb, :string
     field :metadata, :map, default: %{}
     field :embedding, Pgvector.Ecto.Vector
+    # The vector space of `embedding` (`Embedding.profile/0`). NULL means
+    # `Embedding.baseline_profile/0`; query through `embedded_with/2` and
+    # `stale/2` rather than the column.
+    field :embedding_profile, :string
 
     field :parse_status, Ecto.Enum,
       values: [:ok, :heuristic_fallback, :crashed_fallback],
@@ -47,7 +54,35 @@ defmodule RetrievalNode.Retrieval.Chunk do
   end
 
   @required [:source_id, :source_type, :chunk_key, :content_hash, :content, :context_breadcrumb]
-  @optional [:repo, :lang, :metadata, :embedding, :parse_status, :secrets_status, :file_hash]
+  @optional [
+    :repo,
+    :lang,
+    :metadata,
+    :embedding,
+    :embedding_profile,
+    :parse_status,
+    :secrets_status,
+    :file_hash
+  ]
+
+  @doc "Narrows `query` to chunks whose vector is in `profile`'s space."
+  @spec embedded_with(Ecto.Queryable.t(), String.t()) :: Ecto.Query.t()
+  def embedded_with(query, profile) do
+    baseline = Embedding.baseline_profile()
+    where(query, [c], coalesce(c.embedding_profile, ^baseline) == ^profile)
+  end
+
+  @doc "Narrows `query` to chunks that need re-embedding to be in `profile`'s space."
+  @spec stale(Ecto.Queryable.t(), String.t()) :: Ecto.Query.t()
+  def stale(query, profile) do
+    baseline = Embedding.baseline_profile()
+
+    where(
+      query,
+      [c],
+      is_nil(c.embedding) or coalesce(c.embedding_profile, ^baseline) != ^profile
+    )
+  end
 
   @doc """
   Ingestion upsert changeset. Called from the internal ingestion pipeline

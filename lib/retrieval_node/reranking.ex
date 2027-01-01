@@ -22,6 +22,14 @@ defmodule RetrievalNode.Reranking do
   @callback rerank_scores(query :: String.t(), passages :: [String.t()]) :: [float()]
 
   @doc """
+  Whether the implementation can score right now. Optional: an impl without it
+  is always available.
+  """
+  @callback available?() :: boolean()
+
+  @optional_callbacks available?: 0
+
+  @doc """
   The configured reranking implementation module.
 
   Raises a clear `ArgumentError` if the configured `:reranking_impl` module
@@ -39,6 +47,16 @@ defmodule RetrievalNode.Reranking do
     end
 
     mod
+  end
+
+  @doc """
+  False when the configured impl says it cannot score, e.g. `NxServingImpl`
+  while its serving isn't running. `Search` then keeps its fused ranking.
+  """
+  @spec available?() :: boolean()
+  def available? do
+    mod = impl()
+    not function_exported?(mod, :available?, 0) or mod.available?()
   end
 
   @doc "Score each passage's relevance to `query`, one raw logit per passage, in order."

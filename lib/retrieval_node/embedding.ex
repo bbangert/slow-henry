@@ -23,10 +23,22 @@ defmodule RetrievalNode.Embedding do
 
   Vectors are bare `[float()]` (length `dimensions/0`), consumed directly by
   `Pgvector.new/1` in the search/ingest paths.
+
+  ## Profiles
+
+  `profile/0` names the vector space an impl produces. It is stored on every
+  chunk (`chunks.embedding_profile`), so a stored vector is only reused while it
+  matches the configured impl's, and `RetrievalNode.Embedding.Reembed` can redo
+  the rest. Two impls report the same profile only if their vectors are
+  interchangeable.
   """
 
   @type text :: String.t()
   @type vector :: [float()]
+
+  # nomic-embed-text-v1.5, mean-pooled, no task prefixes, truncated to 384 and
+  # L2-normalized: what both impls produced before profiles were recorded.
+  @baseline_profile "bumblebee:nomic-ai/nomic-embed-text-v1.5:no-prefix:384"
 
   @doc """
   Embed a single text into a `dimensions/0`-length vector. Raises
@@ -42,6 +54,12 @@ defmodule RetrievalNode.Embedding do
 
   @doc "The embedding dimensionality (384 after Matryoshka truncation)."
   @callback dimensions() :: pos_integer()
+
+  @doc """
+  Identifies the vector space this impl produces: model, task prefixes and
+  dimensions. Vectors with different profiles don't belong in one index.
+  """
+  @callback profile() :: String.t()
 
   @doc """
   The configured embedding implementation module.
@@ -74,4 +92,15 @@ defmodule RetrievalNode.Embedding do
   @doc "Embedding dimensionality (384 after Matryoshka truncation)."
   @spec dimensions() :: pos_integer()
   def dimensions, do: impl().dimensions()
+
+  @doc "The configured impl's profile (see the `profile/0` callback)."
+  @spec profile() :: String.t()
+  def profile, do: impl().profile()
+
+  @doc """
+  The profile of every vector stored before profiles were recorded: a NULL
+  `chunks.embedding_profile` means this one.
+  """
+  @spec baseline_profile() :: String.t()
+  def baseline_profile, do: @baseline_profile
 end

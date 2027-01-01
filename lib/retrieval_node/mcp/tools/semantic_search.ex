@@ -7,7 +7,8 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
   Optional `rerank: true` reranks the top RRF candidates with a cross-encoder
   (experimental; adds latency and is off by default). When active, each result
   also carries `fused_score` — the original RRF score — alongside the rerank
-  `score`, for comparing the two ranking modes.
+  `score`, for comparing the two ranking modes. With no reranker running, the
+  results are those of a search without `rerank`.
 
   Optional `graph: true` fuses a third ranking leg that matches the query's
   significant terms against code-graph entities (functions/classes/modules
