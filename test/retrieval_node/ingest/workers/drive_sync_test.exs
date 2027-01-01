@@ -774,8 +774,31 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       assert {{:error, {:drive_http, 500, _}}, _} = run(source)
 
       assert Repo.all(PendingChunk) == []
-      assert cursor(source) == %{}
+      refute Repo.get_by(SyncState, source_id: source.id)
       refute_received {:drive, "/files", _}
+    end
+
+    test "a re-chunk exports nothing that doesn't pass, or before that is known", ctx do
+      %{source: source} = ctx
+      for id <- ~w(pub sec hidden gone), do: indexed!(source, id)
+      files = [labelled("pub", %{"cls" => ["pub"]}), labelled("sec", %{"cls" => ["sec"]})]
+      files = [doc("hidden") | files]
+      rechunk = %{"rechunk" => true}
+
+      for answer <- [{403, %{}}, {500, %{}}, {429, %{}}] do
+        drive(files, fail: fn conn -> if conn.request_path == "/v2/labels", do: answer end)
+        capture_log(fn -> assert {_outcome, ^rechunk} = run(source, rechunk) end)
+        assert exported() == []
+        assert Repo.all(PendingChunk) == []
+      end
+
+      # Nothing listed: what is staged can only come from the re-chunk.
+      limited = fn conn -> if conn.request_path == "/drive/v3/files", do: {429, %{}} end
+      drive(files, labels: labels(), fail: limited)
+      assert {{:snooze, 60}, _} = run(source, rechunk)
+      assert exported() == ["pub"]
+      assert staged(source, "raw") == ["drive:pub"]
+      assert staged(source, "deleted") == ["drive:hidden", "drive:sec"]
     end
 
     test "a disabled label or field doesn't count, a disabled choice does", %{source: source} do

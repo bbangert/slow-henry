@@ -383,9 +383,10 @@ On the tarball install it is `bin/retrieval_node eval
 "RetrievalNode.Release.rechunk()"`, with `/etc/retrieval_node/env` loaded. It
 only enqueues syncs, which the server works through while search keeps
 answering. A source it lists as busy had a sync running: run it again later.
-A Drive document it can't export keeps its old chunks and is logged, and a job
-that keeps failing is discarded after 5 attempts: run it again once the cause
-is fixed.
+A Drive document it can't export keeps its old chunks and is logged, and one
+that no longer passes your label filters is removed. A job that keeps failing is
+discarded after 5 attempts, and one without credentials or with label filters
+that can't be resolved is cancelled: run it again once the cause is fixed.
 
 ### Private repositories
 

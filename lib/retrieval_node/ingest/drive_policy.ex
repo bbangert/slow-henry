@@ -66,7 +66,7 @@ defmodule RetrievalNode.Ingest.DrivePolicy do
           {:ok, boolean(), parents()} | {:stop, term(), parents()}
         when fetch: (String.t(), parents() -> {:ok, [String.t()]} | term())
   def indexable(file, scope, parents, fetch) do
-    if Drive.live_doc?(file) and passes_all?(file, scope),
+    if Drive.live_doc?(file) and labels_pass?(file, scope),
       do: in_scope(file, scope, parents, fetch),
       else: {:ok, false, parents}
   end
@@ -81,7 +81,9 @@ defmodule RetrievalNode.Ingest.DrivePolicy do
     end
   end
 
-  defp passes_all?(file, scope), do: Enum.all?(filters(scope), &passes?(file.labels, &1))
+  @doc "Whether `file` passes every label filter of the scope, whatever else is in it."
+  @spec labels_pass?(Drive.file(), scope()) :: boolean()
+  def labels_pass?(file, scope), do: Enum.all?(filters(scope), &passes?(file.labels, &1))
 
   # Only matches filters by id: ones still by name must not pass for "no label".
   defp passes?(nil, _filter), do: false
