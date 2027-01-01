@@ -177,8 +177,9 @@ config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",
   metadata: [:request_id]
 
-# Kept out of logged parameters (any name containing one of these).
-config :phoenix, :filter_parameters, ["password", "token", "secret", "code"]
+# Kept out of logged parameters (any name containing one of these). A clone url can hold
+# a password.
+config :phoenix, :filter_parameters, ["password", "token", "secret", "code", "url"]
 
 # Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason

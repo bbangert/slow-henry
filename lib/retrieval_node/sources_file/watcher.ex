@@ -3,8 +3,8 @@ defmodule RetrievalNode.SourcesFile.Watcher do
   Applies `sources.toml` soon after the server has started, and again whenever its
   content changes, so that an edit needs no restart.
 
-  Runs only where the operator named the file (`SOURCES_FILE`, which the container
-  image sets; `config :retrieval_node, :sources_watch, path`) and only on the VM that
+  Runs only where the operator named the file (`SOURCES_FILE`, which the container's
+  entrypoint sets; `config :retrieval_node, :sources_watch, path`) and only on the VM that
   does the ingest work, not in admin commands. In the container the entrypoint has
   applied the file before the server starts, and a file that can't be applied stops
   it there. The first check here then finds nothing to change.

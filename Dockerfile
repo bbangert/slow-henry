@@ -97,8 +97,7 @@ ENV LANG=en_US.UTF-8 \
   PORT=4000 \
   DATA_DIR=/data \
   GIT_MIRROR_ROOT=/data/git-mirrors \
-  BUMBLEBEE_CACHE_DIR=/data/bumblebee \
-  SOURCES_FILE=/config/sources.toml
+  BUMBLEBEE_CACHE_DIR=/data/bumblebee
 
 USER app
 WORKDIR /app

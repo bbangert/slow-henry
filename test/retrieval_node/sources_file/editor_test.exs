@@ -165,6 +165,17 @@ defmodule RetrievalNode.SourcesFile.EditorTest do
     assert Editor.save(path, %{"git" => [added("c")]}, nil) == {:error, :changed}
   end
 
+  test "an edit made while the database is asked isn't lost", %{path: path, tmp_dir: dir} do
+    version = version(path)
+    edit = fn _event, _times, _query, _config -> File.write!(path, "# edited\n") end
+    :telemetry.attach("edit", [:retrieval_node, :repo, :query], edit, nil)
+    on_exit(fn -> :telemetry.detach("edit") end)
+
+    assert Editor.save(path, %{"git" => kept()}, version) == {:error, :changed}
+    assert File.read!(path) == "# edited\n"
+    assert File.ls!(dir) == ["sources.toml"]
+  end
+
   test "a file that isn't there is created, for the server alone", %{tmp_dir: dir} do
     path = Path.join(dir, "new.toml")
     assert {:ok, %{"git" => []}, nil} = Editor.load(path)

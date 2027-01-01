@@ -130,12 +130,29 @@ defmodule RetrievalNodeWeb.SourcesEditLiveTest do
     watch(path)
     view = open(conn)
 
+    level = Logger.level()
+    Logger.configure(level: :debug)
+    on_exit(fn -> Logger.configure(level: level) end)
+
     for url <- ["file:///srv/x.git", "https://me:pass-w0rd@h/x"] do
-      add(view, url)
+      log = capture_log(fn -> add(view, url) end)
+      assert log =~ "HANDLE EVENT"
+      refute log =~ "pass-w0rd"
       assert has_element?(view, "#add-error", "https:// URL without a user")
       refute has_element?(view, "#repo-new-1")
       refute inspect(:sys.get_state(view.pid), limit: :infinity) =~ "pass-w0rd"
     end
+  end
+
+  # Without LiveView to take it, the browser would put what was typed in the address.
+  test "no form can be sent before the page is connected", %{conn: conn, path: path} do
+    watch(path)
+    html = conn |> get(~p"/sources/edit") |> html_response(200) |> LazyHTML.from_document()
+    forms = LazyHTML.query(html, "main form")
+    assert Enum.count(forms) == 2
+    assert LazyHTML.attribute(forms, "method") == ["post", "post"]
+    assert Enum.empty?(LazyHTML.query(html, "main button[type=submit]:not([disabled])"))
+    refute conn |> open() |> has_element?("main button[type=submit][disabled]")
   end
 
   test "what the file doesn't allow is said, and can't be saved", %{conn: conn, path: path} do

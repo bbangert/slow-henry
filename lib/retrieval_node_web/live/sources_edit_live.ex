@@ -30,6 +30,7 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
      |> assign(
        page_title: "Edit sources",
        booleans: @booleans,
+       connected: connected?(socket),
        busy: false,
        error: nil,
        add_error: nil,
@@ -252,9 +253,11 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
       </ul>
 
       <div :if={!@load_error && !@read_only} class="space-y-4">
-        <%!-- A new one after each, as LiveView leaves a focused input as it is. --%>
+        <%!-- A new one after each, as LiveView leaves a focused input as it is. They post,
+        and only once connected: the browser would put what was typed in the address. --%>
         <form
           id={"add-repo-#{@added}"}
+          method="post"
           phx-submit="add"
           class="flex items-end gap-2"
           autocomplete="off"
@@ -270,13 +273,14 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
               required
             />
           </div>
-          <button type="submit" class="btn btn-sm mb-3" disabled={@busy}>Add</button>
+          <button type="submit" class="btn btn-sm mb-3" disabled={@busy or not @connected}>Add</button>
         </form>
 
         <p :if={@add_error} id="add-error" role="alert" class="text-sm text-error">{@add_error}</p>
 
         <form
           id={"repos-form-#{form_version(@version)}"}
+          method="post"
           phx-change="edit"
           phx-submit="review"
           class="space-y-3"
@@ -293,7 +297,12 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
           <p :if={@error} id="edit-error" role="alert" class="break-words text-sm text-error">
             {@error}
           </p>
-          <button :if={!@review} type="submit" class="btn btn-sm btn-primary">
+          <button
+            :if={!@review}
+            type="submit"
+            class="btn btn-sm btn-primary"
+            disabled={@busy or not @connected}
+          >
             Review changes
           </button>
         </form>

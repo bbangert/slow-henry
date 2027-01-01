@@ -127,7 +127,7 @@ defmodule RetrievalNode.SourcesFile.Editor do
     with {:ok, entries, body} <- build(path, document, version),
          # What can't be applied isn't worth saving.
          {:ok, _changes} <- SourcesFile.plan(entries),
-         :ok <- write(path, body),
+         :ok <- write(path, body, version),
          do: {:ok, body}
   end
 
@@ -150,12 +150,17 @@ defmodule RetrievalNode.SourcesFile.Editor do
   end
 
   defp current(path) do
+    with {:ok, body, version} <- read(path),
+         {:ok, entries} <- if(version, do: SourcesFile.decode(path, body), else: {:ok, []}),
+         do: {:ok, version, entries}
+  end
+
+  defp read(path) do
     if File.lstat(path) == {:error, :enoent} do
-      {:ok, nil, []}
+      {:ok, "", nil}
     else
       with {:ok, body} <- SourcesFile.read(path),
-           {:ok, entries} <- SourcesFile.decode(path, body),
-           do: {:ok, :crypto.hash(:sha256, body), entries}
+           do: {:ok, body, :crypto.hash(:sha256, body)}
     end
   end
 
@@ -236,7 +241,7 @@ defmodule RetrievalNode.SourcesFile.Editor do
 
   # sobelow: `path` is the operator's SOURCES_FILE, never request input.
   # sobelow_skip ["Traversal.FileModule"]
-  defp write(path, body) do
+  defp write(path, body, version) do
     new = path <> ".new"
 
     with {:ok, mode} <- mode(path),
@@ -246,9 +251,19 @@ defmodule RetrievalNode.SourcesFile.Editor do
          # Before it has any content.
          :ok <- File.chmod(new, mode),
          :ok <- File.write(new, body, [:sync]),
+         # Again, as the database was asked in between, which can take a while.
+         {:ok, _body, ^version} <- read(path),
          :ok <- File.rename(new, path) do
       :ok
     else
+      {:ok, _body, _other_version} ->
+        _ = remove(new)
+        {:error, :changed}
+
+      {:error, message} when is_binary(message) ->
+        _ = remove(new)
+        {:error, message}
+
       {:error, reason} ->
         _ = remove(new)
         {:error, "#{path} can't be written: #{explain(reason)}"}
