@@ -199,6 +199,17 @@ defmodule RetrievalNode.Ingest.ScrubberTest do
                Scrubber.scrub("#{token} \\_#{escaped}\\_", :drive_folder)
     end
 
+    test "every one of many escaped secrets is redacted in place" do
+      # Quadratic in either number, this would take minutes.
+      count = 20_000
+      line = "\\- a\\_b #{@aws_key} c\\.\n"
+
+      assert {:ok, result} = Scrubber.scrub(String.duplicate(line, count), :drive_folder)
+
+      assert result.redacted_content ==
+               String.duplicate("\\- a\\_b [REDACTED:aws_access_key_id] c\\.\n", count)
+    end
+
     test "drive text degrades to the regexes, on prose secrets too" do
       prose = "The password: Summer2024! opens postgres://admin:hunter22pw@db.internal/prod"
       assert {:ok, result} = Scrubber.scrub(prose, :drive_folder)
@@ -256,6 +267,11 @@ defmodule RetrievalNode.Ingest.ScrubberTest do
 
       assert [a, b] = Scrubber.parse_gitleaks_report(json, content)
       refute a.start == b.start
+
+      # gitleaks reports each occurrence, and each is still one finding.
+      twice = ~s([{"RuleID":"aws","Secret":"#{@aws_key}","StartLine":1},
+                  {"RuleID":"aws","Secret":"#{@aws_key}","StartLine":2}])
+      assert Scrubber.parse_gitleaks_report(twice, content) == [a, b]
     end
 
     test "skips a reported secret whose text isn't found in content" do

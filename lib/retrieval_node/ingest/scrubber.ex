@@ -168,18 +168,30 @@ defmodule RetrievalNode.Ingest.Scrubber do
   # Moves findings in `unescape(content)` to where they are in `content`. Their
   # `match` stays the secret itself, which is what the audit log hashes.
   defp escaped_spans(findings, content) do
-    # Where each dropped backslash would be in the unescaped text.
+    # Where each dropped backslash would be in the unescaped text, ascending.
     dropped =
       @escape
       |> Regex.scan(content, return: :index)
       |> Enum.with_index(fn [{at, _length} | _], index -> at - index end)
+      |> List.to_tuple()
 
-    original = fn at -> at + Enum.count(dropped, &(&1 < at)) end
+    original = fn at -> at + count_below(dropped, at, 0, tuple_size(dropped)) end
 
     for finding <- findings do
       start = original.(finding.start)
       %{finding | start: start, length: original.(finding.start + finding.length) - start}
     end
+  end
+
+  # How many elements of an ascending tuple are below `at`, by binary search.
+  defp count_below(_sorted, _at, low, low), do: low
+
+  defp count_below(sorted, at, low, high) do
+    middle = div(low + high, 2)
+
+    if elem(sorted, middle) < at,
+      do: count_below(sorted, at, middle + 1, high),
+      else: count_below(sorted, at, low, middle)
   end
 
   @doc "Scan `content` with the built-in regex patterns. Pure; no external deps."
@@ -253,6 +265,7 @@ defmodule RetrievalNode.Ingest.Scrubber do
   def redaction_left_secret?(findings, redacted) do
     findings
     |> Enum.filter(&high_confidence?/1)
+    |> Enum.uniq_by(& &1.match)
     |> Enum.any?(fn f -> String.contains?(redacted, f.match) end)
   end
 
@@ -341,6 +354,8 @@ defmodule RetrievalNode.Ingest.Scrubber do
   def parse_gitleaks_report(json, content) do
     json
     |> Jason.decode!()
+    # Every occurrence is located for each, so one entry per secret is enough.
+    |> Enum.uniq_by(&{&1["RuleID"], &1["Secret"] || &1["Match"]})
     |> Enum.flat_map(&entry_to_findings(&1, content))
   end
 
