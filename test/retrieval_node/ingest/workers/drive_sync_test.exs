@@ -64,6 +64,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
   #   * `:exports`: doc id => body, or {status, body} (by default some text);
   #   * `:drives`: ids of shared drives;
   #   * `:page`: files per listing page;
+  #   * `:labels`: the pages of the Labels API;
   #   * `:fail`: a function of the conn; a {status, body} it returns is the answer.
   #
   # Every request is sent to the test as {:drive, path, params}.
@@ -72,7 +73,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
 
     Req.Test.stub(__MODULE__, fn conn ->
       conn = Plug.Conn.fetch_query_params(conn)
-      "/drive/v3" <> path = conn.request_path
+      path = String.replace_prefix(conn.request_path, "/drive/v3", "")
       send(test, {:drive, path, conn.query_params})
 
       answer =
@@ -88,6 +89,12 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
 
   defp respond(conn, %{} = body), do: Req.Test.json(conn, body)
   defp respond(conn, body), do: Plug.Conn.send_resp(conn, conn.status || 200, body)
+
+  defp answer(["v2", "labels"], q, _files, opts) do
+    at = String.to_integer(q["pageToken"] || "0")
+    page = %{"labels" => Enum.at(opts[:labels], at)}
+    if Enum.at(opts[:labels], at + 1), do: Map.put(page, "nextPageToken", "#{at + 1}"), else: page
+  end
 
   defp answer(["changes", "startPageToken"], _q, _files, _opts), do: %{"startPageToken" => "t0"}
 
@@ -579,6 +586,260 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     drive([], changes: feed([doc("a")]))
     assert {:ok, _} = run(source, %{"tried" => %{tried | "of" => "before"}})
     assert staged(source, "raw") == ["drive:a"]
+  end
+
+  describe "label filters" do
+    @classified %{"label" => "classification", "values" => ["PUBLIC", "Internal"]}
+
+    setup %{source: source} do
+      %{source: filter!(source, [Map.put(@classified, "unlabeled", true)])}
+    end
+
+    defp filter!(source, filters),
+      do: scope!(source, %{"my_drive" => true, "include_labels" => filters})
+
+    defp named(id, key, name, attrs \\ %{}),
+      do: Map.merge(%{"id" => id, "properties" => %{key => name}}, attrs)
+
+    defp label(id, title, choices, attrs \\ %{}) do
+      choices = for {id, name} <- choices, do: named(id, "displayName", name)
+      level = %{"id" => "level", "selectionOptions" => %{"choices" => choices}}
+      named(id, "title", title, Map.merge(%{"fields" => [%{"id" => "note"}, level]}, attrs))
+    end
+
+    # On two pages, as the account's labels may be.
+    defp labels(choices \\ [{"pub", "Public"}, {"int", "Internal"}, {"sec", "Secret"}]),
+      do: [[label("other", "Team", [])], [label("cls", "Classification", choices)]]
+
+    defp labelled(id, labels, attrs \\ %{}) do
+      labels =
+        for {label, choices} <- labels,
+            do: %{"id" => label, "fields" => %{"level" => %{"selection" => choices}}}
+
+      attrs
+      |> Map.merge(%{
+        "capabilities" => %{"canReadLabels" => true},
+        "labelInfo" => %{"labels" => labels}
+      })
+      |> then(&doc(id, &1))
+    end
+
+    test "index only what passes, and fail closed on what can't be judged", ctx do
+      files = [
+        labelled("public", %{"cls" => ["pub"]}),
+        labelled("both", %{"cls" => ["pub", "int"]}),
+        labelled("unlabelled", %{}),
+        doc("no-info", %{"capabilities" => %{"canReadLabels" => true}}),
+        labelled("secret", %{"cls" => ["sec"]}),
+        labelled("mixed", %{"cls" => ["pub", "sec"]}),
+        labelled("no-choice", %{"cls" => []}),
+        doc("unreadable", %{"capabilities" => %{"canReadLabels" => false}})
+      ]
+
+      for {source, expected} <- [
+            {ctx.source, ~w(both no-info public unlabelled)},
+            {filter!(source!(%{}), [Map.put(@classified, "unlabeled", false)]), ~w(both public)},
+            {filter!(source!(%{}), [
+               %{"label" => "Classification", "values" => [], "unlabeled" => true}
+             ]), ~w(no-info unlabelled)}
+          ] do
+        # By the listings, then by the feed.
+        drive(files, labels: labels())
+        assert {:ok, _} = run(source)
+        assert staged(source, "raw") == Enum.map(expected, &"drive:#{&1}")
+
+        Repo.delete_all(PendingChunk)
+        drive(files, labels: labels(), changes: feed(files))
+        assert {:ok, _} = run(source)
+        assert staged(source, "raw") == Enum.map(expected, &"drive:#{&1}")
+      end
+    end
+
+    test "every filter must pass", %{source: source} do
+      team = %{"label" => "Team", "values" => ["Cloud"], "unlabeled" => false}
+      source = filter!(source, [Map.put(@classified, "unlabeled", true), team])
+      [[_], [classification]] = labels()
+
+      drive(
+        [
+          labelled("a", %{"team" => ["c"]}),
+          labelled("b", %{"cls" => ["pub"]}),
+          labelled("c", %{"cls" => ["sec"], "team" => ["c"]})
+        ],
+        labels: [[classification, label("team", "Team", [{"c", "Cloud"}])]]
+      )
+
+      assert {:ok, _} = run(source)
+      assert staged(source, "raw") == ["drive:a"]
+    end
+
+    test "every request for files that are judged names the labels", %{source: source} do
+      indexed!(source, "held")
+      held = labelled("held", %{"cls" => ["sec"]})
+      # Not in the listing, so looked up.
+      drive([theirs("held", Map.delete(held, "ownedByMe"))], labels: labels())
+      assert {:ok, _} = run(source)
+      assert staged(source, "deleted") == ["drive:held"]
+
+      for path <- ["/files", "/files/held", "/changes"] do
+        assert_received {:drive, ^path, %{"includeLabels" => "cls", "fields" => fields}}
+        assert fields =~ "labelInfo,capabilities(canReadLabels)"
+      end
+
+      assert_received {:drive, "/v2/labels", %{"view" => "LABEL_VIEW_FULL"}}
+      assert_received {:drive, "/v2/labels", %{"pageToken" => "1"}}
+    end
+
+    test "without any, no labels are asked for" do
+      drive([doc("a")])
+      assert {:ok, _} = run(source!(%{"my_drive" => true}))
+      assert_received {:drive, "/files", params}
+      refute is_map_key(params, "includeLabels")
+      refute params["fields"] =~ "label"
+      refute_received {:drive, "/v2/labels", _}
+    end
+
+    test "a label put on or taken off is followed, by the feed and by a pass", ctx do
+      %{source: source} = ctx
+      drive([], labels: labels())
+      assert {:ok, _} = run(source)
+      indexed!(source, "a")
+      secret = labelled("a", %{"cls" => ["sec"]})
+
+      drive([secret], labels: labels(), changes: feed([secret]))
+      assert {:ok, _} = run(source)
+      assert staged(source, "deleted") == ["drive:a"]
+      Repo.delete_all(PendingChunk)
+
+      # Nothing in the feed: the next pass is what sees it.
+      Repo.get_by!(SyncState, source_id: source.id)
+      |> SyncState.changeset(%{cursor: %{cursor(source) | "full_pass_due" => @old}})
+      |> Repo.update!()
+
+      drive([secret], labels: labels())
+      assert {:ok, _} = run(source)
+      assert staged(source, "deleted") == ["drive:a"]
+    end
+
+    test "a new filter, or one that now means another choice, is a new scope", ctx do
+      %{source: source} = ctx
+      files = [labelled("a", %{"cls" => ["pub"]}), labelled("b", %{"cls" => ["new"]})]
+      drive(files, labels: labels())
+      assert {:ok, _} = run(source)
+      assert staged(source, "raw") == ["drive:a"]
+      exported()
+
+      assert {:ok, _} = run(source)
+      refute_received {:drive, "/files", _}
+
+      drive(files, labels: labels([{"new", "Public"}, {"int", "Internal"}]))
+      assert {:ok, _} = run(source)
+      assert "drive:b" in staged(source, "raw")
+      assert staged(source, "deleted") == ["drive:a"]
+      exported()
+
+      assert {:ok, _} = run(filter!(source, []))
+      assert exported() == ["a"]
+    end
+
+    test "that can't be resolved stop the sync before anything is changed", %{source: source} do
+      indexed!(source, "a")
+      choices = [{"pub", "Public"}, {"int", "Internal"}]
+      disabled = %{"lifecycle" => %{"state" => "DISABLED"}}
+      twice = [label("one", "Classification", choices), label("two", "Classification", choices)]
+
+      for {labels, problem} <- [
+            {[], ~s(no label "classification" in use)},
+            {[label("cls", "Classification", choices, disabled)], "no label"},
+            {twice, "several labels are called"},
+            {[label("cls", "Classification", [{"pub", "Public"}])], ~s(has no choice "Internal")},
+            {[named("cls", "title", "Classification")], "has no field with choices"}
+          ] do
+        drive([labelled("a", %{"cls" => ["sec"]})], labels: [labels])
+        log = capture_log(fn -> assert {{:cancel, {:label_filters, _}}, _} = run(source) end)
+        assert log =~ "include_labels: "
+        assert log =~ problem
+      end
+
+      # The credentials were granted before, without the scope for labels.
+      for denied <- [{403, %{}}, forbidden(~w(insufficientPermissions))] do
+        drive([], fail: fn conn -> if conn.request_path == "/v2/labels", do: denied end)
+        log = capture_log(fn -> assert {{:cancel, {:label_filters, _}}, _} = run(source) end)
+        assert log =~ "drive.labels.readonly"
+      end
+
+      drive([], fail: fn conn -> if conn.request_path == "/v2/labels", do: {429, %{}} end)
+      assert {{:snooze, 60}, _} = run(source)
+      drive([], fail: fn conn -> if conn.request_path == "/v2/labels", do: {500, %{}} end)
+      assert {{:error, {:drive_http, 500, _}}, _} = run(source)
+
+      assert Repo.all(PendingChunk) == []
+      refute Repo.get_by(SyncState, source_id: source.id)
+      refute_received {:drive, "/files", _}
+    end
+
+    test "a re-chunk exports nothing that doesn't pass, or before that is known", ctx do
+      %{source: source} = ctx
+      for id <- ~w(pub sec hidden gone), do: indexed!(source, id)
+      files = [labelled("pub", %{"cls" => ["pub"]}), labelled("sec", %{"cls" => ["sec"]})]
+      files = [doc("hidden") | files]
+      rechunk = %{"rechunk" => true}
+
+      for answer <- [{403, %{}}, {500, %{}}, {429, %{}}] do
+        drive(files, fail: fn conn -> if conn.request_path == "/v2/labels", do: answer end)
+        capture_log(fn -> assert {_outcome, ^rechunk} = run(source, rechunk) end)
+        assert exported() == []
+        assert Repo.all(PendingChunk) == []
+      end
+
+      # Nothing listed: what is staged can only come from the re-chunk.
+      limited = fn conn -> if conn.request_path == "/drive/v3/files", do: {429, %{}} end
+      drive(files, labels: labels(), fail: limited)
+      assert {{:snooze, 60}, _} = run(source, rechunk)
+      assert exported() == ["pub"]
+      assert staged(source, "raw") == ["drive:pub"]
+      assert staged(source, "deleted") == ["drive:hidden", "drive:sec"]
+    end
+
+    test "a disabled label or field doesn't count, a disabled choice does", %{source: source} do
+      off = %{"lifecycle" => %{"state" => "DISABLED"}}
+      old = label("old", "Classification", [], off)
+      old_field = Map.merge(off, %{"id" => "was", "selectionOptions" => %{"choices" => []}})
+      old_choice = named("was-pub", "displayName", "Public", off)
+
+      [[_], [label]] = labels()
+      label = update_in(label["fields"], &[old_field | &1])
+      choices = ["fields", Access.at(2), "selectionOptions", "choices"]
+      label = update_in(label, choices, &[old_choice | &1])
+
+      drive([labelled("a", %{"cls" => ["pub"]}), labelled("b", %{"cls" => ["was-pub"]})],
+        labels: [[old, label]]
+      )
+
+      assert {:ok, _} = run(source)
+      assert staged(source, "raw") == ["drive:a", "drive:b"]
+    end
+
+    test "a pass goes on over several runs, until a choice changes", %{source: source} do
+      files = for n <- 1..4, do: labelled("d#{n}", %{"cls" => ["pub"]})
+      drive(files, labels: labels(), page: 1)
+      run_ms(0)
+      assert run_until_done(source) < 20
+      assert exported() == ~w(d1 d2 d3 d4)
+
+      source = filter!(source!(%{}), [Map.put(@classified, "unlabeled", true)])
+      assert {{:snooze, 1}, args} = run(source)
+
+      assert {{:snooze, 1}, %{"pass" => %{"scope" => scope, "met" => met}} = args} =
+               run(source, args)
+
+      assert met != %{}
+
+      drive(files, labels: labels([{"pub", "Internal"}, {"new", "Public"}]), page: 1)
+      assert {{:snooze, 1}, %{"pass" => pass}} = run(source, args)
+      assert pass["scope"] != scope
+      assert pass["met"] == %{}
+    end
   end
 
   describe "the changes feed" do

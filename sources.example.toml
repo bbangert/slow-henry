@@ -51,3 +51,12 @@ exclude = ["homeassistant/components/*", "!homeassistant/components/cloud"]
 # https://drive.google.com/drive/folders/<id>. The contents of a folder someone
 # shared with you are only indexed when it is listed here.
 # include = ["0AbCdEfGhIjKlMnOpQ", "1aBcDeFgHiJkLmNoPqRsTuVwXyZ"]
+#
+# Of the Docs in scope, index only those that pass every filter on a Drive label
+# (none by default). A Doc passes when all it has selected on the label is in
+# `values`, or when it doesn't carry the label and `unlabeled` is true. Needs the
+# drive.labels.readonly scope: see "Label filters" in deploy/README.md.
+# [[drive.include_labels]]
+# label = "Classification"           # the label's title
+# values = ["Public", "Internal"]    # choices that pass (default none)
+# unlabeled = true                   # Docs without the label pass (default false)
