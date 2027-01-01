@@ -65,6 +65,41 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
     assert state.cursor["last_sha"] == head
   end
 
+  test "stages a language for docs and config files, none for unknown code", ctx do
+    expected = %{
+      "README.md" => "markdown",
+      "Guide.MDX" => "markdown",
+      "README" => "markdown",
+      "LICENSE" => "text",
+      "AUTHORS" => "text",
+      "notes.txt" => "text",
+      "guide.rst" => "text",
+      "guide.adoc" => "text",
+      "deploy.yml" => "yaml",
+      "package.json" => "json",
+      "main.tf" => "terraform",
+      "setup.cfg" => "ini",
+      "Dockerfile" => "dockerfile",
+      "Dockerfile.prod" => "dockerfile",
+      "Dockerfile.py" => "python",
+      ".gitignore" => "ignore",
+      ".eslintrc.json" => "json",
+      "CMakeLists.txt" => nil,
+      "app.ex" => "elixir",
+      "main.c" => nil,
+      "Makefile" => nil
+    }
+
+    commit(ctx.src, Enum.map(expected, fn {path, _} -> {path, "x\n"} end))
+    assert :ok = perform_job(RepoSync, %{"source_id" => ctx.source.id})
+
+    langs =
+      Repo.all(from p in PendingChunk, where: p.status == "raw", select: {p.metadata, p.lang})
+      |> Map.new(fn {metadata, lang} -> {metadata["path"], lang} end)
+
+    assert langs == expected
+  end
+
   for {label, attrs} <- [inactive: %{active: false}, denied: %{policy: :deny}] do
     test "a #{label} source is cancelled before any work", ctx do
       commit(ctx.src, [{"a.py", "def a(): pass\n"}])

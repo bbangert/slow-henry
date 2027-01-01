@@ -9,6 +9,20 @@ defmodule RetrievalNode.Ingest.ScrubberTest do
 
   @aws_key "AKIA1234567890ABCDEF"
 
+  test "markdown around a key or its value doesn't hide the value" do
+    for text <- [
+          "**Password:** hunter2hunter2",
+          "`api_key`: `hunter2hunter2`",
+          "[token](https://x.dev): hunter2hunter2",
+          "[**secret:**](https://x.dev) hunter2hunter2",
+          "| password: | hunter2hunter2 |",
+          "password:\n\n```sh\nhunter2hunter2\n```"
+        ] do
+      assert {:ok, %{redacted_content: redacted}} = Scrubber.scrub(text, :drive_folder)
+      refute redacted =~ "hunter2", text
+    end
+  end
+
   describe "regex_scan/1" do
     test "detects a planted AWS access key with byte offset + length" do
       content = "key = #{@aws_key}\n"

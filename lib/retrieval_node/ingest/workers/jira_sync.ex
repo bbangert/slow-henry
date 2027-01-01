@@ -34,6 +34,11 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
       stored issues were rendered with. When the source's differ, every issue
       is fetched again.
 
+  `args["rechunk"]` (`Ingest.Rechunk`) first fetches every issue the source
+  already holds again and stages it with `force: true`, one batch of keys per run
+  (`Ingest.Rechunk.checkpoint/2`), then syncs as usual — so it can replace a
+  waiting plain sync without losing it.
+
   A 429 returns `{:snooze, seconds}` (parsed from `Retry-After`) so rate
   limits don't burn attempts; the snoozed run continues from `resume`.
 
@@ -58,23 +63,82 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   require Logger
 
   alias RetrievalNode.Chunking
-  alias RetrievalNode.Ingest.{Jira, PendingChunks, SourceOwner}
+  alias RetrievalNode.Ingest
+  alias RetrievalNode.Ingest.{Jira, PendingChunks, Rechunk, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
+
+  # Keys fetched again per run of a re-chunk.
+  @rechunk_batch 50
 
   @impl Oban.Worker
   def timeout(_job), do: :timer.minutes(18)
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"source_id" => source_id}}) do
+  def perform(%Oban.Job{args: %{"source_id" => source_id} = args} = job) do
     source = Repo.get!(Source, source_id)
 
     if Source.syncable?(source) do
-      sync(source)
+      if args["rechunk"], do: rechunk_and_sync(source, job), else: sync(source)
     else
       Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
       {:cancel, :ineligible}
     end
+  end
+
+  defp rechunk_and_sync(source, job) do
+    {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
+    Rechunk.checkpoint(job, from)
+
+    cond do
+      outcome != :ok -> outcome
+      from -> {:snooze, 1}
+      true -> sync(source)
+    end
+  end
+
+  # Stages one batch of the issues from `from` on. Returns the outcome and the
+  # first key a later run still has to fetch, nil when none is left.
+  defp restage(source, from) do
+    source.id
+    |> Ingest.issue_keys(from, @rechunk_batch + 1)
+    |> Enum.split(@rechunk_batch)
+    |> case do
+      {[], []} -> {:ok, nil}
+      {keys, rest} -> restage(source, keys, List.first(rest))
+    end
+  end
+
+  defp restage(source, keys, next) do
+    case Jira.fetch_keys(keys, Jira.enabled_fields(source.config)) do
+      {:ok, issues} ->
+        # A moved issue answers to its old key under its new one: staging that
+        # would index it a second time.
+        rows =
+          for issue <- issues,
+              issue.key in keys,
+              do: source |> raw_row(issue) |> Map.put(:force, true)
+
+        {:ok, _ids} = PendingChunks.insert_raw_all(rows)
+        SourceOwner.notify(source.id)
+        log_missing(source, keys -- Enum.map(issues, & &1.key))
+        {:ok, next}
+
+      {:error, {:not_configured, vars}} ->
+        {not_configured(source, vars), hd(keys)}
+
+      stop ->
+        {stop, hd(keys)}
+    end
+  end
+
+  defp log_missing(_source, []), do: :ok
+
+  defp log_missing(source, keys) do
+    Logger.warning(
+      "source=#{source.name} rechunk: keeping the old chunks of issues the search " <>
+        "didn't return (moved, deleted or hidden): #{Enum.join(keys, ", ")}"
+    )
   end
 
   defp sync(%Source{id: source_id} = source) do
@@ -101,7 +165,6 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   defp pull(source, run, page) do
     case Jira.fetch_resolved_page(source.identifier, run.since, run.page_token, run.fields) do
       {:ok, issues, next} ->
-        next = unless repeated?(source, run.page_token, next), do: next
         run = stage!(source, run, issues, next)
 
         cond do
@@ -126,31 +189,31 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
     end
   end
 
-  # A token handed back unchanged would repeat this page for ever.
-  defp repeated?(source, token, token) when is_binary(token) do
-    Logger.warning("source=#{source.name} Jira repeated a page token; ending this pass")
-    true
-  end
+  # A page token Jira refused (expired, or issued for another query) or handed
+  # back unchanged leads nowhere: drop it, so the retry starts the pass over. From
+  # `since`, not the watermark, which would leave out the issues without a
+  # resolution date that a backfill had not reached.
+  defp failed(%{page_token: token} = run, reason) when is_binary(token) do
+    if dead_token?(reason) do
+      resume = %{"since" => run.since, "page_token" => nil}
 
-  defp repeated?(_source, _token, _next), do: false
-
-  # Jira refusing a request that carried a page token (expired, or issued for
-  # another query) would refuse it again: drop it, so the retry starts the pass
-  # over. From `since`, not the watermark, which would leave out the issues
-  # without a resolution date that a backfill had not reached. Refused
-  # credentials (401, 403) say nothing about the token.
-  defp failed(%{page_token: token} = run, {:jira_http, status, _body} = reason)
-       when is_binary(token) and status in 400..499 and status not in [401, 403] do
-    resume = %{"since" => run.since, "page_token" => nil}
-
-    run.state
-    |> SyncState.changeset(%{cursor: Map.put(run.cursor, "resume", resume)})
-    |> Repo.update!()
+      run.state
+      |> SyncState.changeset(%{cursor: Map.put(run.cursor, "resume", resume)})
+      |> Repo.update!()
+    end
 
     {:error, reason}
   end
 
   defp failed(_run, reason), do: {:error, reason}
+
+  # Refused credentials (401, 403) say nothing about the token.
+  defp dead_token?(:repeated_page_token), do: true
+
+  defp dead_token?({:jira_http, status, _body}),
+    do: status in 400..499 and status not in [401, 403]
+
+  defp dead_token?(_reason), do: false
 
   defp stage!(source, run, issues, next) do
     rows = Enum.map(issues, &raw_row(source, &1))
@@ -179,10 +242,14 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
         watermark -> Map.put(cursor, "resolutiondate_watermark", watermark)
       end
 
-    if next,
-      do: Map.put(cursor, "resume", %{"since" => since, "page_token" => next}),
-      else: Map.delete(cursor, "resume")
+    resume(cursor, since, next)
   end
+
+  # Only a pass that read its last page is over.
+  defp resume(cursor, _since, nil), do: Map.delete(cursor, "resume")
+
+  defp resume(cursor, since, token),
+    do: Map.put(cursor, "resume", %{"since" => since, "page_token" => token})
 
   defp raw_row(source, issue) do
     if Chunking.binary_content?(issue.text) do

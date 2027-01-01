@@ -2,8 +2,8 @@ defmodule RetrievalNode.Ingest.Jira do
   @moduledoc """
   Thin Jira Cloud REST client for incremental ingest of **resolved** issues
   (status category Done — open issues churn and aren't worth indexing), through
-  the enhanced search (`/rest/api/3/search/jql`, paged by `nextPageToken`; the
-  older `/rest/api/3/search` is being removed by Atlassian, CHANGE-2046).
+  the enhanced search (`/rest/api/3/search/jql`, paged by `nextPageToken`).
+  Atlassian is removing the older search endpoint without `/jql`, CHANGE-2046.
 
   Each issue is rendered as markdown: a `# KEY: summary` heading, lines for
   type, status, resolution and the optional fields the project turns on
@@ -58,10 +58,57 @@ defmodule RetrievalNode.Ingest.Jira do
   @spec fetch_resolved_page(String.t(), String.t() | nil, String.t() | nil, [String.t()]) ::
           {:ok, [issue], String.t() | nil} | {:snooze, pos_integer()} | {:error, term()}
   def fetch_resolved_page(project_key, watermark, page_token, optional \\ []) do
+    with {:ok, config} <- config(),
+         do: search(config, build_jql(project_key, watermark), page_token, optional)
+  end
+
+  @doc """
+  Every issue with one of these keys, whatever its status, with the `optional`
+  fields. A key Jira has no issue for is left out.
+  """
+  @spec fetch_keys([String.t()], [String.t()]) ::
+          {:ok, [issue]} | {:snooze, pos_integer()} | {:error, term()}
+  def fetch_keys(keys, optional \\ []) do
+    with {:ok, config} <- config(), do: fetch_keys(config, keys, optional)
+  end
+
+  # Jira may refuse a whole query (400) for one key that doesn't exist. Halve it
+  # until the refused key is alone, and leave that one out.
+  defp fetch_keys(config, keys, optional) do
+    jql = "key in (#{Enum.map_join(keys, ", ", &~s|"#{&1}"|)}) ORDER BY key ASC"
+
+    case {all_pages(config, jql, optional, nil, [], length(keys)), keys} do
+      {{:error, {:jira_http, 400, _}}, [_]} ->
+        {:ok, []}
+
+      {{:error, {:jira_http, 400, _}}, _} ->
+        {left, right} = Enum.split(keys, div(length(keys), 2))
+
+        with {:ok, a} <- fetch_keys(config, left, optional),
+             {:ok, b} <- fetch_keys(config, right, optional),
+             do: {:ok, a ++ b}
+
+      {result, _} ->
+        result
+    end
+  end
+
+  # At most `left` pages: a page holds at least one of the keys.
+  defp all_pages(_config, _jql, _optional, _token, _acc, 0), do: {:error, :too_many_pages}
+
+  defp all_pages(config, jql, optional, token, acc, left) do
+    case search(config, jql, token, optional) do
+      {:ok, issues, nil} -> {:ok, acc ++ issues}
+      {:ok, issues, next} -> all_pages(config, jql, optional, next, acc ++ issues, left - 1)
+      stop -> stop
+    end
+  end
+
+  defp config do
     config = Application.get_env(:retrieval_node, :jira, [])
 
     case for({key, var} <- @vars, config[key] in [nil, ""], do: var) do
-      [] -> search(config, build_jql(project_key, watermark), page_token, optional)
+      [] -> {:ok, config}
       vars -> {:error, {:not_configured, vars}}
     end
   end
@@ -73,7 +120,12 @@ defmodule RetrievalNode.Ingest.Jira do
 
     case Req.get(req(config), url: "/rest/api/3/search/jql", params: params) do
       {:ok, %{status: 200, body: %{"issues" => issues} = body}} when is_list(issues) ->
-        {:ok, parse_issues(body, config[:base_url], optional), next_page_token(body)}
+        next = next_page_token(body)
+
+        # Following it would read this page for ever.
+        if next && next == page_token,
+          do: {:error, :repeated_page_token},
+          else: {:ok, parse_issues(body, config[:base_url], optional), next}
 
       {:ok, %{status: 429} = resp} ->
         {:snooze, retry_after(resp)}

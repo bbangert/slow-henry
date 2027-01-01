@@ -14,7 +14,12 @@ defmodule RetrievalNode.Ingest.Drive do
 
   alias RetrievalNode.Google.OAuth
 
-  @type doc :: %{doc_id: String.t(), name: String.t(), text: String.t()}
+  @type doc :: %{
+          doc_id: String.t(),
+          name: String.t(),
+          text: String.t(),
+          time: String.t() | nil
+        }
   @type changes :: %{changed: [doc], removed: [String.t()], cursor: String.t() | nil}
 
   @doc """
@@ -22,7 +27,7 @@ defmodule RetrievalNode.Ingest.Drive do
   (first run) there is no valid token to page from — Drive tokens are opaque, so we
   can't fabricate one — so we seed it from `changes/getStartPageToken` and return an
   empty page carrying that cursor; the next run pages real changes from it. Returns
-  `{:ok, %{changed:, removed:, cursor:}}`, `{:snooze, seconds}` on a 429, or
+  `{:ok, %{changed:, removed:, cursor:}}`, `{:snooze, seconds}` when rate limited, or
   `{:error, reason}`.
   """
   @spec fetch_changes(String.t() | nil) ::
@@ -32,11 +37,8 @@ defmodule RetrievalNode.Ingest.Drive do
       {:ok, %{status: 200, body: %{"startPageToken" => token}}} ->
         {:ok, %{changed: [], removed: [], cursor: token}}
 
-      {:ok, %{status: 429} = resp} ->
-        {:snooze, retry_after(resp)}
-
-      {:ok, %{status: status, body: body}} ->
-        {:error, {:drive_http, status, truncate(body)}}
+      {:ok, resp} ->
+        failure(resp)
 
       {:error, reason} ->
         {:error, reason}
@@ -46,13 +48,12 @@ defmodule RetrievalNode.Ingest.Drive do
   def fetch_changes(cursor) do
     params = [
       pageToken: cursor,
-      fields: "newStartPageToken,changes(fileId,removed,file(id,name,mimeType))"
+      fields: "newStartPageToken,changes(fileId,time,removed,file(id,name,mimeType))"
     ]
 
     case get(url: "/drive/v3/changes", params: params) do
       {:ok, %{status: 200, body: body}} -> {:ok, parse_changes(body)}
-      {:ok, %{status: 429} = resp} -> {:snooze, retry_after(resp)}
-      {:ok, %{status: status, body: body}} -> {:error, {:drive_http, status, truncate(body)}}
+      {:ok, resp} -> failure(resp)
       {:error, reason} -> {:error, reason}
     end
   end
@@ -72,8 +73,8 @@ defmodule RetrievalNode.Ingest.Drive do
     }
   end
 
-  @doc "Export a Google Doc as markdown text."
-  @spec export_doc(String.t()) :: {:ok, String.t()} | {:error, term()}
+  @doc "Export a Google Doc as markdown text, or `{:snooze, seconds}` when rate limited."
+  @spec export_doc(String.t()) :: {:ok, String.t()} | {:snooze, pos_integer()} | {:error, term()}
   def export_doc(file_id) do
     case get(
            # Encode the id as a single path segment — it comes from a Drive API
@@ -82,7 +83,7 @@ defmodule RetrievalNode.Ingest.Drive do
            params: [mimeType: "text/markdown"]
          ) do
       {:ok, %{status: 200, body: body}} -> {:ok, to_string(body)}
-      {:ok, %{status: status, body: body}} -> {:error, {:drive_http, status, truncate(body)}}
+      {:ok, resp} -> failure(resp)
       {:error, reason} -> {:error, reason}
     end
   end
@@ -92,8 +93,20 @@ defmodule RetrievalNode.Ingest.Drive do
 
   defp to_doc(change) do
     file = change["file"]
-    %{doc_id: file["id"], name: file["name"], text: ""}
+    %{doc_id: file["id"], name: file["name"], text: "", time: change["time"]}
   end
+
+  # Drive reports a rate limit as a 429, or as a 403 naming it as the reason.
+  defp failure(%{status: status, body: body} = resp) do
+    if status == 429 or (status == 403 and rate_limit_reason?(body)),
+      do: {:snooze, retry_after(resp)},
+      else: {:error, {:drive_http, status, truncate(body)}}
+  end
+
+  defp rate_limit_reason?(%{"error" => %{"errors" => errors}}) when is_list(errors),
+    do: Enum.any?(errors, &(&1["reason"] in ~w(rateLimitExceeded userRateLimitExceeded)))
+
+  defp rate_limit_reason?(_body), do: false
 
   # Retry-After may be absent, an HTTP-date (RFC-allowed), or garbage — none of
   # which are a delta-seconds integer. Parse defensively and fall back to 60s so a

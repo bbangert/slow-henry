@@ -51,6 +51,15 @@ defmodule RetrievalNode.Ingest.Scrubber do
   # regex runtime. Upstream (2MB chunker cap, source clients) normally bounds this.
   @max_scan_bytes 5_000_000
 
+  # Markdown that can stand between a key and its `:` (the end of emphasis, a code
+  # span or a link), and between that and the value (the same, then a fence, a
+  # quote, list or heading marker, a checkbox, a table cell). Without it,
+  # `**Password:** x` or `[password](url): x` keeps its value.
+  # No two alternatives match the same text, so a failed match can't backtrack
+  # through combinations of them.
+  @after_key ~S"(?:[*_`~]|\]\([^)\s]*\))*"
+  @before_value ~S"(?:(?<!`)`{3,}+[\w+-]*\n|\]\([^)\s]*\)|\[[ xX]\]\s|\d+[.)]\s|[\s*_`~>|#+-])*"
+
   # gitleaks-seeded, high-confidence patterns. {secret_type, rule_id, regex}.
   # Ordered high-confidence first; `generic_secret` is the noisy catch-all.
   @patterns [
@@ -64,7 +73,7 @@ defmodule RetrievalNode.Ingest.Scrubber do
     {"connection_string", "connection-string",
      ~r{(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^\s:@/]+:[^\s@/]+@}},
     {"generic_secret", "generic-secret",
-     ~r/(?i)(?:password|passwd|api[_-]?key|secret|token)\s*[:=]\s*["']?([^\s"']{8,})["']?/}
+     ~r/(?i)(?:password|passwd|api[_-]?key|secret|token)#{@after_key}\s*[:=]#{@before_value}["']?([^\s"']{8,})["']?/}
   ]
 
   # Regex secret_types that must not survive redaction. The generic catch-all is

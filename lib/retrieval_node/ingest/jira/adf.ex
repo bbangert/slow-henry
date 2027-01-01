@@ -11,8 +11,9 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
   lost.
 
   Links are the only text mark rendered. Bold, italic, strike and inline code
-  are left as plain text: their delimiters would sit between a secret and what
-  identifies it (`**Password:** …`) and hide it from `Ingest.Scrubber`.
+  are left as plain text: delimiters inside or against a token hide it from
+  `Ingest.Scrubber`, and add nothing to search. The markup that is rendered is
+  what the scrubber reads through between a key and its value.
 
   `:heading_offset` pushes every heading down that many levels (capped at
   6), for a description that sits under the issue's own `#` heading.
@@ -90,7 +91,7 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
   defp block(%{"type" => type} = node, offset) when type in ["expand", "nestedExpand"] do
     title = attr(node, "title")
     body = blocks(children(node), offset)
-    if title in [nil, ""], do: body, else: "**#{title}**\n\n#{body}"
+    if title in [nil, ""], do: body, else: "#{title}\n\n#{body}"
   end
 
   defp block(%{"type" => "rule"}, _offset), do: "---"
@@ -208,12 +209,15 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
   defp marks(text, marks) do
     case Enum.find(marks, &(&1["type"] == "link")) do
       %{"attrs" => %{"href" => href}} when is_binary(href) and href != text ->
-        "[#{text}](#{href})"
+        "[#{text}](#{href(href)})"
 
       _ ->
         text
     end
   end
+
+  # What would end a markdown link early.
+  defp href(href), do: URI.encode(href, &(&1 not in ~c"() \t\r\n"))
 
   # A fence longer than any run of backticks in `code`, so the code can't close it.
   defp fence(code) do

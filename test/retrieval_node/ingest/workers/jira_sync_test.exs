@@ -3,6 +3,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
   use RetrievalNode.DataCase, async: false
   use Oban.Testing, repo: RetrievalNode.Repo
 
+  alias RetrievalNode.Chunking.MarkdownImpl
+  alias RetrievalNode.Ingest.Jira
   alias RetrievalNode.Ingest.Workers.JiraSync
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{PendingChunk, Source, SyncState}
@@ -208,13 +210,70 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
     assert cursor(source) == %{"resolutiondate_watermark" => watermark}
   end
 
-  test "a token handed back unchanged ends the pass" do
+  test "a token handed back unchanged is an error that restarts the pass" do
     source = source!()
     stub(fn _ -> page([issue("ENG-1")], "same") end)
 
-    assert :ok = run(source)
+    assert {:error, :repeated_page_token} = run(source)
     assert length(requests()) == 2
-    refute Map.has_key?(cursor(source), "resume")
+    # Not over: issues without a resolution date may still be unread.
+    assert cursor(source)["resume"] == %{"since" => nil, "page_token" => nil}
+  end
+
+  test "a rendered issue is chunked by its headings, under its key and summary" do
+    source = source!()
+    text = &%{"type" => "text", "text" => &1}
+    heading = &%{"type" => "heading", "attrs" => %{"level" => 1}, "content" => [text.(&1)]}
+    body = %{"type" => "paragraph", "content" => [text.(String.duplicate("word ", 120))]}
+    code = %{"type" => "codeBlock", "content" => [text.("# a comment\n\nrun")]}
+    content = [heading.("Cause"), body, code, heading.("Fix"), body]
+    fields = %{"description" => %{"type" => "doc", "content" => content}}
+
+    stub(fn _ -> page([issue("ENG-1", nil, fields)], nil) end)
+    assert :ok = run(source)
+    assert [row] = Repo.all(PendingChunk)
+    assert {:ok, chunks} = MarkdownImpl.chunk(row.raw_content, row.lang)
+
+    assert Enum.map(chunks, & &1.breadcrumb) == ["ENG-1: S ENG-1", "ENG-1: S ENG-1 > Fix"]
+  end
+
+  describe "fetch_keys/2" do
+    defp keys(%{"jql" => jql}), do: ~r/"(.+?)"/ |> Regex.scan(jql) |> Enum.map(&List.last/1)
+
+    test "reads every page of the enhanced search" do
+      stub(fn
+        %{"nextPageToken" => "t1"} -> page([issue("ENG-2")], nil)
+        _ -> page([issue("ENG-1")], "t1")
+      end)
+
+      assert {:ok, [%{key: "ENG-1"}, %{key: "ENG-2"}]} = Jira.fetch_keys(["ENG-1", "ENG-2"])
+      assert [_, _] = requests()
+    end
+
+    test "gives up on tokens that never end" do
+      stub(fn params -> page([issue("ENG-1")], "#{params["nextPageToken"]}x") end)
+      assert {:error, :too_many_pages} = Jira.fetch_keys(["ENG-1", "ENG-2"])
+      assert [_, _] = requests()
+    end
+
+    test "a key Jira refuses is left out, the others kept" do
+      stub(fn params ->
+        if "ENG-3" in keys(params),
+          do: {400, %{"errorMessages" => ["no such issue"]}},
+          else: page(Enum.map(keys(params), &issue/1), nil)
+      end)
+
+      all = for n <- 1..5, do: "ENG-#{n}"
+      assert {:ok, issues} = Jira.fetch_keys(all)
+      assert Enum.map(issues, & &1.key) == all -- ["ENG-3"]
+    end
+  end
+
+  # Atlassian is removing the search endpoint without `/jql` (CHANGE-2046).
+  test "no code names the removed search endpoint" do
+    for path <- Path.wildcard("lib/**/*.ex") do
+      refute File.read!(path) =~ ~r{rest/api/\w+/search(?!/jql)}, path
+    end
   end
 
   test "a 200 that is not a search result is an error, not an empty project" do

@@ -126,6 +126,7 @@ defmodule RetrievalNode.Ingest.SourcesTest do
       assert raw.natural_key == "jira:PROJ-42"
       assert raw.source_type == "jira_project"
       assert raw.status == "raw"
+      assert raw.lang == "markdown"
       assert raw.raw_content =~ "A resolved issue"
 
       state = Repo.get_by!(SyncState, source_id: source.id)
@@ -299,6 +300,7 @@ defmodule RetrievalNode.Ingest.SourcesTest do
       raw = Repo.one!(from p in PendingChunk, where: p.natural_key == "drive:d1")
       assert raw.source_type == "drive_folder"
       assert raw.status == "raw"
+      assert raw.lang == "markdown"
       assert raw.raw_content =~ "Design Doc"
 
       deletion = Repo.one!(from p in PendingChunk, where: p.natural_key == "drive:d2")

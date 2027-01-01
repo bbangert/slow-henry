@@ -147,16 +147,25 @@ defmodule RetrievalNode.Ingest do
   # dependent and raised on "scheduled" in `mix rn.graph.backfill`'s lean boot.
   @waiting_state_atoms [:available, :scheduled, :retryable]
 
-  # `replace: [args: ...]` for the waiting states only: a conflicting job that
-  # is still queued is upgraded in place (Oban returns it with `conflict?`),
-  # while one already executing keeps its args and is reported busy.
-  defp resync_sources(sources) do
+  defp resync_sources(sources), do: enqueue_resync(sources, RepoSync, %{"full" => true})
+
+  @doc """
+  Enqueues one `worker` sync per source, with `args` plus its `"source_id"`.
+  `worker` must be unique per source: see `force_full_resync_git_sources/0` for
+  what `:enqueued`, `:upgraded` and `:busy` mean.
+  """
+  @spec enqueue_resync([Source.t()], module(), map()) ::
+          {:ok, resync_summary()} | {:error, term()}
+  def enqueue_resync(sources, worker, args) do
+    # `replace: [args: ...]` for the waiting states only: a conflicting job that
+    # is still queued is upgraded in place (Oban returns it with `conflict?`),
+    # while one already executing keeps its args and is reported busy.
     Enum.reduce_while(sources, {:ok, %{enqueued: 0, upgraded: 0, busy: []}}, fn source,
                                                                                 {:ok, acc} ->
       job =
-        RepoSync.new(%{"source_id" => source.id, "full" => true},
-          replace: Enum.map(@waiting_state_atoms, &{&1, [:args]})
-        )
+        args
+        |> Map.put("source_id", source.id)
+        |> worker.new(replace: Enum.map(@waiting_state_atoms, &{&1, [:args]}))
 
       case Oban.insert(job) do
         {:ok, %Oban.Job{conflict?: false}} ->
@@ -226,6 +235,79 @@ defmodule RetrievalNode.Ingest do
       entity_edges: Repo.aggregate(EntityEdge, :count, :id),
       chunks: Repo.aggregate(Chunk, :count, :id)
     }
+  end
+
+  # --- what a source holds -----------------------------------------------------
+
+  @doc """
+  The first `limit` Drive documents, from id `from` on, that a source has
+  indexed or has staged — what a re-chunk has to export again. The newest staged row for a document
+  decides over what is indexed: its name is the current one, and a staged
+  deletion leaves the document out.
+  """
+  @spec drive_docs(binary(), String.t(), pos_integer()) ::
+          [%{doc_id: String.t(), name: String.t() | nil}]
+  def drive_docs(source_id, from, limit) do
+    indexed =
+      from c in Chunk,
+        where: c.source_id == ^source_id,
+        select: %{
+          doc_id: fragment("?->>'doc_id'", c.metadata),
+          name: fragment("?->>'name'", c.metadata),
+          status: type(^"raw", :string),
+          rank: 1,
+          arrival: 0
+        }
+
+    staged =
+      from p in PendingChunk,
+        where: p.source_id == ^source_id and p.status in ["raw", "deleted"],
+        select: %{
+          doc_id: fragment("?->>'doc_id'", p.metadata),
+          name: fragment("?->>'name'", p.metadata),
+          status: p.status,
+          rank: 0,
+          arrival: p.id
+        }
+
+    # One statement, so the owner moving a row from staged to indexed mid-read
+    # can't hide a document.
+    newest =
+      from u in subquery(union(indexed, ^staged)),
+        where: u.doc_id >= ^from,
+        distinct: u.doc_id,
+        # `pending_chunks.id` is arrival order.
+        order_by: [asc: u.doc_id, asc: u.rank, desc: u.arrival]
+
+    from(d in subquery(newest),
+      where: d.status != "deleted",
+      order_by: d.doc_id,
+      limit: ^limit,
+      select: %{doc_id: d.doc_id, name: d.name}
+    )
+    |> Repo.all()
+  end
+
+  @doc "Like `drive_docs/3`, the Jira issue keys a source has indexed or has staged."
+  @spec issue_keys(binary(), String.t(), pos_integer()) :: [String.t()]
+  def issue_keys(source_id, from, limit) do
+    indexed =
+      from c in Chunk,
+        where: c.source_id == ^source_id,
+        select: %{key: fragment("?->>'issue_key'", c.metadata)}
+
+    staged =
+      from p in PendingChunk,
+        where: p.source_id == ^source_id and p.status == "raw",
+        select: %{key: fragment("?->>'issue_key'", p.metadata)}
+
+    from(u in subquery(union(indexed, ^staged)),
+      where: u.key >= ^from,
+      order_by: u.key,
+      limit: ^limit,
+      select: u.key
+    )
+    |> Repo.all()
   end
 
   # --- file-identity chunk reconciliation ---

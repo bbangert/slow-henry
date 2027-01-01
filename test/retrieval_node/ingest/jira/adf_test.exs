@@ -94,7 +94,7 @@ defmodule RetrievalNode.Ingest.Jira.AdfTest do
       ])
 
     assert Adf.to_markdown(adf) ==
-             "> quoted\n>\n> again\n\n> note\n\n**Logs**\n\nstack\n\n---"
+             "> quoted\n>\n> again\n\n> note\n\nLogs\n\nstack\n\n---"
   end
 
   test "tables, with a header separator when the first row is header cells" do
@@ -155,6 +155,50 @@ defmodule RetrievalNode.Ingest.Jira.AdfTest do
         )
 
       assert [%{secret_type: "generic_secret"}] = Scrubber.regex_scan(rendered), rendered
+    end
+  end
+
+  test "no structure between a key and its value hides a secret from the scrubber" do
+    secret = "hunter2hunter2"
+    node = fn type, content -> %{"type" => type, "content" => content} end
+
+    titled =
+      &%{"type" => &1, "attrs" => %{"title" => "password:"}, "content" => [p([text(secret)])]}
+
+    code = &%{"type" => "codeBlock", "attrs" => %{"language" => &1}, "content" => [text(secret)]}
+    link = [%{"type" => "link", "attrs" => %{"href" => "https://x.dev/a_(b) c"}}]
+    task = &%{"type" => "taskItem", "attrs" => %{}, "content" => [text(&1)]}
+    two = [p([text("password:")]), p([text(secret)])]
+
+    docs = %{
+      "expand" => [titled.("expand")],
+      "nestedExpand" => [titled.("nestedExpand")],
+      "link, colon outside" => [p([text("password", link), text(": " <> secret)])],
+      "link, colon inside" => [p([text("password:", link), text(" " <> secret)])],
+      "linked value" => [p([text("password: "), text(secret, link)])],
+      "paragraphs" => two,
+      "panel" => [node.("panel", two)],
+      "blockquote" => [node.("blockquote", two)],
+      "heading, then quote" => [
+        node.("heading", [text("password:")]),
+        node.("blockquote", [p([text(secret)])])
+      ],
+      "headings" => [node.("heading", [text("password:")]), node.("heading", [text(secret)])],
+      "bullets" => [node.("bulletList", Enum.map(two, &li([&1])))],
+      "numbers" => [node.("orderedList", Enum.map(two, &li([&1])))],
+      "nested list" => [
+        node.("bulletList", [li([hd(two), node.("orderedList", [li([p([text(secret)])])])])])
+      ],
+      "tasks" => [node.("taskList", [task.("password:"), task.(secret)])],
+      "decisions" => [node.("decisionList", [task.("password:"), task.(secret)])],
+      "code block" => [hd(two), code.(nil)],
+      "code block with a language" => [hd(two), code.("javascript")],
+      "table" => [node.("table", [node.("tableRow", Enum.map(two, &node.("tableCell", [&1])))])]
+    }
+
+    for {name, content} <- docs do
+      {:ok, result} = content |> doc() |> Adf.to_markdown() |> Scrubber.scrub(:jira_project)
+      refute result.redacted_content =~ secret, name
     end
   end
 
