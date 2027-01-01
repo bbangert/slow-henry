@@ -18,6 +18,11 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   `Ingest.SourceOwner.notify/1` wakes (or starts) the owner that applies the
   batch.
 
+  `args["rechunk"]` (`Ingest.Rechunk`) first fetches every issue the source
+  already holds again and stages it with `force: true`, one search page per run
+  (`Ingest.Rechunk.checkpoint/2`), then syncs as usual — so it can replace a
+  waiting plain sync without losing it.
+
   A 429 returns `{:snooze, seconds}` (parsed from `Retry-After`) so rate
   limits don't burn attempts.
   """
@@ -39,20 +44,79 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   require Logger
 
   alias RetrievalNode.Chunking
-  alias RetrievalNode.Ingest.{Jira, PendingChunks, SourceOwner}
+  alias RetrievalNode.Ingest
+  alias RetrievalNode.Ingest.{Jira, PendingChunks, Rechunk, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
+  # One search page per batch of keys.
+  @rechunk_batch 50
+
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"source_id" => source_id}}) do
+  def perform(%Oban.Job{args: %{"source_id" => source_id} = args} = job) do
     source = Repo.get!(Source, source_id)
 
     if Source.syncable?(source) do
-      sync(source)
+      if args["rechunk"], do: rechunk_and_sync(source, job), else: sync(source)
     else
       Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
       {:cancel, :ineligible}
     end
+  end
+
+  defp rechunk_and_sync(source, job) do
+    {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
+    Rechunk.checkpoint(job, from)
+
+    cond do
+      outcome != :ok -> outcome
+      from -> {:snooze, 1}
+      true -> sync(source)
+    end
+  end
+
+  # Stages one batch of the issues from `from` on. Returns the outcome and the
+  # first key a later run still has to fetch, nil when none is left.
+  defp restage(source, from) do
+    source.id
+    |> Ingest.issue_keys(from, @rechunk_batch + 1)
+    |> Enum.split(@rechunk_batch)
+    |> case do
+      {[], []} -> {:ok, nil}
+      {keys, rest} -> restage(source, keys, List.first(rest))
+    end
+  end
+
+  defp restage(source, keys, next) do
+    case Jira.fetch_keys(keys) do
+      {:ok, issues} ->
+        # A moved issue answers to its old key under its new one: staging that
+        # would index it a second time.
+        rows =
+          for issue <- issues,
+              issue.key in keys,
+              do: source |> raw_row(issue) |> Map.put(:force, true)
+
+        {:ok, _ids} = PendingChunks.insert_raw_all(rows)
+        SourceOwner.notify(source.id)
+        log_missing(source, keys -- Enum.map(issues, & &1.key))
+        {:ok, next}
+
+      {:error, {:not_configured, vars}} ->
+        {not_configured(source, vars), hd(keys)}
+
+      stop ->
+        {stop, hd(keys)}
+    end
+  end
+
+  defp log_missing(_source, []), do: :ok
+
+  defp log_missing(source, keys) do
+    Logger.warning(
+      "source=#{source.name} rechunk: keeping the old chunks of issues the search " <>
+        "didn't return (moved, deleted or hidden): #{Enum.join(keys, ", ")}"
+    )
   end
 
   defp sync(%Source{id: source_id} = source) do
@@ -112,7 +176,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
         source: "jira",
         source_id: source.id,
         source_type: "jira_project",
-        lang: nil,
+        # Flattened ADF, not markdown: `#` is not a heading here.
+        lang: "text",
         natural_key: "jira:#{issue.key}",
         content_hash: :crypto.hash(:sha256, issue.text) |> Base.encode16(case: :lower),
         raw_content: issue.text,

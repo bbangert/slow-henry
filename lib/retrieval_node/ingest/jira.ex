@@ -25,23 +25,32 @@ defmodule RetrievalNode.Ingest.Jira do
   @spec fetch_resolved(String.t(), String.t() | nil) ::
           {:ok, [issue]} | {:snooze, pos_integer()} | {:error, term()}
   def fetch_resolved(project_key, watermark) do
+    search(jql: build_jql(project_key, watermark), maxResults: 50)
+  end
+
+  @doc """
+  Fetch the issues with these keys (at most one page: 50), whatever their
+  status. A key that no longer exists is left out rather than failing the
+  search.
+  """
+  @spec fetch_keys([String.t()]) ::
+          {:ok, [issue]} | {:snooze, pos_integer()} | {:error, term()}
+  def fetch_keys(keys) do
+    list = Enum.map_join(keys, ", ", &~s|"#{&1}"|)
+
+    search(jql: "key in (#{list}) ORDER BY key ASC", maxResults: 50, validateQuery: "warn")
+  end
+
+  defp search(params) do
     config = Application.get_env(:retrieval_node, :jira, [])
 
     case for({key, var} <- @vars, config[key] in [nil, ""], do: var) do
-      [] -> search(config, project_key, watermark)
+      [] -> request(config, Keyword.put(params, :fields, "summary,description,resolutiondate"))
       vars -> {:error, {:not_configured, vars}}
     end
   end
 
-  defp search(config, project_key, watermark) do
-    jql = build_jql(project_key, watermark)
-
-    params = [
-      jql: jql,
-      fields: "summary,description,resolutiondate",
-      maxResults: 50
-    ]
-
+  defp request(config, params) do
     case Req.get(req(config), url: "/rest/api/3/search", params: params) do
       {:ok, %{status: 200, body: body}} -> {:ok, parse_issues(body)}
       {:ok, %{status: 429} = resp} -> {:snooze, retry_after(resp)}

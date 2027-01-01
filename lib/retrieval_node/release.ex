@@ -1,7 +1,7 @@
 defmodule RetrievalNode.Release do
   @moduledoc """
-  Release tasks (migrations, applying `sources.toml`, re-embedding) that run
-  without Mix.
+  Release tasks (migrations, applying `sources.toml`, re-embedding,
+  re-chunking) that run without Mix.
 
   Mix isn't available in a `mix release` build, so this is the entrypoint
   ops invokes from the release script instead of `mix ecto.migrate`:
@@ -14,6 +14,7 @@ defmodule RetrievalNode.Release do
   """
 
   alias RetrievalNode.Embedding.Reembed
+  alias RetrievalNode.Ingest.Rechunk
   alias RetrievalNode.SourcesFile
 
   @app :retrieval_node
@@ -92,6 +93,31 @@ defmodule RetrievalNode.Release do
     else
       {:error, msg} when is_binary(msg) -> raise "could not apply #{path}: #{msg}"
       {:error, reason} -> raise "could not apply #{path}: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  `mix rn.rechunk` for a release: after a chunker change, enqueue the syncs
+  that re-stage what is already indexed (`Ingest.Rechunk`). The running server
+  does the work.
+
+      bin/retrieval_node eval "RetrievalNode.Release.rechunk()"
+
+  Raises on any error. Like `apply_sources/1`, meant for a short-lived `eval`
+  VM only.
+  """
+  @spec rechunk() :: :ok
+  def rechunk do
+    start_admin_app()
+    enqueue_rechunk()
+  end
+
+  @doc "The part of `rechunk/0` after boot. Requires a running Repo and Oban."
+  @spec enqueue_rechunk() :: :ok
+  def enqueue_rechunk do
+    case Rechunk.run() do
+      {:ok, summary} -> IO.puts(Rechunk.describe(summary))
+      {:error, reason} -> raise "could not enqueue the re-chunk: #{inspect(reason)}"
     end
   end
 
