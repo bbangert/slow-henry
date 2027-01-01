@@ -6,30 +6,28 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   entry (`status: "deleted"`), and never touches `chunks`.
   `Ingest.SourceOwner` is the only process that does (see its moduledoc).
 
-  `Ingest.DrivePolicy` says which Docs are to be indexed. Every file this job
-  meets gets the same treatment (`ingest/2`): exported when it is indexable and
-  its modified time or name isn't the one held, staged for deletion when it is
-  held and no longer indexable, and left alone otherwise. It meets them in two
-  ways:
+  A file this job meets is exported when it is to be indexed
+  (`Ingest.DrivePolicy`) and its modified time or name isn't the one held, and
+  staged for deletion when it is held and no longer to be indexed. It meets them
+  in two ways:
 
     * the **changes** feed, every run: what was touched since the cursor;
     * a **full pass**, daily and for a new scope: everything in scope is listed,
-      then each Doc the source holds is looked up. This is the backfill, and it
+      then each Doc held that wasn't met is looked up. This is the backfill, and
       catches what the feed doesn't report, like the contents of a folder moved
-      out of scope. A Doc is only ever dropped because Drive answered for that
-      very Doc, never for being missing from a listing. The feed's cursor is
-      taken before the first pass, so an edit made during it isn't lost.
+      out of scope. A Doc is only dropped because Drive answered for that very
+      Doc, never for being missing from a listing. The feed's cursor is taken
+      before the first pass, so an edit made during it isn't lost.
 
   ## Bounded runs
 
   Lifeline rescues a job after 20 minutes, which would start a second copy, so a
-  run stops after `@run_ms` and snoozes to go on. Docs are staged one by one, and the
-  position is the cursor in `sync_states` (one feed page at a time) plus, in
-  the job's args:
+  run stops after `@run_ms` and snoozes to go on. Docs are staged one by one, and
+  the position is the cursor in `sync_states` plus, in the job's args:
 
     * `"pass"`: the full pass under way: its `"scope"`, the listings left
-      (`"todo"`, `"page"`), the held Doc to go on `"from"`, and whether a Doc
-      `"failed"`;
+      (`"todo"`, `"page"`), the Docs `"met"` in them, the held Doc to go on
+      `"from"`, and whether a Doc `"failed"`;
     * `"tried"`: the files dealt with (id => hash of what Drive said of it) `"of"`
       a page, and of that page only;
     * `"parents"`: the folders looked up, if the run stopped on its way up from a
@@ -42,9 +40,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   A rate limit snoozes the job, and a failed listing or feed request, or refused
   credentials, fail it. One Doc that can't be exported or looked up never does,
   or it would hold up all the others: it is logged and passed over, and what is
-  indexed of it stays. If Drive refused it for good (`Drive.refused?/1`, such as
-  an export over its 10 MB limit), the daily pass tries it again; if not, the
-  next full pass is brought forward to an hour later.
+  indexed of it stays. The next full pass tries it again, and is brought forward
+  to an hour later unless Drive refused it for good (`Drive.refused?/1`).
 
   A source without a scope, from before `[drive]` in `sources.toml`, is not
   synced: its chunks stay as they are until the file takes it over.
@@ -285,6 +282,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       "scope" => scope,
       "todo" => own ++ included,
       "page" => nil,
+      "met" => %{},
       "from" => "",
       "failed" => false
     }
@@ -319,20 +317,14 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     end
   end
 
-  defp list(%{pass: %{"todo" => [listing | rest], "page" => page}} = run) do
-    case Drive.list(listing, page) do
-      {:ok, %{files: files, folders: folders, next: next}} ->
-        todo = if next, do: [listing | rest ++ folders], else: rest ++ folders
-
-        run
-        |> ingest([listing, page], Enum.map(files, &{&1.doc_id, &1}))
-        |> then_step(fn run ->
-          pass = %{run.pass | "todo" => todo, "page" => next}
-          go_on(%{run | pass: pass}, &list/1)
-        end)
+  defp list(%{pass: %{"todo" => [listing | _rest], "page" => token}} = run) do
+    case Drive.list(listing, token) do
+      {:ok, page} ->
+        files = for file <- page.files, do: {file.doc_id, file}
+        run |> ingest([listing, token], files) |> then_step(&listed(&1, page))
 
       # A listing's page tokens only last some hours: the retry starts it again.
-      {:error, {:drive_http, 400, _body}} = error when is_binary(page) ->
+      {:error, {:drive_http, 400, _body}} = error when is_binary(token) ->
         {error, put_in(run.pass["page"], nil)}
 
       stop ->
@@ -340,7 +332,14 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     end
   end
 
-  # Everything in scope has been met by now; what the source holds besides is
+  defp listed(%{pass: %{"todo" => [listing | rest], "met" => met} = pass} = run, page) do
+    todo = if page.next, do: [listing | rest], else: rest
+    met = for file <- page.files, into: met, do: {file.doc_id, true}
+    pass = %{pass | "todo" => todo ++ page.folders, "page" => page.next, "met" => met}
+    go_on(%{run | pass: pass}, &list/1)
+  end
+
+  # Everything in scope should be met by now; what the source holds besides is
   # only dropped if Drive says so, one document at a time.
   defp check_held(%{pass: %{"from" => nil} = pass} = run) do
     Logger.info("source=#{run.source.name} full pass done")
@@ -369,6 +368,9 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
         stopped
     end
   end
+
+  defp check(%{pass: %{"met" => met}} = run, %{doc_id: id}) when is_map_key(met, id),
+    do: {:ok, run}
 
   defp check(run, %{doc_id: id} = held) do
     case Drive.get_file(id) do

@@ -21,10 +21,6 @@ defmodule RetrievalNode.Ingest.Drive do
   @file_fields "id,name,mimeType,parents,driveId,trashed,modifiedTime,webViewLink," <>
                  "ownedByMe,sharedWithMeTime"
   @page_size 100
-  # Drive renders an export on the fly: a long Doc takes well over Req's 15 s.
-  @export_timeout :timer.minutes(2)
-  # An image's alt text: escaped characters, balanced brackets, no blank line.
-  @alt ~S/((?:\\.|\[[^\[\]\n]*\]|[^\[\]\\\n]|\n(?![ \t]*\n))*+)/
 
   @type file :: %{
           doc_id: String.t(),
@@ -167,6 +163,12 @@ defmodule RetrievalNode.Ingest.Drive do
     params = [supportsAllDrives: true, fields: @file_fields]
     with {:ok, body} <- get_body("/files/#{segment(id)}", params), do: {:ok, to_file(body)}
   end
+
+  # Drive renders an export on the fly: a long Doc takes well over Req's 15 s.
+  @export_timeout :timer.minutes(2)
+
+  # An image's alt text: escaped characters, balanced brackets, no blank line.
+  @alt ~S/((?:\\.|\[[^\[\]\n]*\]|[^\[\]\\\n]|\n(?![ \t]*\n))*+)/
 
   @doc "A Google Doc as markdown, without its images."
   @spec export_doc(String.t()) :: {:ok, String.t()} | failure()

@@ -302,18 +302,12 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
           Map.take(params, ["corpora", "driveId"])
         end
 
-      assert listings == [
-               %{"corpora" => "user"},
-               %{"corpora" => "drive", "driveId" => "drv"},
-               %{"corpora" => "drive", "driveId" => "drv2"}
-             ]
+      in_drive = &%{"corpora" => "drive", "driveId" => &1}
+      assert listings == [%{"corpora" => "user"}, in_drive.("drv"), in_drive.("drv2")]
 
-      assert_received {:drive, "/changes",
-                       %{
-                         "supportsAllDrives" => "true",
-                         "includeItemsFromAllDrives" => "true",
-                         "includeCorpusRemovals" => "true"
-                       }}
+      assert_received {:drive, "/changes", params}
+      flags = ~w(supportsAllDrives includeItemsFromAllDrives includeCorpusRemovals)
+      assert params |> Map.take(flags) |> Map.values() == ~w(true true true)
     end
 
     test "an include that can't be read is logged, and the rest is synced", %{source: source} do
@@ -356,6 +350,9 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       assert {:ok, _} = run(source)
       assert staged(source, "raw") == ["drive:edited", "drive:from-before", "drive:renamed"]
       assert staged(source, "deleted") == ["drive:deleted", "drive:given-away", "drive:trashed"]
+      # Only what the listings didn't settle is looked up.
+      assert_received {:drive, "/files/given-away", _}
+      refute_received {:drive, "/files/same", _}
       # Applying them is the owner's.
       assert Repo.aggregate(Chunk, :count) == 7
     end
@@ -496,38 +493,43 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       drive([doc("a")])
       assert {:ok, _} = run(source)
       assert staged(source, "raw") == ["drive:a", "drive:a"]
+
+      # Or the owner is at its last attempt: what goes away meanwhile is dropped.
+      Repo.delete_all(from p in PendingChunk, where: p.attempts == 0)
+      Repo.delete_all(Chunk)
+      drive([], changes: feed([removed("a")]))
+      assert {:ok, _} = run(source)
+      assert staged(source, "deleted") == ["drive:a"]
     end
   end
 
-  describe "a run that is out of time" do
-    # Whatever the position a run stops at, the next one goes on from there: with
-    # no time at all, each run still does one thing, and nothing twice.
-    test "snoozes, and the runs together do what one would", %{source: source} do
-      source = scope!(source, %{"my_drive" => true, "include" => ["top"]})
-      for id <- ~w(x y), do: indexed!(source, id)
-      indexed!(source, "kept")
+  # Whatever the position a run stops at, the next one goes on from there: with
+  # no time at all, each run still does one thing, and nothing twice.
+  test "runs out of time snooze, and together do what one would", %{source: source} do
+    source = scope!(source, %{"my_drive" => true, "include" => ["top"]})
+    for id <- ~w(x y), do: indexed!(source, id)
+    indexed!(source, "kept")
 
-      files =
-        for(n <- 1..5, do: doc("d#{n}")) ++
-          [doc("kept"), doc("x", %{"trashed" => true}), folder("top")] ++
-          for(n <- 1..3, do: theirs("t#{n}", %{"parents" => ["top"]})) ++
-          [folder("sub", %{"parents" => ["top"]}), theirs("s", %{"parents" => ["sub"]})]
+    files =
+      for(n <- 1..5, do: doc("d#{n}")) ++
+        [doc("kept"), doc("x", %{"trashed" => true}), folder("top")] ++
+        for(n <- 1..3, do: theirs("t#{n}", %{"parents" => ["top"]})) ++
+        [folder("sub", %{"parents" => ["top"]}), theirs("s", %{"parents" => ["sub"]})]
 
-      changes = pages([doc("c1"), doc("c2")], [doc("c3")])
+    changes = pages([doc("c1"), doc("c2")], [doc("c3")])
 
-      # "big" can't be exported, so nothing but the position says it was tried.
-      files = [doc("big") | files]
-      drive(files, page: 2, changes: changes, exports: %{"big" => too_large()})
-      run_ms(0)
+    # "big" can't be exported, so nothing but the position says it was tried.
+    files = [doc("big") | files]
+    drive(files, page: 2, changes: changes, exports: %{"big" => too_large()})
+    run_ms(0)
 
-      capture_log(fn -> assert run_until_done(source) > 12 end)
+    capture_log(fn -> assert run_until_done(source) > 12 end)
 
-      raw = ~w(c1 c2 c3 d1 d2 d3 d4 d5 s t1 t2 t3)
-      assert exported() == ["big" | raw]
-      assert staged(source, "raw") == Enum.map(raw, &"drive:#{&1}")
-      assert staged(source, "deleted") == ["drive:x", "drive:y"]
-      assert cursor(source)["start_page_token"] == "t1"
-    end
+    raw = ~w(c1 c2 c3 d1 d2 d3 d4 d5 s t1 t2 t3)
+    assert exported() == ["big" | raw]
+    assert staged(source, "raw") == Enum.map(raw, &"drive:#{&1}")
+    assert staged(source, "deleted") == ["drive:x", "drive:y"]
+    assert cursor(source)["start_page_token"] == "t1"
   end
 
   # No page of work, however long, may be started over by every run.
@@ -714,26 +716,18 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       source = source!(%{"my_drive" => true, "include" => ["fold"]})
       indexed!(source, "held")
 
-      drive([folder("fold"), doc("held")],
+      drive([folder("fold")],
         fail: fn conn -> if conn.request_path == "/drive/v3/" <> path, do: answer end
       )
 
       assert {result, _args} = run(source)
       if expected == :error, do: assert({:error, _} = result), else: assert(result == expected)
       assert Repo.get_by!(SyncState, source_id: source.id).last_synced_at == nil
-      if path != "changes", do: refute(cursor(source)["full_pass_due"])
-      assert staged(source, "deleted") == []
+      # By then the pass is done, and dropped what Drive no longer has.
+      pass_done? = path == "changes"
+      assert is_binary(cursor(source)["full_pass_due"]) == pass_done?
+      assert staged(source, "deleted") == if(pass_done?, do: ["drive:held"], else: [])
     end
-  end
-
-  test "a Retry-After is honoured, and a missing one defaults", %{source: source} do
-    Req.Test.stub(__MODULE__, fn conn ->
-      conn |> Plug.Conn.put_resp_header("retry-after", "45") |> Plug.Conn.send_resp(429, "slow")
-    end)
-
-    assert {{:snooze, 45}, _} = run(source)
-    drive([], fail: fn _ -> {429, "slow"} end)
-    assert {{:snooze, 60}, _} = run(source)
   end
 
   test "wakes the owner even when nothing changed", %{source: source} do

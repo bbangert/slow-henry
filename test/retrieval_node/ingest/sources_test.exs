@@ -5,6 +5,7 @@ defmodule RetrievalNode.Ingest.SourcesTest do
   alias RetrievalNode.Ingest.Jira
 
   alias RetrievalNode.Ingest.Workers.{
+    DriveSync,
     JiraSync,
     RepoSync,
     SyncScheduler
@@ -202,6 +203,40 @@ defmodule RetrievalNode.Ingest.SourcesTest do
 
       state = Repo.get_by!(SyncState, source_id: source.id)
       assert state.cursor["resolutiondate_watermark"] == "2026-03-01T00:00:00.000+0000"
+    end
+  end
+
+  describe "DriveSync (Req.Test)" do
+    @drive %Source{source_type: :drive_folder, identifier: "root", config: %{"my_drive" => true}}
+
+    setup do
+      prev = Application.get_env(:retrieval_node, :drive_req_options)
+      Application.put_env(:retrieval_node, :drive_req_options, plug: {Req.Test, __MODULE__})
+      on_exit(fn -> Application.put_env(:retrieval_node, :drive_req_options, prev) end)
+      :ok
+    end
+
+    test "a 429 returns {:snooze, _} and writes nothing" do
+      source = Repo.insert!(%Source{@drive | name: "f"})
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("retry-after", "45")
+        |> Plug.Conn.send_resp(429, "rate limited")
+      end)
+
+      assert {:snooze, 45} = perform_job(DriveSync, %{"source_id" => source.id})
+      assert Repo.all(PendingChunk) == []
+    end
+
+    test "a 429 with a missing Retry-After falls back to the default (no crash)" do
+      source = Repo.insert!(%Source{@drive | name: "f"})
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        Plug.Conn.send_resp(conn, 429, "rate limited")
+      end)
+
+      assert {:snooze, 60} = perform_job(DriveSync, %{"source_id" => source.id})
     end
   end
 end

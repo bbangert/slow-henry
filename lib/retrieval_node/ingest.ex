@@ -251,8 +251,8 @@ defmodule RetrievalNode.Ingest do
   indexed or has staged — what a re-chunk has to export again and a full pass
   has to check. The newest staged row for a document decides over what is
   indexed: its name is the current one, and a staged deletion leaves the
-  document out. A row the owner gave up on will never be applied, so it doesn't
-  count.
+  document out. A row at its last attempt may be under way, or given up on: its
+  document is held, with an unknown `modified_time`, but a deletion doesn't count.
   """
   @spec drive_docs(binary(), String.t(), pos_integer()) :: [held_doc()]
   def drive_docs(source_id, from, limit) do
@@ -288,11 +288,17 @@ defmodule RetrievalNode.Ingest do
     staged =
       from p in PendingChunk,
         where: p.source_id == ^source_id and p.status in ["raw", "deleted"],
-        where: p.attempts < ^SourceOwner.max_file_attempts(),
+        where: p.status == "raw" or p.attempts < ^SourceOwner.max_file_attempts(),
         select: %{
           doc_id: fragment("?->>'doc_id'", p.metadata),
           name: fragment("?->>'name'", p.metadata),
-          modified_time: fragment("?->>'modified_time'", p.metadata),
+          modified_time:
+            fragment(
+              "CASE WHEN ? < ? THEN ?->>'modified_time' END",
+              p.attempts,
+              ^SourceOwner.max_file_attempts(),
+              p.metadata
+            ),
           url: fragment("?->>'url'", p.metadata),
           status: p.status,
           rank: 0,
