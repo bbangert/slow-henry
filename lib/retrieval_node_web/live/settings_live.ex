@@ -418,8 +418,13 @@ defmodule RetrievalNodeWeb.SettingsLive do
         Two servers over Streamable HTTP, without a login: one searches the index, the other keeps
         memories for agents. The second is optional.
       </p>
+      <p class="opacity-70">
+        Memories are kept under the name of a board: put one of your choice, like the project's,
+        in place of <code>my-project</code>. Agents find the memories of every board, but only
+        forget those of their own.
+      </p>
       <p>Claude Code:</p>
-      <pre id="mcp-claude" class="select-all overflow-x-auto rounded-box bg-base-200 p-3 text-xs">{"claude mcp add --transport http slow-henry #{@code}\nclaude mcp add --transport http slow-henry-memory #{@memory}"}</pre>
+      <pre id="mcp-claude" class="select-all overflow-x-auto rounded-box bg-base-200 p-3 text-xs">{claude(@code, @memory)}</pre>
       <p>VS Code, in <code>.mcp.json</code> at the root of the workspace:</p>
       <pre id="mcp-vscode" class="select-all overflow-x-auto rounded-box bg-base-200 p-3 text-xs">{vscode(@code, @memory)}</pre>
       <p>
@@ -429,12 +434,18 @@ defmodule RetrievalNodeWeb.SettingsLive do
     """
   end
 
+  # Quoted: a shell takes the brackets of an IPv6 address for a pattern.
+  defp claude(code, memory) do
+    """
+    claude mcp add --transport http slow-henry "#{code}"
+    claude mcp add --transport http slow-henry-memory "#{memory}" --header "x-vagus-board: my-project"\
+    """
+  end
+
   defp vscode(code, memory) do
-    servers = [{"slow-henry", code}, {"slow-henry-memory", memory}]
-
-    servers =
-      for {name, url} <- servers, into: %{}, do: {name, %{type: "http", url: url, tools: ["*"]}}
-
+    server = &%{type: "http", url: &1, tools: ["*"]}
+    memory = Map.put(server.(memory), :headers, %{"x-vagus-board" => "my-project"})
+    servers = %{"slow-henry" => server.(code), "slow-henry-memory" => memory}
     Jason.encode!(%{mcpServers: servers}, pretty: true)
   end
 
