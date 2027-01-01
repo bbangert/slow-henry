@@ -7,9 +7,6 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   check out a path under `.git`, and `RepoSync` ignores one in a repository, so no
   file can take the place of a document. `exclude` doesn't apply to them.
 
-  `pull/2` walks a GitHub listing and stages its rows; like every sync it never
-  touches `chunks`, which only `SourceOwner` writes.
-
   ## The cursor
 
   Each kind has its own key in the source's cursor (`SyncCursor`):

@@ -35,7 +35,7 @@ if config_env() != :test and embedding_endpoint not in [nil, ""] do
 end
 
 # Jira, Google Drive and GitHub credentials (see RetrievalNode.Ingest.Jira/Drive
-# and RetrievalNode.GitHub). A blank variable counts as unset.
+# and RetrievalNode.GitHub), and the data directory. A blank variable counts as unset.
 if config_env() != :test do
   env = fn name ->
     value = System.get_env(name, "")
@@ -67,6 +67,11 @@ if config_env() != :test do
     do: config(:retrieval_node, :drive, access_token: token)
 
   if token = env.("GITHUB_TOKEN"), do: config(:retrieval_node, :github, token: token)
+
+  # What the app writes itself (RetrievalNode.Secrets). The container image
+  # sets it to the /data volume.
+  data_dir = env.("DATA_DIR") || if(config_env() == :prod, do: "/var/lib/retrieval_node")
+  if data_dir, do: config(:retrieval_node, :data_dir, data_dir)
 end
 
 if config_env() == :prod do

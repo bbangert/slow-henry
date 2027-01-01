@@ -17,6 +17,8 @@ defmodule RetrievalNode.Application do
         # configured to use this pool by name rather than starting its own
         # default instance per request).
         {Finch, name: RetrievalNode.Finch},
+        # The only writer of secrets.toml.
+        RetrievalNode.Secrets,
         # Holds GitHub requests back during a rate limit.
         RetrievalNode.GitHub.Cooldown,
         # Owns the Drive source's cached Google access token.

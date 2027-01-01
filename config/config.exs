@@ -164,6 +164,10 @@ config :tailwind,
     env: %{"NODE_PATH" => [Path.expand("../deps", __DIR__), Mix.Project.build_path()]}
   ]
 
+# What the app writes itself (RetrievalNode.Secrets); DATA_DIR overrides it, see
+# runtime.exs.
+config :retrieval_node, :data_dir, "data"
+
 # Configures Elixir's Logger
 config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",
