@@ -264,12 +264,12 @@ defmodule RetrievalNodeWeb.MemoryMCPTest do
   end
 
   describe "mounting" do
-    test "/memory/mcp lists exactly the six memory tools and /mcp the six code tools" do
+    test "/memory/mcp lists exactly the six memory tools and /mcp the seven code tools" do
       assert tools() |> Enum.map(& &1["name"]) |> Enum.sort() ==
                ~w(capture_register device_note forget journal recall remember)
 
       assert tools("/mcp") |> Enum.map(& &1["name"]) |> Enum.sort() ==
-               ~w(get_document get_file grep list_repos related_code semantic_search)
+               ~w(get_document get_file grep list_releases list_repos related_code semantic_search)
     end
 
     test "get_document takes an id alone over /mcp, and needs one" do
@@ -282,6 +282,28 @@ defmodule RetrievalNodeWeb.MemoryMCPTest do
 
       assert text =~ "document not found"
       assert {_status, %{"error" => %{"message" => _}}} = call.(%{"repo" => "x"})
+    end
+
+    test "list_releases takes numbers over /mcp, and needs only a repo" do
+      tool = Enum.find(tools("/mcp"), &(&1["name"] == "list_releases"))
+      assert %{"required" => ["repo"], "properties" => properties} = tool["inputSchema"]
+      assert properties |> Map.keys() |> Enum.sort() == ~w(limit pr repo)
+
+      call = fn args ->
+        rpc("/mcp", "tools/call", %{"name" => "list_releases", "arguments" => args})
+      end
+
+      for args <- [%{}, %{"pr" => 12, "limit" => 5}] do
+        assert {200, %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}}} =
+                 call.(Map.put(args, "repo", "acme/none"))
+
+        assert text =~ "repo not found"
+      end
+
+      assert {200, %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}}} =
+               call.(%{"repo" => "acme/none", "pr" => 0})
+
+      assert text =~ "pr must be"
     end
 
     test "GET /memory/mcp is 405" do

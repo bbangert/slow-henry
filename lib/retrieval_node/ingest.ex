@@ -1,14 +1,15 @@
 defmodule RetrievalNode.Ingest do
   @moduledoc """
   Ingest context — the source catalog the MCP tool layer reads. The tools call
-  `list_repos/0`, `resolve_git_repo/1` and `document/2` here (and `Ingest.GitMirror` for the
-  git shell-outs); they never touch `Repo` directly.
+  `list_repos/0`, `resolve_git_repo/1`, `document/2` and `releases/3` here (and
+  `Ingest.GitMirror` for the git shell-outs); they never touch `Repo` directly.
 
   Repo resolution is always against *registered* sources — never a raw directory
   scan — so a caller can only reach mirrors we actually track.
   """
   import Ecto.Query
 
+  alias RetrievalNode.GitHub
   alias RetrievalNode.Graph.{Entity, EntityEdge, EntityMention}
   alias RetrievalNode.Ingest.{GitHubDocs, PendingChunks, Scrubber, SourceOwner}
   alias RetrievalNode.Ingest.Workers.RepoSync
@@ -136,6 +137,87 @@ defmodule RetrievalNode.Ingest do
   # Of a git source, `document/2` has only GitHub documents.
   defp scrub_type(%Source{source_type: :git_repo}), do: :github_doc
   defp scrub_type(%Source{source_type: source_type}), do: source_type
+
+  @type release :: %{
+          id: String.t(),
+          release: String.t(),
+          url: String.t() | nil,
+          published_at: String.t(),
+          author: String.t(),
+          prerelease: boolean()
+        }
+
+  @doc """
+  The releases indexed for a git repo slug, latest published first, up to `limit`. With
+  `pr`, those whose text names that pull request (see `names/2`). `id` is what
+  `document/2` takes.
+  """
+  @spec releases(String.t(), pos_integer() | nil, pos_integer()) ::
+          {:ok, %{releases: [release()], truncated: boolean()}} | {:error, :repo_not_found}
+  def releases(repo, pr, limit) do
+    case Enum.find(git_sources(), &(Source.mirror_slug(&1) == repo)) do
+      nil ->
+        {:error, :repo_not_found}
+
+      source ->
+        # Each chunk of a release has its metadata, so any will do.
+        each =
+          from c in Chunk,
+            where: c.source_id == ^source.id,
+            where: ^GitHubDocs.under("releases"),
+            where: ^names(source, pr),
+            distinct: fragment("?->>'path'", c.metadata),
+            select: %{metadata: c.metadata}
+
+        # Dates are ISO 8601 in UTC, to the second: they sort as text.
+        found =
+          Repo.all(
+            from r in subquery(each),
+              order_by: [
+                desc: fragment("?->>'published_at'", r.metadata),
+                desc: fragment("?->>'path'", r.metadata)
+              ],
+              limit: ^(limit + 1),
+              select: r.metadata
+          )
+
+        releases = found |> Enum.take(limit) |> Enum.map(&release/1)
+        {:ok, %{releases: releases, truncated: length(found) > limit}}
+    end
+  end
+
+  # A release's pull requests are only in its text. `Ingest.Releases` lists those it finds
+  # in the commits, a line `- #12 Title` each. The notes that GitHub generates link them,
+  # and are all there is of one that was merged by rebase. `(?in)`: in any case, and `^`
+  # and `$` are those of a line.
+  defp names(_source, nil), do: true
+
+  defp names(source, pr) do
+    line = "^- ##{pr}( |$)"
+
+    pattern =
+      case GitHub.repo(source.identifier) do
+        {owner, name} ->
+          link = "https?://(www\\.)?github\\.com/#{Regex.escape("#{owner}/#{name}")}/pull/#{pr}"
+          "(?in)(#{line}|#{link}([^0-9]|$))"
+
+        nil ->
+          "(?in)#{line}"
+      end
+
+    dynamic([c], fragment("? ~ ?", c.content, ^pattern))
+  end
+
+  defp release(metadata) do
+    %{
+      id: metadata["path"],
+      release: metadata["release"],
+      url: metadata["url"],
+      published_at: metadata["published_at"],
+      author: metadata["author"],
+      prerelease: metadata["prerelease"] == true
+    }
+  end
 
   @type resync_summary :: %{
           enqueued: non_neg_integer(),

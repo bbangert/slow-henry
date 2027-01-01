@@ -1,6 +1,6 @@
 defmodule RetrievalNode.MCP.Server do
   @moduledoc """
-  The MCP server for Retrieval Node — exposes the six retrieval tools over the
+  The MCP server for Retrieval Node — exposes the seven retrieval tools over the
   `streamable_http` transport (mounted at `/mcp`, see `RetrievalNodeWeb.MCPPlug`).
 
   Tools call only the `Search`/`Ingest`/`Graph` contexts (and `Ingest.GitMirror`
@@ -20,6 +20,7 @@ defmodule RetrievalNode.MCP.Server do
   component(RetrievalNode.MCP.Tools.GetFile)
   component(RetrievalNode.MCP.Tools.GetDocument)
   component(RetrievalNode.MCP.Tools.ListRepos)
+  component(RetrievalNode.MCP.Tools.ListReleases)
   component(RetrievalNode.MCP.Tools.RelatedCode)
 
   @impl true
