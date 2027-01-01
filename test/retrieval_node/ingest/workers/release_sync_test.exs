@@ -652,7 +652,9 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     # A clone has packs, a fetch single files.
     fetch!(ctx.src)
     middle = commit!(ctx.src, ["Middle"])
-    commit = commit!(ctx.src, ["End"], "v1")
+    commit!(ctx.src, ["Next"])
+    key = "AKIA1234567890ABCDEF"
+    commit = commit!(ctx.src, ["End #{key}"], "v1")
     fetch!(ctx.src)
     serve([release(1, "v1", commit)])
     assert :ok = sync(ctx.source)
@@ -660,7 +662,13 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
 
     remove_object!(middle)
     serve([release(1, "v1", commit, %{"updatedAt" => "2026-03-01T00:00:00Z"})])
-    assert {:error, {:git, _, _}} = sync(ctx.source)
+    # git prints the messages it has before it fails. The error is logged and kept.
+    log =
+      capture_log(fn ->
+        assert {:error, {:git, _, "git log failed (output withheld)"}} = sync(ctx.source)
+      end)
+
+    assert log =~ "git log failed" and not (log =~ key)
     assert staged(ctx.source) == []
   end
 

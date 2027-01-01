@@ -618,12 +618,12 @@ defmodule RetrievalNode.Ingest.GitMirror do
     do:
       Application.get_env(:retrieval_node, :git_network_timeout_ms, @default_git_network_timeout)
 
-  # `max_bytes` bounds the output, which is held in memory. Any number is less than
-  # `:infinity`.
   # For a walk through the history of a big repository, which a sync job makes for many
   # releases: if each took longer, the job would be killed before it saved any.
   defp history_timeout, do: min(network_timeout(), :timer.minutes(1))
 
+  # `max_bytes` bounds the output, which is held in memory. Any number is less than
+  # `:infinity`.
   defp git(args, ok_codes \\ [0], timeout \\ default_timeout(), max_bytes \\ :infinity) do
     with {:ok, git} <- find_git(), do: run_git(git, args, ok_codes, timeout, max_bytes)
   end
@@ -761,12 +761,21 @@ defmodule RetrievalNode.Ingest.GitMirror do
         {:error, :output_too_large}
 
       {:ok, {out, code}} ->
-        if code in ok_codes, do: {:ok, out}, else: {:error, {:git, code, String.trim(out)}}
+        if code in ok_codes, do: {:ok, out}, else: {:error, {:git, code, message(args, out)}}
 
       {:error, _} = error ->
         error
     end
   end
+
+  # What a failed command says, which callers log and Oban keeps. One that reads the
+  # mirror may have printed files, commit messages or names before it failed, secrets
+  # included, so only its name is told. One that contacts the remote prints none of it.
+  defp message({:remote, _args, _credential}, out), do: String.trim(out)
+  defp message(["--git-dir", _path, command | _], _out), do: withheld(command)
+  defp message([command | _], _out), do: withheld(command)
+
+  defp withheld(command), do: "git #{command} failed (output withheld)"
 
   # `grep`'s streaming counterpart to `run_git/5`. Same task wrapper, but the
   # task body reads the Port itself (via grep_receive/6) instead of buffering to
@@ -909,7 +918,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
         if status in @grep_ok_codes do
           {:ok, complete_records(chunks), false}
         else
-          {:error, {:git, status, chunks |> raw_output() |> String.trim()}}
+          {:error, {:git, status, withheld("grep")}}
         end
 
       {:DOWN, ^mref, :process, _, _} ->
