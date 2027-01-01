@@ -95,6 +95,7 @@ ENV LANG=en_US.UTF-8 \
   PHX_SERVER=true \
   PHX_HOST=localhost \
   PORT=4000 \
+  DATA_DIR=/data \
   GIT_MIRROR_ROOT=/data/git-mirrors \
   BUMBLEBEE_CACHE_DIR=/data/bumblebee \
   SOURCES_FILE=/config/sources.toml

@@ -17,6 +17,8 @@ defmodule RetrievalNode.Application do
         # configured to use this pool by name rather than starting its own
         # default instance per request).
         {Finch, name: RetrievalNode.Finch},
+        # The only writer of secrets.toml.
+        RetrievalNode.Secrets,
         # Owns the Drive source's cached Google access token.
         RetrievalNode.Google.OAuth,
         # Runs tree-sitter parses (see Chunking.TreeSitterImpl) isolated from

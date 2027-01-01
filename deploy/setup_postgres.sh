@@ -110,7 +110,10 @@ run_as_postgres -d "$db_name" -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_stateme
 # migration history says is present.
 log "NOTE: 'CREATE EXTENSION vector' is applied by ecto migrations, not this script."
 
-# --- git-mirrors directory -------------------------------------------------------
+# --- data directory (DATA_DIR) and git-mirrors ------------------------------------
+data_dir="${DATA_DIR:-/var/lib/retrieval_node}"
+log "creating $data_dir (owned by $service_user:$service_group)"
+install -d -o "$service_user" -g "$service_group" -m 0750 "$data_dir"
 log "creating $git_mirror_root (owned by $service_user:$service_group)"
 install -d -o "$service_user" -g "$service_group" -m 0750 "$git_mirror_root"
 

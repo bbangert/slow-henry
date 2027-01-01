@@ -6,7 +6,9 @@ set -eu
 
 release_root="$(cd "$(dirname "$0")/.." && pwd)"
 bin="$release_root/bin/retrieval_node"
-data_dir="${DATA_DIR:-/data}"
+# Exported: the app keeps its own files (secrets.toml) there too.
+export DATA_DIR="${DATA_DIR:-/data}"
+data_dir="$DATA_DIR"
 secret_file="$data_dir/secret_key_base"
 sources_file="${SOURCES_FILE:-/config/sources.toml}"
 

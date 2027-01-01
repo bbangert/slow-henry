@@ -43,6 +43,9 @@ retrieval_node-*.tar
 # Local secrets (DB connection, tokens). Template: .env.example
 /.env
 
+# The app's own data in dev (secrets.toml)
+/data/
+
 # LiveView UI build output (mix assets.build / assets.deploy)
 /priv/static/assets/
 /priv/static/cache_manifest.json

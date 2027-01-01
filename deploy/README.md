@@ -19,7 +19,7 @@ sudo RETRIEVAL_NODE_DB_PASSWORD='...' deploy/setup_postgres.sh
 
 This adds the PGDG apt repo, installs `postgresql-18` + the `pgvector`
 package, creates the `retrieval_node` system user, the app database/role,
-`/var/lib/retrieval_node/git-mirrors` (owned by that user), and installs the
+`/var/lib/retrieval_node` and its `git-mirrors` (owned by that user), and installs the
 nightly backup script to `/usr/local/bin/retrieval_node-backup.sh`.
 
 `CREATE EXTENSION vector` is **not** run by this script — it's applied by
@@ -54,6 +54,10 @@ PHX_SERVER=true
 # XDG_CACHE_HOME=/some/persistent/path
 # Only needed if git mirrors live somewhere other than the default:
 # GIT_MIRROR_ROOT=/var/lib/retrieval_node/git-mirrors
+# Only needed to keep the app's own files (secrets.toml) elsewhere: a directory
+# the service user can write to, not under /home, /usr or /etc. Pass the same
+# DATA_DIR to setup_postgres.sh:
+# DATA_DIR=/var/lib/retrieval_node
 ```
 
 `POOL_SIZE` and `ECTO_IPV6` are also read from this file if you need to
@@ -126,6 +130,11 @@ sudo scripts/deploy.sh _build/prod/retrieval_node-0.1.0.tar.gz
 - `/opt/retrieval_node/releases/<timestamp>/` — extracted release tarballs.
 - `/opt/retrieval_node/current` — symlink to the active release, flipped by
   `scripts/deploy.sh`.
+- `/var/lib/retrieval_node/` (`DATA_DIR`): the app's own data. `secrets.toml`
+  here holds the credentials it was given while running, readable only by the
+  service user. It is not encrypted, so mind where backups of it go. Hosts set up
+  before the script created this directory have it owned by root: run
+  `sudo chown retrieval_node:retrieval_node /var/lib/retrieval_node` once.
 - `/var/lib/retrieval_node/git-mirrors/` — bare git mirrors
   (`lib/retrieval_node/ingest/git_mirror.ex`), owned by the `retrieval_node`
   service user, created by `deploy/setup_postgres.sh`.
@@ -219,6 +228,7 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `DATABASE_URL` | (required) | Or `PGHOST` + `PGDATABASE` (with `PGUSER`, `PGPASSWORD`, `PGPORT`), which take the password as-is; in the URL, percent-encode any `/`, `@`, `:` or `#` in it. |
 | `SECRET_KEY_BASE` | generated | Generated on first boot and kept in `/data/secret_key_base`. |
 | `PHX_HOST` | `localhost` | Host name clients use to reach the server. |
+| `DATA_DIR` | `/data` | What the app writes itself: the generated secret and `secrets.toml`. |
 | `PORT` | `4000` | HTTP port inside the container. |
 | `SOURCES_FILE` | `/config/sources.toml` | Applied on every start; skipped if absent. |
 | `SKIP_MIGRATIONS` | unset | `true` or `1` to not migrate on start. |
@@ -239,6 +249,12 @@ Declare them in `sources.toml` next to the git repos (see
 `sources.example.toml`) and set the variables above. An entry whose credentials
 are missing does not stop the boot: its syncs are cancelled with a warning that
 names the variables.
+
+`JIRA_API_TOKEN` can be a token with scopes (`read:jira-work` is the one syncs
+need). Atlassian accepts those only on its gateway, so set `JIRA_BASE_URL` to
+`https://api.atlassian.com/ex/jira/CLOUD_ID` (the id is in
+`https://you.atlassian.net/_edge/tenant_info`). Issues then carry no link to your
+site.
 
 A Jira source indexes the project's issues in the Done status category, as
 markdown with their type, status and resolution. `assignee`, `reporter` and
@@ -350,8 +366,9 @@ The app has no consent screen, so do this once on your own machine.
 
 ### Volumes
 
-- `/data`: mirrors, models and the generated secret. A bind mount here must be
-  writable by uid 10001.
+- `/data`: mirrors, models, the generated secret and `secrets.toml`, the
+  credentials stored by the app (mode 0600, not encrypted). A bind mount here
+  must be writable by uid 10001.
 - `/config/sources.toml`: the source list, read-only.
 
 Postgres holds the index and is backed up separately.
