@@ -461,7 +461,9 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
   end
 
   describe "another Google account" do
-    setup do
+    setup :restore_google
+
+    defp restore_google(_context) do
       google = Application.get_env(:retrieval_node, :google, [])
       options = Application.fetch_env!(:retrieval_node, :google_req_options)
 
@@ -812,6 +814,32 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
 
       assert_received {:drive, "/v2/labels", %{"view" => "LABEL_VIEW_FULL"}}
       assert_received {:drive, "/v2/labels", %{"pageToken" => "1"}}
+    end
+
+    test "were another account's when it was replaced meanwhile: judged anew", ctx do
+      restore_google(ctx)
+
+      for {args, old} <- [{%{}, "old-1"}, {%{"rechunk" => true}, "old-2"}] do
+        source = filter!(source!(%{}), [Map.put(@classified, "unlabeled", false)])
+        connect("one #{old}")
+        files = [labelled("a", %{"cls" => ["pub"]})]
+
+        # Answers with the label ids of "one", after which "two" is connected.
+        drive(files,
+          labels: [[label(old, "Classification", [{"p", "Public"}, {"i", "Internal"}])]],
+          fail: fn conn ->
+            if conn.request_path == "/v2/labels", do: connect("two #{old}")
+            nil
+          end
+        )
+
+        assert {{:snooze, 1}, args} = run(source, args)
+        assert staged(source, "raw") == []
+
+        drive(files, labels: labels())
+        assert {:ok, _} = run(source, args)
+        assert staged(source, "raw") == ["drive:a"]
+      end
     end
 
     test "without any, no labels are asked for" do

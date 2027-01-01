@@ -114,8 +114,8 @@ defmodule RetrievalNode.Google.OAuth do
   def invalidate(server \\ __MODULE__), do: GenServer.cast(server, :invalidate)
 
   @doc """
-  Why the last attempt to refresh the access token failed, nil if it didn't (or
-  there was none since the start). Doesn't ask Google.
+  Why the last attempt to refresh the access token of the connected account failed,
+  nil if it didn't (or there was none since the start). Doesn't ask Google.
   """
   @spec last_error(GenServer.server()) :: reason() | nil
   def last_error(server \\ __MODULE__), do: GenServer.call(server, :last_error, @call_timeout)
@@ -167,12 +167,16 @@ defmodule RetrievalNode.Google.OAuth do
           {:reply, {:ok, token}, state}
 
         {:error, reason} = error ->
-          {:reply, error, %{state | token: nil, error: reason}}
+          {:reply, error, %{state | token: nil, account: account, error: reason}}
       end
     end
   end
 
-  def handle_call(:last_error, _from, state), do: {:reply, state.error, state}
+  # Not that of an account used before.
+  def handle_call(:last_error, _from, state) do
+    error = if state.account == account(config(state.opts)), do: state.error
+    {:reply, error, state}
+  end
 
   def handle_call({:start_consent, redirect_uri, browser}, _from, state) do
     case client(config(state.opts)) do

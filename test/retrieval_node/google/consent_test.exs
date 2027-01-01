@@ -211,6 +211,17 @@ defmodule RetrievalNode.Google.ConsentTest do
     assert finish(server, asked) == {:error, :invalid_state}
   end
 
+  test "a refusal is of the account it was about", %{server: server} do
+    stub(400, %{"error" => "invalid_grant"})
+    :ok = Secrets.put(%{"google_refresh_token" => "first"})
+    {:error, refusal} = OAuth.access_token(server)
+    assert OAuth.last_error(server) == refusal
+
+    # Not connected through the server: the file can be replaced by hand.
+    :ok = Secrets.put(%{"google_refresh_token" => "second"})
+    assert OAuth.last_error(server) == nil
+  end
+
   test "an unusable secrets file is its own error", %{server: server} do
     File.mkdir_p!(Path.dirname(Secrets.path()))
     File.write!(Secrets.path(), "rtok")

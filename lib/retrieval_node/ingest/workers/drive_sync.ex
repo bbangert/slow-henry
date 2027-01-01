@@ -114,17 +114,18 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
         {:cancel, :no_scope}
 
       true ->
-        judge_and_sync(source, scope, job, deadline)
+        # Before the first request: one connected from here on counts as a change.
+        judge_and_sync(source, scope, job, deadline, Drive.account())
     end
   end
 
   # Nothing is exported, for a re-chunk either, before the filters are resolved.
-  defp judge_and_sync(source, scope, job, deadline) do
+  defp judge_and_sync(source, scope, job, deadline, account) do
     case resolve_labels(scope) do
       {:ok, scope} ->
         if job.args["rechunk"],
-          do: rechunk_and_sync(source, scope, job, deadline),
-          else: sync(source, scope, job, deadline)
+          do: rechunk_and_sync(source, scope, job, deadline, account),
+          else: sync(source, scope, job, deadline, account)
 
       stop ->
         SourceOwner.notify(source.id)
@@ -141,14 +142,14 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   defp run_ms, do: Application.get_env(:retrieval_node, :drive, [])[:run_ms] || @run_ms
 
-  defp rechunk_and_sync(source, scope, job, deadline) do
+  defp rechunk_and_sync(source, scope, job, deadline, account) do
     {outcome, from} = restage(source, scope, Map.get(job.args, "rechunk_from", ""), deadline)
     job = Rechunk.checkpoint(job, from)
 
     cond do
       outcome != :ok -> outcome
       from -> {:snooze, 1}
-      true -> sync(source, scope, job, deadline)
+      true -> sync(source, scope, job, deadline, account)
     end
   end
 
@@ -249,8 +250,9 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   # `run` is what a run works on; each step returns {outcome, run}, and an
   # outcome other than :ok ends the run. `:more` means time is up.
-  defp sync(source, scope, job, deadline) do
+  defp sync(source, scope, job, deadline, account) do
     run = %{
+      account: account,
       source: source,
       scope: scope,
       job: job,
@@ -309,9 +311,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   # A cursor that doesn't say whose it is counts as another account's: the pass costs
   # little, and a wrong guess would leave Docs out.
-  defp for_account(%{state: %{cursor: cursor}} = run) do
-    account = Drive.account()
-
+  defp for_account(%{account: account, state: %{cursor: cursor}} = run) do
     if account == nil or cursor["account"] == account do
       run
     else
@@ -328,8 +328,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   # Every request uses the account connected just then, so one that was connected
   # during the run answered a part of it. The next run starts over at once. A run that
   # failed is tried again anyway.
-  defp account_changed?(%{state: %{cursor: cursor}}),
-    do: Drive.account() not in [nil, cursor["account"]]
+  defp account_changed?(run), do: Drive.account() not in [nil, run.account]
 
   defp seed_cursor(%{state: %{cursor: %{"start_page_token" => token}}} = run)
        when is_binary(token),
