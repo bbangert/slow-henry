@@ -47,6 +47,7 @@ services:
       # JIRA_API_TOKEN: ${JIRA_API_TOKEN}
       # GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
       # GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
+      # Instead of connecting an account on the settings page:
       # GOOGLE_REFRESH_TOKEN: ${GOOGLE_REFRESH_TOKEN}
       # Private GitHub repositories (see README.md, "Private repositories"):
       # GITHUB_TOKEN: ${GITHUB_TOKEN}

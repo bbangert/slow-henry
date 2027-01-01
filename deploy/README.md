@@ -235,7 +235,7 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `EMBEDDING_ENDPOINT` | unset | External llama-server for embeddings. |
 | `SETTINGS_WRITABLE` | unset (read-only) | `true` to allow changes on the [settings page](#settings-page), to anyone who can open it. |
 | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira Cloud (`https://you.atlassian.net`), instead of the settings page; all three are needed. |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; see below. |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; the last one can come from the settings page. See [below](#connecting-a-google-account). |
 | `DRIVE_ACCESS_TOKEN` | unset | Static Drive token instead of the three above; expires after about an hour. |
 | `GITHUB_TOKEN` | unset | Token for private GitHub repositories and for pull requests and issues; see [below](#private-repositories). |
 | `POOL_SIZE`, `ECTO_IPV6` | `20`, unset | Database connection settings. |
@@ -258,9 +258,12 @@ Jira, then kept in `/data/secrets.toml` and used from the next sync on, without 
 restart, also once the variable is removed again. Variables in the environment
 win, and can't be changed there.
 
+Google Drive is connected there too, once its OAuth client is set: see
+[below](#connecting-a-google-account).
+
 **There is no login**, so setting it lets anyone who can reach the port replace or
-remove the credentials stored there: Jira sources then index another site, or stop
-syncing. Nobody can read them back. The page is plain HTTP though, so a token typed
+remove the credentials stored there: Jira and Drive sources then index another site
+or account, or stop syncing. Nobody can read them back. The page is plain HTTP though, so a token typed
 there can be seen by whoever can watch the network on the way: connect from the
 same machine, through an SSH tunnel or a TLS proxy, or use the variables. Unless
 only people you trust can reach the port, remove the variable and restart once
@@ -269,7 +272,7 @@ everything is connected.
 ### Jira and Drive
 
 Declare them in `sources.toml` next to the git repos (see
-`sources.example.toml`), and connect Jira on the [settings page](#settings-page)
+`sources.example.toml`), and connect them on the [settings page](#settings-page)
 or set the variables above. An entry whose credentials
 are missing does not stop the boot: its syncs are cancelled with a warning that
 names the variables.
@@ -288,7 +291,9 @@ a large project fills in over several hours. Only issues with a resolution date
 are picked up after the first pass.
 
 Syncs never remove an issue. One that is reopened, moved or deleted in Jira
-keeps what was indexed, names included, even after a field is turned off.
+keeps what was indexed, names included, even after a field is turned off. When
+another Jira site or user is connected, the projects are fetched from the start.
+Its issues replace those of the old site that have the same key; the others stay.
 
 The file deactivates Jira (or Drive) sources it does not list only while it has
 a `[[jira]]` (or `[drive]`) table. Sources registered earlier by `mix rn.seed`
@@ -324,7 +329,7 @@ disabled ones included because Docs keep them. Names match in any case.
 
 Filters need the **Drive Labels API** enabled next to the Drive API, and a
 refresh token granted the `drive.labels.readonly` scope too. A token from before
-doesn't have it: get a new one (below) before adding the first filter. If the
+doesn't have it: [connect again](#connecting-a-google-account) before adding the first filter. If the
 labels can't be read, or a filter names a label or choice that isn't there (it was
 renamed, or the label disabled) or several labels with that title, syncs are cancelled with a warning until that is
 fixed: nothing is added, and **nothing is removed** either.
@@ -357,36 +362,39 @@ To go back to the previous release, remove `[drive]` and declare no `[[drive]]`
 either, which would register a second source. The converted one then syncs as
 before, without a scope, until `[drive]` is back.
 
-#### Getting a Google refresh token
-
-The app has no consent screen, so do this once on your own machine.
+#### Connecting a Google account
 
 1. In the Google Cloud console, enable the Drive API (and the Drive Labels API
    if you use label filters), set up the OAuth consent
    screen and create an OAuth client of type **Desktop app**. Use an *Internal*
    audience, or publish the app: refresh tokens of an external app left in
    *Testing* expire after 7 days.
-2. Open this URL (with your client id) and grant access:
+2. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (and `SETTINGS_WRITABLE=true`,
+   see [Settings page](#settings-page)) and start the server.
+3. On `/settings`, press **Connect** under Google Drive, open Google's page and
+   allow access.
 
-   ```
-   https://accounts.google.com/o/oauth2/v2/auth?client_id=CLIENT_ID&redirect_uri=http://127.0.0.1:8765&response_type=code&scope=https://www.googleapis.com/auth/drive.readonly&access_type=offline&prompt=consent
-   ```
+Google then sends the browser to `http://localhost:<PORT>/google/callback`: it
+accepts only the browser's own machine for a Desktop app. If the browser runs on the
+same machine and has the settings page open at `localhost`, you are done. Otherwise
+that page doesn't load, or says that you are not connected yet: copy its whole address
+from the address bar and paste it in the form on the settings page, within ten
+minutes. Never give that address to anyone: whoever started the sign-in could connect
+your account with it.
+Only the browser you pressed **Connect** in can finish it.
 
-   For label filters, grant both scopes: put
-   `%20https://www.googleapis.com/auth/drive.labels.readonly` after
-   `drive.readonly` in that URL.
+Connecting another account replaces what is indexed: its Docs in scope are added by
+the next sync, and the Docs it can't see are removed.
 
-3. The browser lands on a page that fails to load. Copy the `code` parameter
-   from its address bar and exchange it:
+The refresh token is kept in `/data/secrets.toml`. Access is read-only, to Drive
+and to its labels. **Disconnect** removes the token from the server; to also revoke
+it, remove the app from your
+[Google account's connections](https://myaccount.google.com/connections).
 
-   ```
-   curl https://oauth2.googleapis.com/token \
-     -d client_id=CLIENT_ID -d client_secret=CLIENT_SECRET \
-     -d code=CODE -d redirect_uri=http://127.0.0.1:8765 \
-     -d grant_type=authorization_code
-   ```
-
-4. Set `refresh_token` from the response as `GOOGLE_REFRESH_TOKEN`.
+To do without the settings page, set a refresh token obtained elsewhere for the
+same client as `GOOGLE_REFRESH_TOKEN`. It wins over the stored one. It needs the
+scope `https://www.googleapis.com/auth/drive.readonly`, and for label filters
+`https://www.googleapis.com/auth/drive.labels.readonly`.
 
 ### Volumes
 

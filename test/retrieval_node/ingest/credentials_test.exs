@@ -10,6 +10,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
   alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
+  alias RetrievalNode.Secrets
 
   @google [client_id: "cid", client_secret: "csecret", refresh_token: "rtok"]
   @env_keys [:jira, :drive, :google, :drive_req_options, :google_req_options]
@@ -119,6 +120,48 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
       allow_owner()
 
       assert {:error, {:google_oauth, 400, "invalid_grant"}} = Drive.start_page_token()
+    end
+
+    test "no token for a reason of Google's own is told from Drive refusing a Doc" do
+      answers = [
+        &Req.Test.json(&1, %{"unexpected" => true}),
+        &Req.Test.transport_error(&1, :econnrefused)
+      ]
+
+      for answer <- answers do
+        Req.Test.stub(__MODULE__, answer)
+        allow_owner()
+        OAuth.invalidate()
+        assert {:error, {:google_token, _} = reason} = Drive.start_page_token()
+        assert Drive.unauthorized?(reason)
+        refute Drive.refused?(reason)
+      end
+    end
+
+    test "one stored by the settings page is used without a restart" do
+      Application.put_env(:retrieval_node, :google, Keyword.delete(@google, :refresh_token))
+      Application.put_env(:retrieval_node, :drive, [])
+      on_exit(fn -> File.rm_rf!(Secrets.path()) end)
+      stub_google("tok-1")
+      assert {:error, {:not_configured, ["GOOGLE_REFRESH_TOKEN"]}} = Drive.start_page_token()
+
+      :ok = Secrets.put(%{"google_refresh_token" => "stored"})
+      assert {:ok, "page-1"} = Drive.start_page_token()
+
+      # Replaced by hand: the token of the one before isn't used any longer.
+      account = Drive.account()
+      :ok = Secrets.put(%{"google_refresh_token" => "another"})
+      assert Drive.account() != account
+      assert {:error, {:drive_http, 401, _}} = Drive.start_page_token()
+      assert_received {:drive_request, "tok-2"}
+
+      # Its own error, and one that stops a sync instead of passing over a document,
+      # or using the static token, which may be another account's.
+      File.write!(Secrets.path(), "broken")
+      Application.put_env(:retrieval_node, :drive, access_token: "static")
+      assert Drive.account() == nil
+      assert {:error, {:secrets, :unreadable} = reason} = Drive.start_page_token()
+      assert Drive.unauthorized?(reason)
     end
 
     test "an incomplete client falls back to the static token, which is not retried" do

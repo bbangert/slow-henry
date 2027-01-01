@@ -6,7 +6,7 @@ defmodule RetrievalNode.SecretsCase do
 
   use ExUnit.CaseTemplate
 
-  @env_keys [:data_dir, :jira]
+  @env_keys [:data_dir, :jira, :google]
 
   using do
     quote do
@@ -15,11 +15,11 @@ defmodule RetrievalNode.SecretsCase do
   end
 
   setup %{tmp_dir: dir} do
-    previous = Enum.map(@env_keys, &{&1, Application.fetch_env!(:retrieval_node, &1)})
+    previous = Enum.map(@env_keys, &{&1, Application.get_env(:retrieval_node, &1, [])})
     on_exit(fn -> Application.put_all_env(retrieval_node: previous) end)
 
     data_dir = Path.join(dir, "data")
-    Application.put_all_env(retrieval_node: [data_dir: data_dir, jira: []])
+    Application.put_all_env(retrieval_node: [data_dir: data_dir, jira: [], google: []])
     {:ok, data_dir: data_dir}
   end
 end

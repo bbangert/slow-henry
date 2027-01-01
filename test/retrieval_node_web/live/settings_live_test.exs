@@ -7,6 +7,7 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
   import Phoenix.LiveViewTest
 
   alias RetrievalNode.{Embedding, Repo, Secrets}
+  alias RetrievalNode.Google.OAuth
   alias RetrievalNode.Jira.Credentials
   alias RetrievalNode.Retrieval.{Chunk, Source}
 
@@ -17,6 +18,23 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
   setup do
     put_env(:settings_writable, true)
     put_env(:jira_req_options, plug: {Req.Test, __MODULE__})
+    put_env(:google_req_options, plug: {Req.Test, RetrievalNode.Google.OAuth})
+    stub_google(200, %{"access_token" => "a-t0ken", "expires_in" => 3600})
+    on_exit(fn -> OAuth.invalidate() end)
+  end
+
+  # Answers the token endpoint, which the token's owner calls.
+  defp stub_google(status, body) do
+    test = self()
+    OAuth.invalidate()
+
+    Req.Test.stub(OAuth, fn conn ->
+      {:ok, form, conn} = Plug.Conn.read_body(conn)
+      send(test, {:google, URI.decode_query(form)})
+      conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
+    end)
+
+    Req.Test.allow(OAuth, self(), Process.whereis(OAuth))
   end
 
   defp put_env(key, value) do
@@ -275,6 +293,191 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
     end
   end
 
+  describe "Google Drive" do
+    @client [client_id: "cid", client_secret: "g-s3cret"]
+    @granted %{"access_token" => "a-t0ken", "expires_in" => 3600, "refresh_token" => "r-t0ken"}
+
+    setup do
+      put_env(:google, @client)
+      put_env(:drive, [])
+    end
+
+    defp start_google(view) do
+      view |> element("#connect-google") |> render_click()
+      render_async(view)
+      [url] = view |> element("#google-consent-link") |> render() |> attribute("href")
+      URI.decode_query(URI.parse(url).query)
+    end
+
+    defp attribute(html, name),
+      do: html |> LazyHTML.from_fragment() |> LazyHTML.attribute(name)
+
+    defp paste(view, address) do
+      view |> form("#google-form", %{"google_code" => address}) |> render_submit()
+      render_async(view)
+    end
+
+    test "is connected with the address pasted from the browser", %{conn: conn} do
+      stub_google(200, @granted)
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      assert status(view, "google") == "not connected"
+
+      asked = start_google(view)
+      query = URI.encode_query(%{"state" => asked["state"], "code" => "c0de"})
+      html = paste(view, " #{asked["redirect_uri"]}?#{query}&scope=x ")
+
+      assert html =~ "Connected to Google Drive."
+      assert status(view, "google") == "connected"
+      refute has_element?(view, "#google-consent")
+      assert_received {:google, %{"code" => "c0de"}}
+      assert OAuth.status() == {:ok, :secrets}
+
+      {:ok, _view, reloaded} = live(conn, ~p"/settings")
+      state = inspect(:sys.get_state(view.pid), limit: :infinity, printable_limit: :infinity)
+
+      for secret <- ~w(g-s3cret a-t0ken r-t0ken c0de), shown <- [html, reloaded, state] do
+        refute shown =~ secret
+      end
+
+      view |> element("#disconnect-google") |> render_click()
+      render_async(view)
+      assert status(view, "google") == "not connected"
+      assert {:error, {:not_configured, _}} = OAuth.status()
+    end
+
+    test "another address is an error, and can be corrected", %{conn: conn} do
+      stub_google(200, @granted)
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      asked = start_google(view)
+
+      for address <- ["c0de", "http://localhost/?a=%zz", "http://[", "?state[a]"] do
+        paste(view, address)
+        assert has_element?(view, "#google-error"), address
+      end
+
+      refute_received {:google, _}
+      assert asked["state"]
+    end
+
+    test "a wrong state is refused", %{conn: conn} do
+      stub_google(200, @granted)
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      start_google(view)
+
+      paste(view, "http://localhost/google/callback?state=guess&code=c0de")
+      assert has_element?(view, "#google-error", "Start again")
+      refute_received {:google, _}
+      assert {:error, _} = OAuth.status()
+    end
+
+    test "a token that Google no longer accepts is reported, without asking", %{conn: conn} do
+      stub_google(400, %{"error" => "invalid_grant"})
+
+      for {advice, connect} <- [
+            {"connect again", fn -> Secrets.put(%{"google_refresh_token" => "r-t0ken"}) end},
+            {"replace the variables",
+             fn -> put_env(:google, @client ++ [refresh_token: "env"]) end}
+          ] do
+        connect.()
+        {:error, _} = OAuth.access_token()
+        assert_received {:google, _}
+
+        {:ok, view, _html} = live(conn, ~p"/settings")
+        render_async(view)
+        assert status(view, "google") == "not working"
+        assert has_element?(view, "#google-refused", "expired or revoked")
+        assert has_element?(view, "#google-refused", advice)
+        refute_received {:google, _}
+      end
+
+      stub_google(200, @granted)
+      {:ok, _} = OAuth.access_token()
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      render_async(view)
+      assert status(view, "google") == "connected by the environment"
+    end
+
+    test "an address pasted in another browser than the one that started it is refused" do
+      {:ok, view, _html} = live(build_conn(), ~p"/settings")
+      asked = start_google(view)
+      address = "http://localhost/?" <> URI.encode_query(%{state: asked["state"], code: "c0de"})
+
+      {:ok, other, _html} = live(build_conn(), ~p"/settings")
+      render_hook(other, "finish_google", %{"google_code" => address})
+      render_async(other)
+      assert has_element?(other, "#google-error", "another browser")
+      refute_received {:google, _}
+
+      stub_google(200, @granted)
+      assert paste(view, address) =~ "Connected to Google Drive."
+    end
+
+    test "nothing else happens while Google is asked", %{conn: conn} do
+      test = self()
+
+      Req.Test.stub(OAuth, fn conn ->
+        send(test, {:asked, self()})
+        receive do: (:answer -> Req.Test.json(conn, @granted))
+      end)
+
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      asked = start_google(view)
+      address = "http://localhost/?" <> URI.encode_query(%{state: asked["state"], code: "c"})
+      view |> form("#google-form", %{"google_code" => address}) |> render_submit()
+      assert_receive {:asked, owner}
+
+      # Any button would do nothing.
+      assert has_element?(view, "main button[disabled]")
+      refute has_element?(view, "main button:not([disabled])")
+      for event <- ~w(connect_google disconnect_google), do: render_hook(view, event, %{})
+
+      send(owner, :answer)
+      assert render_async(view) =~ "Connected to Google Drive."
+      assert OAuth.status() == {:ok, :secrets}
+    end
+
+    test "an unusable secrets file and a static token are told apart", %{conn: conn} do
+      File.mkdir_p!(Path.dirname(Secrets.path()))
+      File.write!(Secrets.path(), "r-t0ken")
+      {:ok, view, html} = live(conn, ~p"/settings")
+      assert status(view, "google") == "unusable"
+      assert has_element?(view, "#google", "secrets.toml")
+      refute has_element?(view, "#connect-google")
+      refute html =~ "r-t0ken"
+
+      put_env(:drive, access_token: "static")
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      assert status(view, "google") == "unusable"
+
+      File.rm!(Secrets.path())
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      assert status(view, "google") == "static token"
+    end
+
+    test "the address can't end up in the log", %{conn: conn} do
+      # What a form event is, as the crash report of a LiveView shows it.
+      address = %{"google_code" => "http://localhost/?state=a&code=c0de"}
+      value = URI.encode_query(address)
+      payload = %{"event" => "finish_google", "value" => value}
+      refute inspect(%Phoenix.Socket.Message{event: "event", payload: payload}) =~ "c0de"
+
+      Logger.configure(level: :debug)
+      on_exit(fn -> Logger.configure(level: :warning) end)
+
+      log =
+        capture_log(fn ->
+          {:ok, view, _html} = live(conn, ~p"/settings")
+          start_google(view)
+          paste(view, "http://localhost/google/callback?state=guess&code=c0de")
+          get(conn, ~p"/google/callback?state=guess&code=c0de")
+        end)
+
+      assert log =~ "finish_google"
+      assert log =~ "/google/callback"
+      refute log =~ "c0de"
+    end
+  end
+
   test "read-only by default: no controls, and no event gets through", %{conn: conn} do
     store!()
     stub_jira(200, %{"displayName" => "x"})
@@ -306,7 +509,8 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
     {:ok, view, _html} = live(conn, ~p"/settings")
 
     assert status(view, "google") == "not connected"
-    assert has_element?(view, "#google", "GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN")
+    assert has_element?(view, "#google", "environment: GOOGLE_CLIENT_SECRET.")
+    refute has_element?(view, "#connect-google")
     assert status(view, "github") == "public repositories only"
 
     put_env(:google, client_id: "cid", client_secret: "g-s3cret", refresh_token: "g-t0ken")
@@ -314,6 +518,8 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
     {:ok, view, html} = live(conn, ~p"/settings")
 
     assert status(view, "google") == "connected by the environment"
+    refute has_element?(view, "#connect-google")
+    refute has_element?(view, "#disconnect-google")
     assert status(view, "github") == "token set"
     for secret <- ~w(g-s3cret g-t0ken gh-t0ken), do: refute(html =~ secret)
   end

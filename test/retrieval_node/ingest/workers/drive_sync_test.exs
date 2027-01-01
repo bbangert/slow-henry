@@ -5,6 +5,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
 
   import ExUnit.CaptureLog
 
+  alias RetrievalNode.Google.OAuth
   alias RetrievalNode.Ingest.{DrivePolicy, FileIngest, PendingChunks, SourceOwner}
   alias RetrievalNode.Ingest.Workers.DriveSync
   alias RetrievalNode.Repo
@@ -153,13 +154,14 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     do: source |> Source.update_changeset(%{config: config}) |> Repo.update!()
 
   # A source whose full pass is done: only the feed is read.
-  defp passed!(source, due_in_s \\ 3600) do
+  defp passed!(source, due_in_s \\ 3600, account \\ "static") do
     Repo.insert!(%SyncState{
       source_id: source.id,
       cursor: %{
         "start_page_token" => "t0",
         "full_pass_due" => DateTime.utc_now() |> DateTime.add(due_in_s) |> DateTime.to_iso8601(),
-        "scope" => DrivePolicy.scope(source.config)
+        "scope" => DrivePolicy.scope(source.config),
+        "account" => account
       }
     })
   end
@@ -188,6 +190,11 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
   end
 
   defp cursor(source), do: Repo.get_by!(SyncState, source_id: source.id).cursor
+
+  defp move_cursor!(state, token) do
+    cursor = Map.put(state.cursor, "start_page_token", token)
+    state |> Ecto.Changeset.change(cursor: cursor) |> Repo.update!()
+  end
 
   # Hours until the next full pass.
   defp due_in(source) do
@@ -453,6 +460,125 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     end
   end
 
+  describe "another Google account" do
+    setup :restore_google
+
+    defp restore_google(_context) do
+      google = Application.get_env(:retrieval_node, :google, [])
+      options = Application.fetch_env!(:retrieval_node, :google_req_options)
+
+      on_exit(fn ->
+        Application.put_env(:retrieval_node, :google, google)
+        Application.put_env(:retrieval_node, :google_req_options, options)
+      end)
+    end
+
+    # The account is told by its refresh token. Nothing asks for an access token
+    # here but the sync, which is given one.
+    defp connect(refresh_token) do
+      Application.put_env(:retrieval_node, :google,
+        client_id: "cid",
+        client_secret: "csecret",
+        refresh_token: refresh_token
+      )
+
+      Application.put_env(:retrieval_node, :google_req_options,
+        plug: {Req.Test, __MODULE__.Token}
+      )
+
+      Req.Test.stub(__MODULE__.Token, fn conn ->
+        Req.Test.json(conn, %{"access_token" => "tok", "expires_in" => 3600})
+      end)
+
+      Req.Test.allow(__MODULE__.Token, self(), GenServer.whereis(OAuth))
+      OAuth.invalidate()
+      on_exit(&OAuth.invalidate/0)
+    end
+
+    test "starts over: a new cursor, its Docs, and none that it can't see", ctx do
+      %{source: source} = ctx
+      connect("one")
+      drive([doc("a")])
+      assert {:ok, _} = run(source)
+      account = cursor(source)["account"]
+      refute account =~ "one"
+
+      indexed!(source, "a")
+      Repo.delete_all(PendingChunk)
+      source |> then(&Repo.get_by!(SyncState, source_id: &1.id)) |> move_cursor!("t9")
+      connect("two")
+      drive([doc("b")])
+      assert {:ok, _} = run(source)
+      assert staged(source, "raw") == ["drive:b"]
+      assert staged(source, "deleted") == ["drive:a"]
+      assert %{"start_page_token" => "t0", "account" => other} = cursor(source)
+      assert other != account
+    end
+
+    test "doesn't go on with the pass left halfway", %{source: source} do
+      connect("one")
+      run_ms(0)
+      files = for n <- 1..3, do: doc("d#{n}")
+      drive(files, page: 1)
+      assert {{:snooze, 1}, %{"pass" => %{}} = args} = run(source)
+
+      # Not even if the run that finds out fails.
+      connect("two")
+      drive(files, fail: fn _conn -> {500, "no"} end)
+      assert {{:error, _}, after_switch} = run(source, args)
+      refute after_switch["pass"]
+
+      drive([doc("b")])
+      run_until_done(source, after_switch)
+      assert "drive:b" in staged(source, "raw")
+    end
+
+    test "connected during a listing: the next run starts over at once", ctx do
+      %{source: source} = ctx
+      connect("one")
+      indexed!(source, "a")
+      test = self()
+
+      # The Docs of "one" are met before "two", who can't see them, is connected.
+      drive([doc("a")],
+        fail: fn conn ->
+          if conn.request_path == "/drive/v3/changes" and is_nil(Process.get(:switched)) do
+            Process.put(:switched, true)
+            assert self() == test
+            connect("two")
+          end
+
+          nil
+        end
+      )
+
+      assert {{:snooze, 1}, args} = run(source)
+      assert staged(source, "deleted") == []
+
+      drive([doc("b")])
+      assert {:ok, _} = run(source, args)
+      assert staged(source, "deleted") == ["drive:a"]
+      assert "drive:b" in staged(source, "raw")
+    end
+
+    test "may have made a cursor that doesn't say whose it is", %{source: source} do
+      passed!(source, 3600, nil)
+      drive([doc("a")])
+      assert {:ok, _} = run(source)
+      assert staged(source, "raw") == ["drive:a"]
+      assert cursor(source)["account"] == "static"
+    end
+
+    test "the same one goes on", %{source: source} do
+      connect("one")
+      drive([])
+      assert {:ok, _} = run(source)
+      drive([doc("a")])
+      assert {:ok, _} = run(source)
+      assert staged(source, "raw") == []
+    end
+  end
+
   describe "checking what is held" do
     test "covers every Doc, in batches", %{source: source} do
       ids = for n <- 101..220, do: "d#{n}"
@@ -688,6 +814,32 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
 
       assert_received {:drive, "/v2/labels", %{"view" => "LABEL_VIEW_FULL"}}
       assert_received {:drive, "/v2/labels", %{"pageToken" => "1"}}
+    end
+
+    test "were another account's when it was replaced meanwhile: judged anew", ctx do
+      restore_google(ctx)
+
+      for {args, old} <- [{%{}, "old-1"}, {%{"rechunk" => true}, "old-2"}] do
+        source = filter!(source!(%{}), [Map.put(@classified, "unlabeled", false)])
+        connect("one #{old}")
+        files = [labelled("a", %{"cls" => ["pub"]})]
+
+        # Answers with the label ids of "one", after which "two" is connected.
+        drive(files,
+          labels: [[label(old, "Classification", [{"p", "Public"}, {"i", "Internal"}])]],
+          fail: fn conn ->
+            if conn.request_path == "/v2/labels", do: connect("two #{old}")
+            nil
+          end
+        )
+
+        assert {{:snooze, 1}, args} = run(source, args)
+        assert staged(source, "raw") == []
+
+        drive(files, labels: labels())
+        assert {:ok, _} = run(source, args)
+        assert staged(source, "raw") == ["drive:a"]
+      end
     end
 
     test "without any, no labels are asked for" do

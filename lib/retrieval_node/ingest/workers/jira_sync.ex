@@ -33,6 +33,10 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
     * `fields` — the optional fields (`Ingest.Jira.optional_fields/0`) the
       stored issues were rendered with. When the source's differ, every issue
       is fetched again.
+    * `account` — a hash of the site and the user all of this was read with. When
+      another one is connected, every issue is fetched. A source is one project of
+      the connected site, so an issue replaces the one that had its key on the old
+      site. The other ones of the old site stay.
 
   `args["rechunk"]` (`Ingest.Rechunk`) first fetches every issue the source
   already holds again and stages it with `force: true`, one batch of keys per run
@@ -65,6 +69,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   alias RetrievalNode.Chunking
   alias RetrievalNode.Ingest
   alias RetrievalNode.Ingest.{Jira, PendingChunks, Rechunk, SourceOwner}
+  alias RetrievalNode.Jira.Credentials
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
@@ -143,8 +148,17 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
   defp sync(%Source{id: source_id} = source) do
     state = get_or_create_sync_state(source_id)
+
+    case Credentials.get() do
+      {:ok, credentials} -> sync(source, state, credentials)
+      {:error, {:not_configured, vars}} -> not_configured(source, vars)
+      error -> error
+    end
+  end
+
+  defp sync(source, state, credentials) do
     fields = Jira.enabled_fields(source.config)
-    cursor = cursor_for(state.cursor || %{}, fields)
+    cursor = cursor_for(state.cursor || %{}, fields, account(credentials))
 
     {since, page_token} =
       case cursor do
@@ -152,18 +166,39 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
         _ -> {cursor["resolutiondate_watermark"], nil}
       end
 
-    run = %{state: state, cursor: cursor, fields: fields, since: since, page_token: page_token}
+    run = %{
+      # For the whole run, as the cursor belongs to them.
+      credentials: credentials,
+      state: state,
+      cursor: cursor,
+      fields: fields,
+      since: since,
+      page_token: page_token
+    }
+
     pull(source, run, 1)
   end
 
   # Turning optional fields on or off changes every issue's text: start over.
   # The old watermark goes too, so an interrupted pass resumes inside the new one.
-  defp cursor_for(cursor, fields) do
-    if Map.get(cursor, "fields", []) == fields, do: cursor, else: %{"fields" => fields}
+  # So it does for another site, or a user who may see other issues. A cursor that
+  # doesn't say whose it is counts as another's.
+  defp cursor_for(cursor, fields, account) do
+    same? = cursor["account"] == account and Map.get(cursor, "fields", []) == fields
+
+    if same?, do: cursor, else: %{"fields" => fields, "account" => account}
+  end
+
+  # Also where links go: the gateway's address alone doesn't tell.
+  defp account(%Credentials{base_url: url, email: email} = credentials) do
+    id = [url, 0, email, 0, Credentials.site_url(credentials) || ""]
+    :sha256 |> :crypto.hash(id) |> Base.encode16() |> binary_part(0, 16)
   end
 
   defp pull(source, run, page) do
-    case Jira.fetch_resolved_page(source.identifier, run.since, run.page_token, run.fields) do
+    %{credentials: credentials, since: since, page_token: token, fields: fields} = run
+
+    case Jira.fetch_resolved_page(credentials, source.identifier, since, token, fields) do
       {:ok, issues, next} ->
         run = stage!(source, run, issues, next)
 
@@ -180,9 +215,6 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
       {:snooze, seconds} ->
         {:snooze, seconds}
-
-      {:error, {:not_configured, vars}} ->
-        not_configured(source, vars)
 
       {:error, reason} ->
         failed(run, reason)
@@ -261,11 +293,19 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
         source_type: "jira_project",
         lang: "markdown",
         natural_key: "jira:#{issue.key}",
-        content_hash: :crypto.hash(:sha256, issue.text) |> Base.encode16(case: :lower),
+        content_hash: content_hash(issue),
         raw_content: issue.text,
         metadata: issue.metadata
       }
     end
+  end
+
+  # An issue whose hash is the indexed one is skipped, so it covers what isn't in the
+  # text too: the same issue on another site has another URL.
+  defp content_hash(%{text: text, metadata: metadata}) do
+    :sha256
+    |> :crypto.hash([text, 0, :erlang.term_to_binary(metadata, [:deterministic])])
+    |> Base.encode16(case: :lower)
   end
 
   defp deletion_row(source, issue) do

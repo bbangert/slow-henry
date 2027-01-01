@@ -12,7 +12,7 @@ defmodule RetrievalNode.Ingest.Drive do
   `{:error, reason}`.
 
   Auth: an access token refreshed by `Google.OAuth` when its client and refresh
-  token are all configured (retried once after a 401), else the static
+  token are there (retried once after a 401), else the static
   `config :retrieval_node, :drive, access_token:` (`DRIVE_ACCESS_TOKEN`), else
   `{:error, {:not_configured, vars}}` without any request. Req options are built
   from `req_options/0`, which tests override (via `Req.Test`) to avoid real HTTP.
@@ -301,9 +301,31 @@ defmodule RetrievalNode.Ingest.Drive do
     end
   end
 
-  @doc "Whether there are credentials to send: OAuth's, or the static access token."
+  @doc """
+  Whether there are credentials to send: OAuth's, or the static access token. That
+  one doesn't stand in for an account whose token can't be read.
+  """
   @spec configured?() :: boolean()
-  def configured?, do: OAuth.missing_vars() == [] or config()[:access_token] not in [nil, ""]
+  def configured? do
+    case OAuth.status() do
+      {:ok, _source} -> true
+      {:error, {:secrets, _reason}} -> false
+      {:error, _not_configured} -> config()[:access_token] not in [nil, ""]
+    end
+  end
+
+  @doc """
+  Whose Drive this is: what positions in it (cursors, pages) belong to. nil without
+  credentials. Every static access token counts as the same account.
+  """
+  @spec account() :: String.t() | nil
+  def account do
+    cond do
+      account = OAuth.account() -> account
+      configured?() -> "static"
+      true -> nil
+    end
+  end
 
   @doc """
   Whether a request failed for good because of the object it asked for (gone,
@@ -315,12 +337,14 @@ defmodule RetrievalNode.Ingest.Drive do
   def refused?(_reason), do: false
 
   @doc """
-  Whether a request failed because of the credentials, or of what they or the
-  Cloud project may do: every other request would fail too.
+  Whether a request failed for want of an access token, or because of what the
+  credentials or the Cloud project may do: every other request would fail too.
   """
   @spec unauthorized?(term()) :: boolean()
   def unauthorized?({:not_configured, _vars}), do: true
+  def unauthorized?({:secrets, _reason}), do: true
   def unauthorized?({:google_oauth, _status, _code}), do: true
+  def unauthorized?({:google_token, _reason}), do: true
   def unauthorized?({:drive_http, 401, _body}), do: true
   def unauthorized?({:drive_forbidden, _reason}), do: true
   def unauthorized?(_reason), do: false
@@ -439,21 +463,32 @@ defmodule RetrievalNode.Ingest.Drive do
   defp retry_with_new_token(options) do
     OAuth.invalidate()
 
-    with {:ok, token} <- OAuth.access_token() do
+    with {:ok, token} <- access_token() do
       Req.get(req(token), options)
     end
   end
 
   defp auth do
-    case {OAuth.missing_vars(), config()[:access_token]} do
-      {[], _} ->
-        with {:ok, token} <- OAuth.access_token(), do: {:ok, :oauth, token}
+    case {OAuth.status(), config()[:access_token]} do
+      {{:ok, _source}, _} ->
+        with {:ok, token} <- access_token(), do: {:ok, :oauth, token}
 
-      {vars, static} when static in [nil, ""] ->
-        {:error, {:not_configured, vars}}
+      {{:error, {:secrets, _reason}} = error, _} ->
+        error
+
+      {error, static} when static in [nil, ""] ->
+        error
 
       {_, static} ->
         {:ok, :static, static}
+    end
+  end
+
+  # An error that isn't about one Doc must not look like one of Drive's own.
+  defp access_token do
+    case OAuth.access_token() do
+      {:error, reason} when not is_tuple(reason) -> {:error, {:google_token, reason}}
+      result -> result
     end
   end
 

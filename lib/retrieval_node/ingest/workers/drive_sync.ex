@@ -35,6 +35,10 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   Losing it is harmless: the pass starts over, and skips what is held by then.
 
+  All of it belongs to one Google account (the cursor's `"account"`). When another
+  one is connected everything starts over, and its full pass drops the Docs that it
+  can't see.
+
   ## Failures
 
   A rate limit snoozes the job, and a failed listing or feed request, or refused
@@ -56,8 +60,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   already holds again, one batch per run (`Ingest.Rechunk.checkpoint/2`), then
   syncs as usual, so it can replace a waiting plain sync without losing it. A
   document that fails to export there keeps its old chunks and is logged; a
-  batch in which nothing could be exported is not moved past, and fails the job
-  (or snoozes it) to be retried. With label filters, each document is looked up
+  batch in which nothing could be exported, or whose credentials were refused, is
+  not moved past, and fails the job (or snoozes it) to be retried. With label filters, each document is looked up
   first, and dropped instead of exported if it no longer passes.
   """
   use Oban.Worker,
@@ -110,17 +114,18 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
         {:cancel, :no_scope}
 
       true ->
-        judge_and_sync(source, scope, job, deadline)
+        # Before the first request: one connected from here on counts as a change.
+        judge_and_sync(source, scope, job, deadline, Drive.account())
     end
   end
 
   # Nothing is exported, for a re-chunk either, before the filters are resolved.
-  defp judge_and_sync(source, scope, job, deadline) do
+  defp judge_and_sync(source, scope, job, deadline, account) do
     case resolve_labels(scope) do
       {:ok, scope} ->
         if job.args["rechunk"],
-          do: rechunk_and_sync(source, scope, job, deadline),
-          else: sync(source, scope, job, deadline)
+          do: rechunk_and_sync(source, scope, job, deadline, account),
+          else: sync(source, scope, job, deadline, account)
 
       stop ->
         SourceOwner.notify(source.id)
@@ -137,14 +142,14 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   defp run_ms, do: Application.get_env(:retrieval_node, :drive, [])[:run_ms] || @run_ms
 
-  defp rechunk_and_sync(source, scope, job, deadline) do
+  defp rechunk_and_sync(source, scope, job, deadline, account) do
     {outcome, from} = restage(source, scope, Map.get(job.args, "rechunk_from", ""), deadline)
     job = Rechunk.checkpoint(job, from)
 
     cond do
       outcome != :ok -> outcome
       from -> {:snooze, 1}
-      true -> sync(source, scope, job, deadline)
+      true -> sync(source, scope, job, deadline, account)
     end
   end
 
@@ -160,14 +165,17 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
     failures = export_failures(exports)
 
-    unconfigured = Enum.find_value(failures, &unconfigured_vars/1)
+    blocked =
+      Enum.find_value(failures, fn {_id, reason} ->
+        if Drive.unauthorized?(reason), do: {:error, reason}
+      end)
 
     outage? =
       rows == [] and Enum.any?(failures, fn {_id, reason} -> not Drive.refused?(reason) end)
 
     cond do
-      unconfigured ->
-        {not_configured(source, unconfigured), from}
+      blocked ->
+        {stopped(blocked, source), from}
 
       # Nothing came through: an outage, not one bad document. Stay here.
       outage? ->
@@ -187,9 +195,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
         do: failure
   end
 
-  defp unconfigured_vars({_doc_id, {:not_configured, vars}}), do: vars
-  defp unconfigured_vars(_failure), do: nil
-
   defp log_skipped(source, {doc_id, reason}) do
     Logger.warning(
       "source=#{source.name} rechunk: doc=#{doc_id} keeps its old chunks, " <>
@@ -197,7 +202,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     )
   end
 
-  # Exports in order up to the first rate limit or the deadline, or twice the
+  # Exports in order up to the first rate limit, the first error every other export
+  # would fail with too, or the deadline, or twice the
   # time while nothing came through, so that a few slow documents don't pass for
   # an outage: {results, nil | snooze}.
   defp export_all(source, scope, docs, deadline) do
@@ -205,12 +211,17 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       Enum.reduce_while(docs, {[], nil}, fn doc, {results, nil} ->
         case export_held(source, scope, doc) do
           {:snooze, _} = snooze -> {:halt, {results, snooze}}
-          {:error, reason} -> next({[{:error, {doc.doc_id, reason}} | results], nil}, deadline)
+          {:error, reason} -> failed(reason, doc, results, deadline)
           result -> next({[result | results], nil}, deadline)
         end
       end)
 
     {Enum.reverse(results), snooze}
+  end
+
+  defp failed(reason, doc, results, deadline) do
+    acc = {[{:error, {doc.doc_id, reason}} | results], nil}
+    if Drive.unauthorized?(reason), do: {:halt, acc}, else: next(acc, deadline)
   end
 
   # Whether a held document is in scope is left to the sync that follows, but its
@@ -239,8 +250,9 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   # `run` is what a run works on; each step returns {outcome, run}, and an
   # outcome other than :ok ends the run. `:more` means time is up.
-  defp sync(source, scope, job, deadline) do
+  defp sync(source, scope, job, deadline, account) do
     run = %{
+      account: account,
       source: source,
       scope: scope,
       job: job,
@@ -253,7 +265,11 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       walked: nil
     }
 
-    {outcome, run} = run |> seed_cursor() |> then_step(&full_pass/1) |> then_step(&changes/1)
+    {outcome, run} =
+      run |> for_account() |> seed_cursor() |> then_step(&full_pass/1) |> then_step(&changes/1)
+
+    outcome = if outcome == :ok and account_changed?(run), do: :more, else: outcome
+
     # Even if nothing was staged: an earlier notification may have been lost, and
     # rows that wait count as held, so nothing would stage them again.
     SourceOwner.notify(source.id)
@@ -292,6 +308,27 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
     if args != job.args, do: {:ok, _job} = Oban.update_job(job, %{args: args})
   end
+
+  # A cursor that doesn't say whose it is counts as another account's: the pass costs
+  # little, and a wrong guess would leave Docs out.
+  defp for_account(%{account: account, state: %{cursor: cursor}} = run) do
+    if account == nil or cursor["account"] == account do
+      run
+    else
+      Logger.info("source=#{run.source.name} Google account not seen before: starting over")
+      run = %{run | pass: nil, tried: nil, parents: %{}}
+      # The job's position goes first: a run that dies in between finds the old
+      # account still in the cursor, and starts over again.
+      save_position(run)
+      cursor = %{"start_page_token" => nil, "full_pass_due" => nil, "scope" => nil}
+      update_cursor!(run, Map.put(cursor, "account", account))
+    end
+  end
+
+  # Every request uses the account connected just then, so one that was connected
+  # during the run answered a part of it. The next run starts over at once. A run that
+  # failed is tried again anyway.
+  defp account_changed?(run), do: Drive.account() not in [nil, run.account]
 
   defp seed_cursor(%{state: %{cursor: %{"start_page_token" => token}}} = run)
        when is_binary(token),
@@ -602,12 +639,13 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
   defp go_on(run, step), do: if(expired?(run.deadline), do: {:more, run}, else: step.(run))
 
-  # Retrying can't help until the server restarts with credentials. Cancelling
+  # Retrying can't help until someone provides credentials. Cancelling
   # records the reason on the job and leaves `last_synced_at` alone; the next
   # cron tick tries again.
   defp not_configured(source, vars) do
     Logger.warning(
-      "source=#{source.name} not synced: credentials missing, set #{Enum.join(vars, ", ")} (or DRIVE_ACCESS_TOKEN)"
+      "source=#{source.name} not synced: credentials missing, set #{Enum.join(vars, ", ")} " <>
+        "(the refresh token can come from the settings page) or DRIVE_ACCESS_TOKEN"
     )
 
     {:cancel, {:not_configured, vars}}
