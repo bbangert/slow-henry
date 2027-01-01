@@ -12,6 +12,9 @@ defmodule RetrievalNode.SourcesFile do
       [[jira]]
       project = "ENG"                               # project key (the source identity)
       # active = false
+      # assignee = true                             # also index the assignee (default false)
+      # reporter = true                             # also index the reporter (default false)
+      # parent = true                               # also index the parent / epic (default false)
 
       [[drive]]
       folder = "0AbCdEf"                            # folder id (the source identity)
@@ -30,14 +33,15 @@ defmodule RetrievalNode.SourcesFile do
   MCP `list_repos`) when the source is created. Renaming a source later only
   changes its display name: the original slug is pinned in
   `config["mirror_slug"]`. A new entry may not reuse any existing git source's
-  slug (a changed url is a new source, so it needs a new name). `config` is
-  never managed from the file.
+  slug (a changed url is a new source, so it needs a new name). The only part
+  of `config` managed from the file is a Jira project's optional fields
+  (`Ingest.Jira.optional_fields/0`).
 
   `apply/1` aligns the `sources` table with the file:
 
     * an entry with no matching source is **added** and gets its first sync;
-    * a known one whose name or `active` flag differs is **updated**;
-      re-activation triggers a sync;
+    * a known one whose name, `active` flag or optional Jira fields differ is
+      **updated**; re-activation, or a change of fields, triggers a sync;
     * a source of a **managed type** that is in the database but no longer in
       the file is **deactivated** — never deleted, so its chunks stay
       searchable and putting it back resumes from its cursor.
@@ -51,6 +55,7 @@ defmodule RetrievalNode.SourcesFile do
 
   import Ecto.Query
 
+  alias RetrievalNode.Ingest.Jira
   alias RetrievalNode.Inventory
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.Source
@@ -68,12 +73,13 @@ defmodule RetrievalNode.SourcesFile do
   # Section => what its identifier is called, for error messages.
   @sections [{"git", "url"}, {"jira", "project"}, {"drive", "folder"}]
 
-  @typedoc "A source as the file wants it."
+  @typedoc "A source as the file wants it. Only a Jira entry has `fields`."
   @type entry :: %{
-          source_type: :git_repo | :jira_project | :drive_folder,
-          identifier: String.t(),
-          name: String.t(),
-          active: boolean()
+          required(:source_type) => :git_repo | :jira_project | :drive_folder,
+          required(:identifier) => String.t(),
+          required(:name) => String.t(),
+          required(:active) => boolean(),
+          optional(:fields) => [String.t()]
         }
   @type change ::
           {:add, entry()}
@@ -133,7 +139,10 @@ defmodule RetrievalNode.SourcesFile do
     end
   end
 
-  defp same?(s, e), do: s.name == e.name and s.active == e.active
+  defp same?(s, e), do: s.name == e.name and s.active == e.active and not fields_changed?(s, e)
+
+  defp fields_changed?(s, %{fields: fields}), do: Jira.enabled_fields(s.config) != fields
+  defp fields_changed?(_source, _entry), do: false
 
   defp check_slugs(planned, existing) do
     by_slug =
@@ -183,21 +192,23 @@ defmodule RetrievalNode.SourcesFile do
       identifier: e.identifier,
       name: e.name,
       active: e.active,
-      config: %{}
+      config: put_fields(%{}, e)
     })
     |> Repo.insert()
   end
 
   defp write({:update, s, e}) do
-    attrs = %{name: e.name, active: e.active}
+    config = put_fields(s.config || %{}, e)
 
-    attrs =
+    config =
       case pinned_slug(s, e) do
-        nil -> attrs
-        slug -> Map.put(attrs, :config, Map.put(s.config || %{}, "mirror_slug", slug))
+        nil -> config
+        slug -> Map.put(config, "mirror_slug", slug)
       end
 
-    s |> Source.update_changeset(attrs) |> Repo.update()
+    s
+    |> Source.update_changeset(%{name: e.name, active: e.active, config: config})
+    |> Repo.update()
   end
 
   defp write({:deactivate, s}),
@@ -205,8 +216,18 @@ defmodule RetrievalNode.SourcesFile do
 
   defp write({:unchanged, s}), do: {:ok, s}
 
+  # The config keys the file owns, set from a Jira entry.
+  defp put_fields(config, %{fields: fields}) do
+    config |> Map.drop(Jira.optional_fields()) |> Map.merge(Map.from_keys(fields, true))
+  end
+
+  defp put_fields(config, _entry), do: config
+
   defp needs_sync?({:add, e}), do: e.active
-  defp needs_sync?({:update, s, e}), do: e.active and not s.active
+
+  defp needs_sync?({:update, s, e}),
+    do: e.active and (not s.active or fields_changed?(s, e))
+
   defp needs_sync?(_), do: false
 
   defp enqueue!(source) do
@@ -222,12 +243,15 @@ defmodule RetrievalNode.SourcesFile do
   def describe_change({:add, e}),
     do: "+ #{e.name} (#{e.identifier})#{if e.active, do: ", first sync", else: ", inactive"}"
 
-  def describe_change({:update, s, e}) do
+  def describe_change({:update, s, e} = change) do
     diffs =
       [
         s.name != e.name && rename(s, e),
         s.active != e.active && "active #{s.active} -> #{e.active}",
-        (e.active and not s.active) && sync_note(s)
+        fields_changed?(s, e) &&
+          "fields #{inspect(Jira.enabled_fields(s.config))} -> " <>
+            inspect(e.fields),
+        needs_sync?(change) && sync_note(s)
       ]
       |> Enum.filter(& &1)
 
@@ -347,9 +371,21 @@ defmodule RetrievalNode.SourcesFile do
   defp entry("git", _), do: {:error, "`name` and `url` are required strings"}
 
   defp entry("jira", %{"project" => project} = item) when is_binary(project) do
-    if Regex.match?(@project_format, project),
-      do: build(item, ~w(project), :jira_project, project, "Jira: #{project}"),
-      else: {:error, "invalid project key #{inspect(project)} (e.g. \"ENG\")"}
+    options = Jira.optional_fields()
+
+    cond do
+      not Regex.match?(@project_format, project) ->
+        {:error, "invalid project key #{inspect(project)} (e.g. \"ENG\")"}
+
+      option = Enum.find(options, &(not is_boolean(Map.get(item, &1, false)))) ->
+        {:error, "`#{option}` must be true or false"}
+
+      true ->
+        with {:ok, entry} <-
+               build(item, ["project" | options], :jira_project, project, "Jira: #{project}") do
+          {:ok, Map.put(entry, :fields, Enum.filter(options, &(item[&1] == true)))}
+        end
+    end
   end
 
   defp entry("jira", _), do: {:error, "`project` is a required string"}

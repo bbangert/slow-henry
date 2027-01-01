@@ -316,7 +316,7 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       stub(:jira_req_options, fn conn ->
         conn = Plug.Conn.fetch_query_params(conn)
         jql = conn.query_params["jql"]
-        send(test_pid, {:jql, jql, conn.query_params["validateQuery"]})
+        send(test_pid, {:jql, jql})
 
         keys = if jql =~ "key in", do: List.flatten(Regex.scan(~r/P-\d+/, jql)), else: []
         issues = for key <- answer.(keys), do: %{"key" => key, "fields" => %{"summary" => key}}
@@ -337,17 +337,17 @@ defmodule RetrievalNode.Ingest.RechunkTest do
 
       assert {{:snooze, 1}, next} = run_job(JiraSync, args)
       assert next == Map.put(args, "rechunk_from", "P-151")
-      assert_received {:jql, "key in (\"P-101\"" <> _, "warn"}
-      refute_received {:jql, _, _}
+      assert_received {:jql, "key in (\"P-101\"" <> _}
+      refute_received {:jql, _}
 
       assert {:ok, done} = run_job(JiraSync, next)
       assert done == %{"source_id" => jira.id}
-      assert_received {:jql, "key in (\"P-151\"" <> _, "warn"}
-      assert_received {:jql, "project = " <> _, nil}
+      assert_received {:jql, "key in (\"P-151\"" <> _}
+      assert_received {:jql, "project = " <> _}
 
       rows = staged(jira)
       assert length(rows) == 60
-      assert Enum.all?(rows, &(&1.force and &1.lang == "text" and &1.status == "raw"))
+      assert Enum.all?(rows, &(&1.force and &1.lang == "markdown" and &1.status == "raw"))
     end
 
     test "a 429 or an error keeps the batch it stopped on", %{jira: jira, args: args} do

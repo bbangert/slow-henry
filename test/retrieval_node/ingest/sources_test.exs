@@ -15,10 +15,12 @@ defmodule RetrievalNode.Ingest.SourcesTest do
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source, SyncState}
 
   describe "Jira client (pure)" do
-    test "build_jql adds a resolutiondate watermark clause when present" do
-      assert Jira.build_jql("PROJ", nil) =~ "project = \"PROJ\""
-      refute Jira.build_jql("PROJ", nil) =~ "resolutiondate >="
-      assert Jira.build_jql("PROJ", "2026-01-01") =~ "resolutiondate >= \"2026-01-01\""
+    test "build_jql starts a day before the watermark, as a date JQL accepts" do
+      assert Jira.build_jql("PROJ", nil) ==
+               ~s|project = "PROJ" AND statusCategory = Done ORDER BY resolutiondate ASC, key ASC|
+
+      assert Jira.build_jql("PROJ", "2026-01-01T00:30:00.000+0200") =~
+               ~s|AND resolutiondate >= "2025-12-31" ORDER BY|
     end
 
     test "parse_issues extracts summary + ADF description text" do
@@ -124,7 +126,7 @@ defmodule RetrievalNode.Ingest.SourcesTest do
       assert raw.natural_key == "jira:PROJ-42"
       assert raw.source_type == "jira_project"
       assert raw.status == "raw"
-      assert raw.lang == "text"
+      assert raw.lang == "markdown"
       assert raw.raw_content =~ "A resolved issue"
 
       state = Repo.get_by!(SyncState, source_id: source.id)
