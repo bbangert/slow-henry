@@ -464,14 +464,20 @@ defmodule RetrievalNode.SourcesFileTest do
       apply_drive!(%{})
       Repo.delete_all(Oban.Job)
 
-      assert ["~ Google Drive: new scope, sync"] = apply_drive!(%{"include" => ["b", "0A_-"]})
+      assert ["~ Google Drive: include +0A_- +b, sync"] =
+               apply_drive!(%{"include" => ["b", "0A_-"]})
+
       assert [%{id: id, config: %{"include" => ["0A_-", "b"]}}] = drive_sources()
       assert ["= Google Drive"] = apply_drive!(%{"include" => ["0A_-", "b"]})
       assert_enqueued(worker: DriveSync, args: %{"source_id" => id})
 
       Repo.delete_all(Oban.Job)
       off = %{"active" => false, "shared_with_me" => true}
-      assert ["~ Google Drive: active true -> false, new scope"] = apply_drive!(off)
+
+      assert [
+               "~ Google Drive: active true -> false, shared_with_me false -> true, include -0A_- -b"
+             ] = apply_drive!(off)
+
       assert [%{active: false, config: %{"shared_with_me" => true}}] = drive_sources()
       refute_enqueued(worker: DriveSync)
 
@@ -535,7 +541,11 @@ defmodule RetrievalNode.SourcesFileTest do
       a = %{"label" => "A", "values" => ["y", "x"]}
       b = %{"label" => " B", "unlabeled" => true}
 
-      assert ["~ Google Drive: new scope, sync"] = apply_drive!(%{"include_labels" => [b, a]})
+      assert [
+               ~s(~ Google Drive: label filter "A": none -> "x" or "y", ) <>
+                 ~s(label filter "B": none -> Docs without it, sync)
+             ] = apply_drive!(%{"include_labels" => [b, a]})
+
       assert [%{config: %{"include_labels" => filters}}] = drive_sources()
 
       assert filters == [
@@ -544,7 +554,12 @@ defmodule RetrievalNode.SourcesFileTest do
              ]
 
       assert ["= Google Drive"] = apply_drive!(%{"include_labels" => [a, b]})
-      assert ["~ Google Drive: new scope, sync"] = apply_drive!(%{"include_labels" => []})
+
+      assert [~s(~ Google Drive: label filter "A": "x" or "y" -> "x", sync)] =
+               apply_drive!(%{"include_labels" => [%{a | "values" => ["x"]}, b]})
+
+      assert [line] = apply_drive!(%{"include_labels" => []})
+      assert line =~ ~s(label filter "A": "x" -> none, label filter "B": Docs without it -> none)
       assert ["= Google Drive"] = apply_drive!(%{})
     end
 

@@ -1,8 +1,9 @@
 defmodule RetrievalNodeWeb.SourcesEditLive do
   @moduledoc """
-  Edits the git sources in `sources.toml`. The others in the file stay as they are.
+  Edits the sources in `sources.toml`.
 
-  What is edited is a document (`SourcesFile.Editor`), which holds no password. Nothing
+  What is edited are the rows of `SourcesForm`, made of a document (`SourcesFile.Editor`)
+  that holds no password. Nothing
   is written before the changes were shown: every edit takes the review away, and
   `SourcesFile.Watcher.save/2` validates the document again, refuses it when the file has
   changed since the page was loaded, and applies it.
@@ -10,11 +11,11 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
   use RetrievalNodeWeb, :live_view
 
   alias RetrievalNode.SourcesFile.{Editor, Watcher}
-  alias RetrievalNodeWeb.SettingsAccess
+  alias RetrievalNodeWeb.{SettingsAccess, SourcesForm}
 
   on_mount SettingsAccess
 
-  @booleans [
+  @git_booleans [
     {"active", "Sync"},
     {"pull_requests", "Merged pull requests"},
     {"open_pull_requests", "Open pull requests"},
@@ -22,6 +23,18 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
     {"issues", "Issues"},
     {"releases", "Releases"}
   ]
+  @jira_booleans [
+    {"active", "Sync"},
+    {"assignee", "Assignee"},
+    {"reporter", "Reporter"},
+    {"parent", "Parent (epic)"}
+  ]
+  @drive_booleans [
+    {"active", "Sync"},
+    {"my_drive", "Docs the account owns"},
+    {"shared_with_me", "Docs shared directly with it"}
+  ]
+  @new_drive %{"active" => true, "my_drive" => true, "shared_with_me" => false}
 
   @impl true
   def mount(_params, _session, socket) do
@@ -29,14 +42,14 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
      socket
      |> assign(
        page_title: "Edit sources",
-       booleans: @booleans,
        connected: connected?(socket),
        busy: false,
        error: nil,
        add_error: nil,
        review: nil,
        version: nil,
-       added: 0
+       added: 0,
+       add_forms: %{git: 0, jira: 0}
      )
      |> load()}
   end
@@ -48,8 +61,7 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
       assign(socket,
         path: path,
         version: version,
-        rows: Enum.map(document["git"], &row("kept-#{&1["keep"]}", &1)),
-        others: Map.delete(document, "git"),
+        rows: SourcesForm.rows(document),
         load_error: nil
       )
     else
@@ -64,11 +76,6 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
     end
   end
 
-  # `item` is the source in the document; `exclude` how its patterns are edited.
-  defp row(key, item) do
-    %{key: key, item: item, exclude: Enum.join(item["exclude"] || [], "\n")}
-  end
-
   @impl true
   def handle_event(_event, _params, %{assigns: %{busy: true}} = socket), do: {:noreply, socket}
 
@@ -76,40 +83,78 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
     do: {:noreply, socket}
 
   def handle_event("add", params, socket) do
-    url = text(params, "url")
+    url = SourcesForm.text(params, "url")
 
     # Checked here too, so that a password isn't kept in the page.
     case Editor.check_url(url) do
       :ok ->
-        number = socket.assigns.added + 1
         item = %{"name" => name(url, socket.assigns.rows), "url" => url, "active" => true}
-        rows = socket.assigns.rows ++ [row("new-#{number}", item)]
-        {:noreply, socket |> assign(added: number) |> edited(rows)}
+        {:noreply, socket |> add(:git, item) |> new_form(:git)}
 
       {:error, message} ->
         {:noreply, assign(socket, :add_error, message)}
     end
   end
 
-  def handle_event("remove", params, socket) do
-    key = text(params, "key")
-    {:noreply, edited(socket, Enum.reject(socket.assigns.rows, &(&1.key == key)))}
+  def handle_event("add_jira", params, socket) do
+    project = params |> SourcesForm.text("project") |> String.upcase()
+    item = %{"project" => project, "active" => true}
+    {:noreply, socket |> add(:jira, item) |> new_form(:jira)}
   end
 
-  def handle_event("edit", params, socket), do: {:noreply, edited(socket, rows(socket, params))}
+  def handle_event("add_drive", _params, socket) do
+    if drive?(socket.assigns.rows),
+      do: {:noreply, socket},
+      else: {:noreply, add(socket, :drive, @new_drive)}
+  end
+
+  def handle_event("add_label", _params, socket) do
+    if drive?(socket.assigns.rows),
+      do: {:noreply, add(socket, :label, %{"label" => "", "unlabeled" => false})},
+      else: {:noreply, socket}
+  end
+
+  def handle_event("remove", params, socket) do
+    rows = socket.assigns.rows
+    key = SourcesForm.text(params, "key")
+    row = Enum.find(rows, &(&1.key == key))
+
+    if row && SourcesForm.removable?(rows, row),
+      do: {:noreply, edited(socket, SourcesForm.remove(rows, row))},
+      else: {:noreply, socket}
+  end
+
+  def handle_event("edit", params, socket), do: {:noreply, edit(socket, params)}
+
+  # What LiveView sends by itself after a reconnect. The page is as in the file again, and
+  # a part of the changes (without a new label filter, say) is worse than none, as are
+  # changes of another version of the file, whose positions mean other sources.
+  #
+  # None means a new page: in this one LiveView keeps what is in the focused input.
+  def handle_event("recover", params, socket) do
+    %{rows: rows, version: version} = socket.assigns
+
+    if params["version"] == form_version(version) and
+         SourcesForm.same_rows?(rows, params["sources"]) do
+      {:noreply, edit(socket, params)}
+    else
+      message = "The connection was lost. Changes that weren't saved have to be made again."
+      {:noreply, socket |> put_flash(:error, message) |> push_navigate(to: ~p"/sources/edit")}
+    end
+  end
 
   def handle_event("review", params, socket) do
-    socket = edited(socket, rows(socket, params))
+    socket = edit(socket, params)
     %{path: path, version: version} = socket.assigns
 
-    case Editor.preview(path, document(socket), version) do
+    case Editor.preview(path, SourcesForm.document(socket.assigns.rows), version) do
       {:ok, changes} -> {:noreply, assign(socket, :review, changes)}
       {:error, reason} -> {:noreply, assign(socket, :error, describe(reason))}
     end
   end
 
   def handle_event("save", _params, %{assigns: %{review: [_ | _]}} = socket) do
-    document = document(socket)
+    document = SourcesForm.document(socket.assigns.rows)
     version = socket.assigns.version
 
     {:noreply,
@@ -148,44 +193,22 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
   defp edited(socket, rows),
     do: assign(socket, rows: rows, review: nil, error: nil, add_error: nil)
 
-  defp rows(socket, params) do
-    fields = if is_map(params["repos"]), do: params["repos"], else: %{}
+  defp edit(socket, params),
+    do: edited(socket, SourcesForm.update(socket.assigns.rows, params["sources"]))
 
-    for row <- socket.assigns.rows do
-      case fields[row.key] do
-        %{} = values -> update_row(row, values)
-        _ -> row
-      end
-    end
+  defp add(socket, kind, item) do
+    number = socket.assigns.added + 1
+    row = SourcesForm.row("new-#{number}", kind, item)
+    socket |> assign(added: number) |> edited(socket.assigns.rows ++ [row])
   end
 
-  defp update_row(row, values) do
-    booleans = for {name, _label} <- @booleans, into: %{}, do: {name, values[name] == "true"}
-    item = Map.merge(row.item, booleans)
+  # Empty: LiveView leaves a focused input as it is, but not one with another id.
+  defp new_form(socket, kind),
+    do: update(socket, :add_forms, &Map.update!(&1, kind, fn number -> number + 1 end))
 
-    item =
-      Map.merge(item, %{"name" => text(values, "name"), "max_age" => text(values, "max_age")})
+  defp drive?(rows), do: Enum.any?(rows, &(&1.kind == :drive))
 
-    exclude = values |> text("exclude") |> sent_lines()
-
-    # Patterns that weren't touched stay as they are, with what a line can't show.
-    if exclude == row.exclude |> String.trim() |> sent_lines() do
-      %{row | item: item}
-    else
-      patterns =
-        for line <- String.split(exclude, "\n"), line = String.trim(line), line != "", do: line
-
-      %{row | item: Map.put(item, "exclude", patterns), exclude: exclude}
-    end
-  end
-
-  # Browsers have their own line breaks, also for one within a pattern.
-  defp sent_lines(text), do: String.replace(text, ~r/\r\n?/, "\n")
-
-  defp document(socket) do
-    git = for %{item: item} <- socket.assigns.rows, do: Map.reject(item, &(&1 == {"max_age", ""}))
-    Map.put(socket.assigns.others, "git", git)
-  end
+  defp of(rows, kind), do: Enum.filter(rows, &(&1.kind == kind))
 
   # `https://host/org/repo.git` is "repo", or "repo-2" when that is taken.
   defp name(url, rows) do
@@ -198,26 +221,20 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
       |> String.replace(~r/[^A-Za-z0-9._-]/, "-")
 
     name = if name == "", do: "repo", else: name
-    taken = MapSet.new(rows, & &1.item["name"])
+    taken = MapSet.new(of(rows, :git), & &1.item["name"])
 
     [name]
     |> Stream.concat(Stream.map(Stream.iterate(2, &(&1 + 1)), &"#{name}-#{&1}"))
     |> Enum.find(&(not MapSet.member?(taken, &1)))
   end
 
-  defp text(%{} = params, name) do
-    case params[name] do
-      value when is_binary(value) -> String.trim(value)
-      _ -> ""
-    end
-  end
-
-  defp text(_params, _name), do: ""
-
-  # After a reconnect LiveView sends what was typed to the form with the same id. That
-  # must not be one for another version of the file, whose positions mean other sources.
+  # Keyed: a plain hash of the file would let a reader try passwords against it.
   defp form_version(nil), do: "new"
-  defp form_version(hash), do: Base.url_encode64(hash, padding: false)
+
+  defp form_version(hash) do
+    key = RetrievalNodeWeb.Endpoint.config(:secret_key_base)
+    :hmac |> :crypto.mac(:sha256, key, hash) |> Base.url_encode64(padding: false)
+  end
 
   defp describe(:changed),
     do: "The file has changed since this page was opened. Reload the page and edit it again."
@@ -232,7 +249,7 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
       <.header>
         Edit sources
         <:subtitle :if={@path}>
-          Git repositories in <code class="break-all">{@path}</code>. Saving writes the file anew,
+          The sources in <code class="break-all">{@path}</code>. Saving writes the file anew,
           without its comments, and applies it at once.
         </:subtitle>
         <:actions>
@@ -250,52 +267,84 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
       </div>
 
       <ul :if={@read_only} id="repos" class="space-y-1 text-sm">
-        <li :for={row <- @rows}>
+        <li :for={row <- of(@rows, :git)}>
           {row.item["name"]} <span class="opacity-60">{row.item["url"]}</span>
         </li>
+        <li :for={row <- of(@rows, :jira)}>Jira project {row.item["project"]}</li>
+        <li :if={drive?(@rows)}>Google Drive</li>
       </ul>
 
       <div :if={!@load_error && !@read_only} class="space-y-4">
-        <%!-- A new one after each, as LiveView leaves a focused input as it is. They post,
-        and only once connected: the browser would put what was typed in the address. --%>
+        <%!-- The forms post, and only once connected: the browser would put what was typed in
+        the address. --%>
         <form
-          id={"add-repo-#{@added}"}
-          method="post"
-          phx-submit="add"
-          class="flex items-end gap-2"
-          autocomplete="off"
-        >
-          <div class="grow">
-            <.input
-              id={"add-url-#{@added}"}
-              name="url"
-              type="url"
-              value=""
-              label="Add a repository"
-              placeholder="https://github.com/my-org/my-repo.git"
-              required
-            />
-          </div>
-          <button type="submit" class="btn btn-sm mb-3" disabled={@busy or not @connected}>Add</button>
-        </form>
-
-        <p :if={@add_error} id="add-error" role="alert" class="text-sm text-error">{@add_error}</p>
-
-        <form
-          id={"repos-form-#{form_version(@version)}"}
+          id="sources-form"
           method="post"
           phx-change="edit"
           phx-submit="review"
-          class="space-y-3"
+          phx-auto-recover="recover"
+          class="space-y-4"
         >
-          <.repo
-            :for={{row, number} <- Enum.with_index(@rows, 1)}
+          <input type="hidden" name="version" value={form_version(@version)} />
+          <h2 class="font-semibold">Git repositories</h2>
+          <.source
+            :for={{row, number} <- Enum.with_index(of(@rows, :git), 1)}
             row={row}
-            number={number}
-            booleans={@booleans}
+            title={"##{number} #{row.item["url"]}"}
+            removable
             busy={@busy}
-          />
-          <p :if={@rows == []} class="text-sm opacity-70">No repository yet.</p>
+          >
+            <div class="grid gap-x-4 sm:grid-cols-2">
+              <.input {field(row, "name")} label="Name" required />
+              <.input
+                {field(row, "max_age")}
+                label="Pull requests, issues and releases of the last"
+                placeholder="2y or 6m, empty for all"
+              />
+            </div>
+            <.checkboxes row={row} booleans={git_booleans()} />
+            <.input
+              {lines(row, "exclude")}
+              label="Paths not to index, one pattern per line (like .gitignore)"
+            />
+          </.source>
+
+          <h2 class="font-semibold">Jira projects</h2>
+          <.source
+            :for={{row, number} <- Enum.with_index(of(@rows, :jira), 1)}
+            row={row}
+            title={"##{number} #{row.item["project"]}"}
+            removable={SourcesForm.removable?(@rows, row)}
+            busy={@busy}
+          >
+            <.checkboxes row={row} booleans={jira_booleans()} />
+          </.source>
+
+          <h2 class="font-semibold">Google Drive</h2>
+          <.source
+            :for={row <- of(@rows, :drive)}
+            row={row}
+            title="Google Docs of the connected account"
+            removable={SourcesForm.removable?(@rows, row)}
+            busy={@busy}
+          >
+            <.checkboxes row={row} booleans={drive_booleans()} />
+            <.input
+              {lines(row, "include")}
+              label="Shared drives and folders, with all below them: one address or id per line"
+            />
+          </.source>
+          <.source
+            :for={{row, number} <- Enum.with_index(of(@rows, :label), 1)}
+            row={row}
+            title={"Label filter ##{number}: only index Docs with"}
+            removable
+            busy={@busy}
+          >
+            <.input {field(row, "label")} label="Drive label (its title)" required />
+            <.input {lines(row, "values")} label="Choices that pass, one per line" />
+            <.checkboxes row={row} booleans={[{"unlabeled", "Docs without the label pass"}]} />
+          </.source>
 
           <p :if={@error} id="edit-error" role="alert" class="break-words text-sm text-error">
             {@error}
@@ -327,72 +376,138 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
             {if @busy, do: "Saving…", else: "Save and apply"}
           </button>
         </section>
+
+        <section id="add-sources" class="space-y-2 border-t border-base-300 pt-4">
+          <h2 class="font-semibold">Add a source</h2>
+          <form
+            id={"add-repo-#{@add_forms.git}"}
+            method="post"
+            phx-submit="add"
+            class="flex items-end gap-2"
+            autocomplete="off"
+          >
+            <div class="grow">
+              <.input
+                id={"add-url-#{@add_forms.git}"}
+                name="url"
+                type="url"
+                value=""
+                label="Git repository"
+                placeholder="https://github.com/my-org/my-repo.git"
+                required
+              />
+            </div>
+            <button type="submit" class="btn btn-sm mb-3" disabled={@busy or not @connected}>Add</button>
+          </form>
+          <p :if={@add_error} id="add-error" role="alert" class="text-sm text-error">{@add_error}</p>
+          <form
+            id={"add-jira-#{@add_forms.jira}"}
+            method="post"
+            phx-submit="add_jira"
+            class="flex items-end gap-2"
+            autocomplete="off"
+          >
+            <div class="grow">
+              <.input
+                id={"add-project-#{@add_forms.jira}"}
+                name="project"
+                value=""
+                label="Jira project"
+                placeholder="Its key, like ENG"
+                required
+              />
+            </div>
+            <button type="submit" class="btn btn-sm mb-3" disabled={@busy or not @connected}>Add</button>
+          </form>
+          <button
+            :if={!drive?(@rows)}
+            id="add-drive"
+            type="button"
+            phx-click="add_drive"
+            disabled={@busy}
+            class="btn btn-sm"
+          >
+            Google Drive
+          </button>
+          <button
+            :if={drive?(@rows)}
+            id="add-label"
+            type="button"
+            phx-click="add_label"
+            disabled={@busy}
+            class="btn btn-sm"
+          >
+            Label filter for Google Drive
+          </button>
+          <p class="text-sm opacity-70">
+            Jira and Google Drive are connected on the
+            <.link navigate={~p"/settings"} class="link">settings page</.link>.
+            Label filters need one more Google scope: see "Label filters" in deploy/README.md.
+          </p>
+        </section>
       </div>
     </Layouts.app>
     """
   end
 
+  defp git_booleans, do: @git_booleans
+  defp jira_booleans, do: @jira_booleans
+  defp drive_booleans, do: @drive_booleans
+
+  # The attributes of an `<.input>` for a field of a row.
+  defp field(row, name) do
+    %{id: "#{row.key}-#{name}", name: "sources[#{row.key}][#{name}]", value: row.item[name]}
+  end
+
+  defp lines(row, name),
+    do: row |> field(name) |> Map.merge(%{type: "textarea", value: row.lines[name], rows: "2"})
+
   attr :row, :map, required: true
-  attr :number, :integer, required: true
-  attr :booleans, :list, required: true
+  attr :title, :string, required: true
+  attr :removable, :boolean, default: false
   attr :busy, :boolean, required: true
+  slot :inner_block, required: true
 
-  defp repo(assigns) do
-    assigns = assign(assigns, prefix: "repos[#{assigns.row.key}]", item: assigns.row.item)
-
+  defp source(assigns) do
     ~H"""
     <fieldset
-      id={"repo-#{@row.key}"}
+      id={"source-#{@row.key}"}
       disabled={@busy}
       class="rounded-box border border-base-300 p-4 text-sm"
     >
       <div class="flex items-center justify-between gap-2">
-        <p class="break-all opacity-70">#{@number} {@item["url"]}</p>
+        <p class="break-all opacity-70">{@title}</p>
         <button
+          :if={@removable}
           type="button"
           phx-click="remove"
           phx-value-key={@row.key}
           class="btn btn-ghost btn-xs"
-          title="Stops syncing it. What is indexed stays searchable."
         >
           Remove
         </button>
+        <span :if={!@removable} class="text-xs opacity-70">To stop it, turn "Sync" off.</span>
       </div>
-      <div class="grid gap-x-4 sm:grid-cols-2">
-        <.input
-          id={"#{@row.key}-name"}
-          name={"#{@prefix}[name]"}
-          value={@item["name"]}
-          label="Name"
-          required
-        />
-        <.input
-          id={"#{@row.key}-max-age"}
-          name={"#{@prefix}[max_age]"}
-          value={@item["max_age"]}
-          label="Pull requests, issues and releases of the last"
-          placeholder="2y or 6m, empty for all"
-        />
-      </div>
-      <div class="flex flex-wrap gap-x-4">
-        <.input
-          :for={{field, label} <- @booleans}
-          id={"#{@row.key}-#{field}"}
-          type="checkbox"
-          name={"#{@prefix}[#{field}]"}
-          checked={@item[field] == true}
-          label={label}
-        />
-      </div>
-      <.input
-        id={"#{@row.key}-exclude"}
-        type="textarea"
-        name={"#{@prefix}[exclude]"}
-        value={@row.exclude}
-        label="Paths not to index, one pattern per line (like .gitignore)"
-        rows="2"
-      />
+      {render_slot(@inner_block)}
     </fieldset>
+    """
+  end
+
+  attr :row, :map, required: true
+  attr :booleans, :list, required: true
+
+  defp checkboxes(assigns) do
+    ~H"""
+    <div class="flex flex-wrap gap-x-4">
+      <.input
+        :for={{name, label} <- @booleans}
+        {field(@row, name)}
+        type="checkbox"
+        value="true"
+        checked={@row.item[name] == true}
+        label={label}
+      />
+    </div>
     """
   end
 end

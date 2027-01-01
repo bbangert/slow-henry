@@ -230,9 +230,10 @@ Otherwise apply it yourself.
 
 ### Editing the sources in the browser
 
-"Edit sources" on the Sources page adds, changes and removes the git repositories in
-the file, shows what would change, then writes the file and applies it at once. Jira
-and Drive entries are kept as they are. **The comments in the file are lost**, and an
+"Edit sources" on the Sources page adds, changes and removes what the file lists,
+shows what would change, then writes the file and applies it at once. Drive and the last
+Jira project can only be switched off, as the file has no say about them once it lists
+none. **The comments in the file are lost**, and an
 URL with a password is shown without it. The page is read-only unless two things are
 set up:
 
@@ -253,7 +254,8 @@ set up:
 indexed: remove your repositories, or add any the server can reach over `https://`.
 That includes private GitHub repositories its token or GitHub App can read, which
 become searchable, and hosts on its own network, with the error of a failed clone shown
-on the Sources page. An added URL can't be a local path or hold a password. Keep the
+on the Sources page. The same goes for every Jira project, Drive folder and Doc the
+connected accounts can read, and label filters can be removed. An added URL can't be a local path or hold a password. Keep the
 file mounted `:ro` to allow changes of credentials only.
 
 ### What is in the image

@@ -404,7 +404,23 @@ defmodule RetrievalNode.SourcesFile do
 
   defp describe({:unchanged, s}), do: "= #{s.name}"
 
-  defp config_diff(_source, %{config: _scope}), do: "new scope"
+  # Converted from the format before `[drive]`, which had no scope to compare with.
+  defp config_diff(%{identifier: id}, %{config: _scope, identifier: other}) when id != other,
+    do: "new scope"
+
+  defp config_diff(s, %{config: scope}) do
+    old = s.config || %{}
+
+    flags =
+      for key <- ~w(my_drive shared_with_me),
+          old[key] != scope[key],
+          do: "#{key} #{option(old[key])} -> #{option(scope[key])}"
+
+    {before, now} = {old["include"] || [], scope["include"]}
+    include = Enum.map(now -- before, &"+#{&1}") ++ Enum.map(before -- now, &"-#{&1}")
+    include = if include == [], do: [], else: ["include #{Enum.join(include, " ")}"]
+    Enum.join(flags ++ include ++ filters_diff(old, scope), ", ")
+  end
 
   defp config_diff(s, %{fields: fields}),
     do: "fields #{inspect(Jira.enabled_fields(s.config))} -> #{inspect(fields)}"
@@ -418,6 +434,22 @@ defmodule RetrievalNode.SourcesFile do
       do: "#{key} #{option(current[key])} -> #{option(options[key])}"
     )
     |> Enum.join(", ")
+  end
+
+  # A filter that goes away widens what is indexed, so each is named.
+  defp filters_diff(old, new) do
+    [old, new] = for c <- [old, new], do: Map.new(c["include_labels"] || [], &{&1["label"], &1})
+
+    for label <- Enum.uniq(Map.keys(old) ++ Map.keys(new)),
+        old[label] != new[label],
+        do: "label filter #{inspect(label)}: #{passing(old[label])} -> #{passing(new[label])}"
+  end
+
+  defp passing(nil), do: "none"
+
+  defp passing(filter) do
+    unlabeled = if filter["unlabeled"], do: ["Docs without it"], else: []
+    Enum.join(Enum.map(filter["values"], &inspect/1) ++ unlabeled, " or ")
   end
 
   defp option(nil), do: "unset"
