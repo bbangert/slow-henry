@@ -1,6 +1,7 @@
 # Git repos, Jira projects and Google Docs indexed by Slow Henry.
 # Copy to sources.toml (git-ignored) and apply with `mix rn.sources`
 # (--dry-run to preview). SOURCES_FILE=path points at another file.
+# The web UI can edit the git repos too, but drops the comments (deploy/README.md).
 #
 # Removing an entry deactivates the source (its chunks stay searchable);
 # `active = false` does the same while keeping it listed here.

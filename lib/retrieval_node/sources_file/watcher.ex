@@ -3,14 +3,15 @@ defmodule RetrievalNode.SourcesFile.Watcher do
   Applies `sources.toml` soon after the server has started, and again whenever its
   content changes, so that an edit needs no restart.
 
-  Runs only where the operator named the file (`SOURCES_FILE`, which the container
-  image sets; `config :retrieval_node, :sources_watch, path`) and only on the VM that
+  Runs only where the operator named the file (`SOURCES_FILE`, which the container's
+  entrypoint sets; `config :retrieval_node, :sources_watch, path`) and only on the VM that
   does the ingest work, not in admin commands. In the container the entrypoint has
   applied the file before the server starts, and a file that can't be applied stops
   it there. The first check here then finds nothing to change.
 
   Within the server this process is the only one that applies the file, one version
-  after the other.
+  after the other, and the only one that writes it (`save/2`, for the page that edits
+  it).
 
   ## What is not applied
 
@@ -27,10 +28,12 @@ defmodule RetrievalNode.SourcesFile.Watcher do
 
   alias RetrievalNode.Ingest
   alias RetrievalNode.SourcesFile
+  alias RetrievalNode.SourcesFile.Editor
 
   require Logger
 
   @interval_ms :timer.seconds(10)
+  @save_ms :timer.seconds(60)
 
   @typedoc "`error` is why the file, as it is now, is not applied."
   @type status :: %{
@@ -65,6 +68,20 @@ defmodule RetrievalNode.SourcesFile.Watcher do
     ArgumentError -> nil
   end
 
+  @doc """
+  Writes `document` to the file (see `SourcesFile.Editor`) and applies it at once. An
+  error means that nothing was written; `:not_applied` that it was, and why the sources
+  are still as before. That is tried again like after any other change.
+  """
+  @spec save(Editor.document(), Editor.version()) ::
+          :ok | {:not_applied, String.t()} | {:error, :changed | :not_watched | String.t()}
+  def save(document, version) do
+    # A function, which a failed call's exit reason doesn't show the content of.
+    GenServer.call(__MODULE__, {:save, fn -> {document, version} end}, @save_ms)
+  catch
+    :exit, {:noproc, _call} -> {:error, :not_watched}
+  end
+
   @impl true
   def init(opts) do
     state = %{
@@ -86,6 +103,21 @@ defmodule RetrievalNode.SourcesFile.Watcher do
 
   @impl true
   def handle_info(:check, state), do: {:noreply, state |> check() |> publish()}
+
+  @impl true
+  def handle_call({:save, request}, _from, state) do
+    {document, version} = request.()
+
+    case Editor.save(state.path, document, version) do
+      {:ok, body} ->
+        hash = :crypto.hash(:sha256, body)
+        state = publish(apply_version(%{state | seen: hash}, hash, body))
+        {:reply, if(state.error, do: {:not_applied, state.error}, else: :ok), state}
+
+      error ->
+        {:reply, error, state}
+    end
+  end
 
   defp publish(state) do
     :ets.insert(__MODULE__, {:status, Map.take(state, [:path, :applied_at, :error])})
