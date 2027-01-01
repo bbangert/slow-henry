@@ -14,6 +14,7 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
 
   @endpoint RetrievalNodeWeb.Endpoint
   @moduletag :tmp_dir
+  @moduletag :capture_log
 
   setup %{tmp_dir: dir} do
     previous = Logger.level()
@@ -44,6 +45,14 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
   # Until it has done everything sent to it.
   defp wait(pid), do: :sys.get_state(pid, :infinity)
 
+  defp eventually(fun, tries \\ 500) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("it didn't happen")
+      true -> Process.sleep(10) && eventually(fun, tries - 1)
+    end
+  end
+
   defp active, do: Repo.all(from s in Source, where: s.active, select: s.name, order_by: s.name)
 
   test "applies the file after the start, then only when its content changes", %{path: path} do
@@ -61,6 +70,23 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
     assert log =~ "+ b (https://github.com/acme/b.git)"
     assert log =~ "- a: not in file"
     assert active() == ["b"]
+  end
+
+  test "checks again and again by itself", %{path: path} do
+    File.write!(path, toml(["a"]))
+
+    capture_log(fn ->
+      start_supervised!({Watcher, path: path, interval_ms: 10})
+      eventually(fn -> active() == ["a"] end)
+      File.write!(path, toml(["b"]))
+      eventually(fn -> active() == ["b"] end)
+      stop_supervised!(Watcher)
+    end)
+  end
+
+  test "there is no status before the first one" do
+    :ets.new(Watcher, [:named_table])
+    assert Watcher.status() == nil
   end
 
   test "a version that is still being written is not applied", %{path: path} do

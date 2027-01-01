@@ -65,6 +65,8 @@ defmodule RetrievalNode.SourcesFileTest do
             {git.("https://me:s3cret@h/a", "https://h"), "invalid name"},
             {git.("a", "https://" <> String.duplicate("s3cret", 50)), "longer than 255"},
             {git.("a", "https://s3cret\\u0000"), "control character"},
+            {git.("a", "https://me:s3cret"), "invalid url"},
+            {git.("a", "https://me:s3cret/h/a"), "invalid url"},
             {~s([[git]]\nname = "a"\nurl = "file:me:s3cret://x@h"\n), "invalid url"},
             {~s([[git]]\nname = "a"\nurl = "x://me:s3cret@h"\n), "invalid url"},
             {~s([git]\ntoken = "s3cret"\n), "array of tables"},
@@ -94,11 +96,18 @@ defmodule RetrievalNode.SourcesFileTest do
                SourcesFile.parse(%{"git" => [git("adr", @url_a, %{"active" => "no"})]})
     end
 
+    test "takes every usual form of url" do
+      for url <- ~w(https://h/a https://h:8443/a https://me:p:w/d@h:1/a https://@h/a
+                    ssh://git@h:22/~me/a.git ssh://git@[::1]:22/a git://h/a file:///srv/a:b.git) do
+        assert {:ok, [%{identifier: ^url}]} = SourcesFile.parse(%{"git" => [git("a", url)]})
+      end
+    end
+
     test "rejects duplicate names and urls" do
       assert {:error, "duplicate name \"adr\""} =
                SourcesFile.parse(%{"git" => [git("adr", @url_a), git("adr", @url_b)]})
 
-      assert {:error, "duplicate url " <> _} =
+      assert {:error, "duplicate url of \"adr\", \"other\""} =
                SourcesFile.parse(%{"git" => [git("adr", @url_a), git("other", @url_a)]})
     end
 
@@ -277,7 +286,7 @@ defmodule RetrievalNode.SourcesFileTest do
         assert message =~ "must be an array of tables"
 
         assert {:error, "duplicate " <> rest} = parse.([table(t, t.a, %{}), table(t, t.a, %{})])
-        assert rest =~ inspect(t.a) or rest =~ "name"
+        assert rest =~ inspect(t.a) or rest =~ "name" or rest =~ "url of"
       end
     end
   end
@@ -323,6 +332,23 @@ defmodule RetrievalNode.SourcesFileTest do
       on_exit(fn -> File.rm(path) end)
       assert {:error, message} = SourcesFile.load(path)
       assert message =~ "not a file"
+    end
+
+    test "a file that is too large is refused, also when that shows only while reading" do
+      path = Path.join(System.tmp_dir!(), "large-#{System.os_time()}")
+      on_exit(fn -> File.rm(path) end)
+      File.write!(path, String.duplicate("#", 1_000_000))
+      assert {:ok, body} = SourcesFile.read(path)
+      assert byte_size(body) == 1_000_000
+      File.write!(path, "#", [:append])
+      assert {:error, message} = SourcesFile.read(path)
+      assert message =~ "larger than 1 MB"
+
+      # Linux says that this one is empty.
+      with {:ok, %{size: 0}} <- File.stat("/proc/kallsyms") do
+        assert {:error, message} = SourcesFile.read("/proc/kallsyms")
+        assert message =~ "larger than 1 MB"
+      end
     end
   end
 

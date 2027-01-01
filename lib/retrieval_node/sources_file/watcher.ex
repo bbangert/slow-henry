@@ -55,8 +55,11 @@ defmodule RetrievalNode.SourcesFile.Watcher do
   """
   @spec status() :: status() | nil
   def status do
-    [{:status, status}] = :ets.lookup(__MODULE__, :status)
-    status
+    case :ets.lookup(__MODULE__, :status) do
+      [{:status, status}] -> status
+      # The process is just starting.
+      [] -> nil
+    end
   rescue
     # No such table.
     ArgumentError -> nil

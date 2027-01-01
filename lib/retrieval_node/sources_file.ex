@@ -101,6 +101,9 @@ defmodule RetrievalNode.SourcesFile do
   # default mirror slug; GitMirror.mirror_path/1 adds Path.safe_relative/1.
   @name_format ~r/\A\.?[A-Za-z0-9][A-Za-z0-9._-]*\z/
   @url_schemes ~w(https:// http:// ssh:// git:// file://)
+  # `https://me:s3cret`, with the host forgotten, would pass for a url without a password
+  # and be shown as it is.
+  @url_host ~r{\A[a-z]+://(?:.*@)?(?:\[[^\]/]*\]|[^:/\[]*)(?::\d*)?(?:/|\z)}s
   # Also keeps the key safe to interpolate into JQL.
   @project_format ~r/\A[A-Z][A-Z0-9_]*\z/
   @drive_id_format ~r/\A[A-Za-z0-9_-]+\z/
@@ -427,10 +430,10 @@ defmodule RetrievalNode.SourcesFile do
   @spec read(Path.t()) :: {:ok, binary()} | {:error, String.t()}
   def read(path) do
     with {:ok, %{type: :regular, size: size}} when size <= @max_bytes <- File.stat(path),
-         {:ok, body} <- File.read(path) do
+         {:ok, body} when byte_size(body) <= @max_bytes <- read_start(path) do
       {:ok, body}
     else
-      {:ok, %{type: :regular}} ->
+      {:ok, too_large} when is_binary(too_large) or too_large.type == :regular ->
         {:error, "cannot read #{path}: larger than 1 MB"}
 
       {:ok, %{type: type}} ->
@@ -441,6 +444,16 @@ defmodule RetrievalNode.SourcesFile do
 
       {:error, reason} ->
         {:error, "cannot read #{path}: #{:file.format_error(reason)}"}
+    end
+  end
+
+  # No more than it takes to see that it is too large: it can grow at any time.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp read_start(path) do
+    case File.open(path, [:read, :binary], &IO.binread(&1, @max_bytes + 1)) do
+      {:ok, :eof} -> {:ok, ""}
+      {:ok, {:error, reason}} -> {:error, reason}
+      result -> result
     end
   end
 
@@ -572,6 +585,9 @@ defmodule RetrievalNode.SourcesFile do
         # Not quoted: without a known scheme a password in it can't be told apart.
         {:error,
          "invalid url for #{inspect(name)}, it must start with #{Enum.join(@url_schemes, " ")}"}
+
+      not Regex.match?(@url_host, url) ->
+        {:error, "invalid url for #{inspect(name)}, after the host there can only be a port"}
 
       not PathFilter.valid?(Map.get(item, "exclude", [])) ->
         {:error, "`exclude` must be a list of path patterns"}
@@ -744,11 +760,16 @@ defmodule RetrievalNode.SourcesFile do
   defp storable?(text),
     do: String.length(text) <= 255 and not String.match?(text, ~r/[[:cntrl:]]/)
 
+  defp names(entries, url),
+    do: Enum.map_join(for(e <- entries, e.identifier == url, do: e.name), ", ", &inspect/1)
+
   defp unique(entries, key, label) do
     case entries
          |> Enum.frequencies_by(&Map.fetch!(&1, key))
          |> Enum.find(fn {_, n} -> n > 1 end) do
       nil -> :ok
+      # Not quoted: a password in it can't always be told apart.
+      {url, _} when label == "url" -> {:error, "duplicate url of #{names(entries, url)}"}
       {value, _} -> {:error, "duplicate #{label} #{inspect(value)}"}
     end
   end
