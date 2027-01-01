@@ -6,7 +6,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
 
   import ExUnit.CaptureLog
 
-  alias RetrievalNode.Ingest.{GitHubDocs, GitMirror, PendingChunks, SourceOwner, SyncCursor}
+  alias RetrievalNode.Ingest.{GitHubDocs, PendingChunks, SourceOwner, SyncCursor}
   alias RetrievalNode.Ingest.Workers.RepoSync
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source, SyncState}
@@ -194,18 +194,6 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
 
       assert sync_staged(ctx.source) ==
                [{"deleted", "plain.md"}, {"raw", "café.md"}, {"raw", "日本/メモ.py"}]
-    end
-
-    test "a warning that git prints first hides no file", ctx do
-      commit(ctx.src, [{"a.md", "one\n"}, {"café.md", "one\n"}])
-      assert length(sync_staged(ctx.source)) == 2
-      {:ok, mirror} = GitMirror.mirror_path("acme/app")
-      File.write!(Path.join(mirror, "objects/info/alternates"), "/nonexistent/objects\n")
-      assert git!(mirror, ["ls-tree", "-r", "HEAD"]) =~ ~r/\Aerror: /
-
-      commit(ctx.src, [{"a.md", "two\n"}])
-      assert sync_staged(ctx.source) == [{"raw", "a.md"}]
-      assert sync_staged(ctx.source, %{"full" => true}) == [{"raw", "a.md"}, {"raw", "café.md"}]
     end
 
     test "a name that is not UTF-8 is left out, and the others are not", ctx do

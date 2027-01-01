@@ -137,6 +137,17 @@ defmodule RetrievalNode.Ingest.GitMirrorTest do
     assert Enum.sort(files) == ["LICENSE", "app.py"]
   end
 
+  test "a warning that git prints first hides no file", %{sha1: sha1, sha2: sha2} do
+    {:ok, mirror} = GitMirror.mirror_path("acme/app")
+    File.write!(Path.join(mirror, "objects/info/alternates"), "/nonexistent/objects\n")
+    assert git!(mirror, ["ls-tree", "-r", sha2]) =~ ~r/\Aerror: /
+
+    assert {:ok, ["LICENSE", "app.py"]} = GitMirror.changed_files("acme/app", nil, sha2)
+
+    assert {:ok, [modified: "LICENSE", modified: "app.py"]} =
+             GitMirror.changed_entries("acme/app", sha1, sha2)
+  end
+
   test "show returns a file's exact bytes at HEAD" do
     assert {:ok, "MIT\n"} = GitMirror.show("acme/app", "LICENSE")
   end
