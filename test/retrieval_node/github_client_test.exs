@@ -51,21 +51,15 @@ defmodule RetrievalNode.GitHubClientTest do
   test "waits out a rate limit, for as long as GitHub says" do
     limited = errors("RATE_LIMITED", "API rate limit exceeded")
     reset = System.os_time(:second) + 600
-
-    exhausted = [
-      {"x-ratelimit-remaining", "0"},
-      {"x-ratelimit-reset", Integer.to_string(reset)}
-    ]
-
+    exhausted = [{"x-ratelimit-remaining", "0"}, {"x-ratelimit-reset", "#{reset}"}]
     secondary = %{"message" => "You have exceeded a secondary rate limit"}
 
-    assert {:snooze, seconds} = answer(200, limited, exhausted)
-    assert seconds in 590..601
-    assert {:snooze, seconds} = answer(403, %{}, exhausted)
-    assert seconds in 590..601
     # The later of the two.
-    assert {:snooze, seconds} = answer(200, limited, [{"retry-after", "30"} | exhausted])
-    assert seconds in 590..601
+    for {status, body} <- [{200, limited}, {403, %{}}], sooner <- [[], [{"retry-after", "30"}]] do
+      assert {:snooze, seconds} = answer(status, body, sooner ++ exhausted)
+      assert seconds in 590..601
+    end
+
     assert answer(403, %{}, [{"retry-after", "7200"} | exhausted]) == {:snooze, 7200}
     assert answer(403, secondary, [{"retry-after", "30"}]) == {:snooze, 30}
 
@@ -87,6 +81,20 @@ defmodule RetrievalNode.GitHubClientTest do
 
     assert answer(429, %{}) == {:error, :rate_limited}
     assert Cooldown.left() in 60..61
+  end
+
+  test "without a time, the shared wait doubles until a request succeeds" do
+    for wait <- [60, 120, 240, 480, 960, 1920, 3600, 3600] do
+      Cooldown.start(nil)
+      assert_in_delta Cooldown.left(), wait, 2
+      # As if the wait were over.
+      :sys.replace_state(Cooldown, fn {until, next} -> {until - wait - 1, next} end)
+    end
+
+    Req.Test.stub(Client, &Req.Test.json(&1, %{"data" => %{}}))
+    assert Client.graphql("q", %{}) == {:ok, %{}}
+    Cooldown.start(nil)
+    assert Cooldown.left() in 59..61
   end
 
   test "the last request the limit allows is answered, and no other is sent" do
@@ -162,29 +170,18 @@ defmodule RetrievalNode.GitHubClientTest do
   end
 
   test "repo/1 reads the owner and the name of a github.com clone URL only" do
-    for url <- [
-          "https://github.com/acme/app.git",
-          "https://github.com/acme/app",
-          "https://GitHub.com/acme/app/",
-          "https://user:pass@github.com/acme/app.git",
-          "ssh://git@github.com/acme/app.git",
-          "git@github.com:acme/app.git"
-        ],
+    for url <- ~w(https://github.com/acme/app.git https://github.com/acme/app
+                 https://GitHub.com/acme/app/ https://user:pass@github.com/acme/app.git
+                 ssh://git@github.com/acme/app.git git@github.com:acme/app.git),
         do: assert(GitHub.repo(url) == {"acme", "app"})
 
     assert GitHub.repo("https://github.com/acme/app.js.git") == {"acme", "app.js"}
 
-    for url <- [
-          "https://gitlab.com/acme/app.git",
-          "https://github.com.evil.test/acme/app.git",
-          "https://evil.test/github.com/acme/app",
-          "https://evil.test/@github.com/acme/app",
-          "https://github.com/acme",
-          "https://evil.test?@github.com/acme/app",
-          "https://evil.test#@github.com/acme/app",
-          "https://evil.test\\@github.com/acme/app",
-          "file:///srv/app.git"
-        ],
+    for url <- ~w(https://gitlab.com/acme/app.git https://github.com.evil.test/acme/app.git
+                 https://evil.test/github.com/acme/app https://evil.test/@github.com/acme/app
+                 https://github.com/acme https://evil.test?@github.com/acme/app
+                 https://evil.test#@github.com/acme/app https://evil.test\\@github.com/acme/app
+                 file:///srv/app.git),
         do: assert(GitHub.repo(url) == nil)
   end
 end

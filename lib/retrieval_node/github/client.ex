@@ -49,6 +49,7 @@ defmodule RetrievalNode.GitHub.Client do
         failed(resp, errors)
 
       {:ok, %{status: 200, body: %{"data" => %{} = data}} = resp} ->
+        Cooldown.succeeded()
         if header(resp, "x-ratelimit-remaining") == 0, do: wait(resp)
         {:ok, data}
 
@@ -144,7 +145,7 @@ defmodule RetrievalNode.GitHub.Client do
 
     case Enum.reject([header(resp, "retry-after"), reset], &is_nil/1) do
       [] ->
-        Cooldown.start(60)
+        Cooldown.start(nil)
         {:error, :rate_limited}
 
       waits ->

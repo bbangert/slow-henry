@@ -3,22 +3,40 @@ defmodule RetrievalNode.GitHub.Cooldown do
   Until when no request may be sent to GitHub, because of a rate limit. Limits count
   per token, so they hold for every source. Lost on a restart, which costs one
   request.
+
+  When GitHub names no time, the wait is a minute, then twice as long each time (at
+  most an hour) until a request succeeds, whichever jobs sent them.
   """
   use Agent
 
-  def start_link(_opts), do: Agent.start_link(fn -> now() end, name: __MODULE__)
+  @first 60
+  @longest 3600
 
-  @doc "Holds all requests back for `seconds`, unless they already are for longer."
-  @spec start(pos_integer()) :: :ok
-  # One more, as `now/0` leaves out the part of a second that has passed.
-  def start(seconds), do: Agent.update(__MODULE__, &max(&1, now() + seconds + 1))
+  def start_link(_opts), do: Agent.start_link(fn -> {now(), @first} end, name: __MODULE__)
+
+  @doc """
+  Holds all requests back for `seconds` (nil: GitHub named no time), unless they
+  already are for longer.
+  """
+  @spec start(pos_integer() | nil) :: :ok
+  def start(seconds) do
+    Agent.update(__MODULE__, fn {until, next} ->
+      # One more, as `now/0` leaves out the part of a second that has passed.
+      until = max(until, now() + (seconds || next) + 1)
+      {until, if(seconds, do: next, else: min(next * 2, @longest))}
+    end)
+  end
+
+  @doc "A request succeeded: the next wait without a time is the first one again."
+  @spec succeeded() :: :ok
+  def succeeded, do: Agent.update(__MODULE__, fn {until, _next} -> {until, @first} end)
 
   @doc "The seconds left, 0 when requests may be sent."
   @spec left() :: non_neg_integer()
-  def left, do: Agent.get(__MODULE__, &max(&1 - now(), 0))
+  def left, do: Agent.get(__MODULE__, fn {until, _next} -> max(until - now(), 0) end)
 
   @doc false
-  def clear, do: Agent.update(__MODULE__, fn _until -> now() end)
+  def clear, do: Agent.update(__MODULE__, fn _state -> {now(), @first} end)
 
   defp now, do: System.monotonic_time(:second)
 end

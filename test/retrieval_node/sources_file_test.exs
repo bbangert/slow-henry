@@ -551,9 +551,7 @@ defmodule RetrievalNode.SourcesFileTest do
       apply_git = &SourcesFile.apply(elem(SourcesFile.parse(%{"git" => [&1]}), 1))
       on = git("adr", @url_a, %{"pull_requests" => true})
 
-      queued = fn ->
-        for job <- all_enqueued(worker: PullRequestSync), do: job.args["source_id"]
-      end
+      queued = fn -> Enum.map(all_enqueued(worker: PullRequestSync), & &1.args["source_id"]) end
 
       assert {:ok, [{:add, _}]} = apply_git.(on)
       source = Repo.get_by!(Source, identifier: @url_a)

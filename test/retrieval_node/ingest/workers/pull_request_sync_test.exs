@@ -16,10 +16,9 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
   @on %{"pull_requests" => true}
 
   setup do
-    for {key, value} <- [
-          github: [token: "test-token"],
-          github_req_options: [plug: {Req.Test, __MODULE__}]
-        ] do
+    options = [plug: {Req.Test, __MODULE__}]
+
+    for {key, value} <- [github: [token: "test-token"], github_req_options: options] do
       prev = Application.get_env(:retrieval_node, key, [])
       Application.put_env(:retrieval_node, key, value)
       on_exit(fn -> Application.put_env(:retrieval_node, key, prev) end)
@@ -155,15 +154,9 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     assert :ok = sync(source)
 
     assert requests() == [nil, "2", "4"]
-    assert [%{metadata: %{"pr" => 5}} | _] = rows = staged(source)
-    assert length(rows) == 5
-
-    row = List.last(rows)
-
-    assert row.raw_content =~
-             "# Change 1\n\nPull request #1 in acme/app by @alice, merged 2026-01-01"
-
-    assert row.raw_content =~ "Why 1."
+    assert [%{metadata: %{"pr" => 5}}, _, _, _, row] = staged(source)
+    header = "# Change 1\n\nPull request #1 in acme/app by @alice, merged 2026-01-01"
+    assert row.raw_content == header <> "\n\nWhy 1.\n"
 
     assert row.metadata == %{
              "path" => ".git/pulls/1",
@@ -236,12 +229,8 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     assert {:error, :invalid_cursor} = sync(source)
     assert cursor(source) == %{"pass" => %{}}
 
-    assert for(n <- 1..4, do: PullRequestSync.backoff(%Oban.Job{attempt: n})) == [
-             60,
-             120,
-             240,
-             480
-           ]
+    waits = for n <- 1..4, do: PullRequestSync.backoff(%Oban.Job{attempt: n})
+    assert waits == [60, 120, 240, 480]
   end
 
   test "a later pass whose cursor died goes back to where it began", %{source: source} do
@@ -501,19 +490,14 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
   test "a discussion too costly to fetch at once is fetched in parts", %{source: source} do
     comments = for n <- 1..120, do: %{"body" => "comment #{n}.", "author" => user("bob")}
     approve = &%{"body" => "", "state" => "APPROVED", "author" => user("rev#{&1}")}
-    reviews = for n <- 1..15, do: approve.(n)
+    reviews = for n <- 1..60, do: approve.(n)
 
     part = fn items, size, cursor ->
       from = String.to_integer(cursor || "0")
       nodes = Enum.slice(items, from, size)
-
-      %{
-        "nodes" => nodes,
-        "pageInfo" => %{
-          "hasNextPage" => from + size < length(items),
-          "endCursor" => if(nodes != [], do: Integer.to_string(from + length(nodes)))
-        }
-      }
+      to = from + length(nodes)
+      info = %{"hasNextPage" => to < length(items), "endCursor" => if(nodes != [], do: "#{to}")}
+      %{"nodes" => nodes, "pageInfo" => info}
     end
 
     github(fn
@@ -521,12 +505,16 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
         Plug.Conn.send_resp(conn, 504, "")
 
       conn, %{"ids" => ["PR_1"]} = v ->
+        # More than is indexed is never asked for.
+        refute v["moreReviews"] != false and v["reviewsAfter"] == "50"
+
         discussion = %{
           "comments" => part.(comments, v["comments"], v["commentsAfter"]),
           "reviews" => part.(reviews, v["reviews"], v["reviewsAfter"])
         }
 
-        read(conn, [pr(1, "2026-02-01T00:00:00Z", discussion)])
+        left_out = if v["moreReviews"] == false, do: ["reviews"], else: []
+        read(conn, [Map.drop(pr(1, "2026-02-01T00:00:00Z", discussion), left_out)])
 
       conn, _variables ->
         list(conn, [pr(1, "2026-02-01T00:00:00Z")], nil)
@@ -537,7 +525,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     # As much as in one request: the first 100.
     found = Regex.scan(~r/comment (\d+)\./, text, capture: :all_but_first)
     assert List.flatten(found) == Enum.map(1..100, &Integer.to_string/1)
-    assert length(metadata["reviewers"]) == 15
+    assert length(metadata["reviewers"]) == 50
   end
 
   test "a document fills its limit exactly, and never cuts the description", %{source: source} do

@@ -56,16 +56,17 @@ defmodule RetrievalNode.Ingest.GitHub do
 
   @read """
   query($ids: [ID!]!, $comments: Int!, $reviews: Int!,
-        $commentsAfter: String, $reviewsAfter: String) {
+        $commentsAfter: String, $reviewsAfter: String,
+        $moreComments: Boolean! = true, $moreReviews: Boolean! = true) {
     nodes(ids: $ids) {
       ... on PullRequest {
         id number title body url mergedAt
         author { login __typename }
-        comments(first: $comments, after: $commentsAfter) {
+        comments(first: $comments, after: $commentsAfter) @include(if: $moreComments) {
           pageInfo { hasNextPage endCursor }
           nodes { body isMinimized author { login __typename } }
         }
-        reviews(first: $reviews, after: $reviewsAfter) {
+        reviews(first: $reviews, after: $reviewsAfter) @include(if: $moreReviews) {
           pageInfo { hasNextPage endCursor }
           nodes { body state isMinimized author { login __typename } }
         }
@@ -97,15 +98,9 @@ defmodule RetrievalNode.Ingest.GitHub do
   @spec list_merged({String.t(), String.t()}, :updated | :created, String.t() | nil) ::
           {:ok, [listed()], String.t() | nil} | Client.failure()
   def list_merged({owner, name}, order, after_cursor) do
-    variables = %{
-      owner: owner,
-      name: name,
-      order: @orders[order],
-      first: @listed,
-      after: after_cursor
-    }
+    page = %{order: @orders[order], first: @listed, after: after_cursor}
 
-    case Client.graphql(@list, variables) do
+    case Client.graphql(@list, Map.merge(page, %{owner: owner, name: name})) do
       {:ok, %{"repository" => %{"items" => %{"nodes" => nodes, "pageInfo" => info}}}} ->
         listed = for %{} = n <- nodes, do: %{id: n["id"], updated_at: n["updatedAt"]}
         next = if info["hasNextPage"], do: info["endCursor"]
@@ -158,23 +153,25 @@ defmodule RetrievalNode.Ingest.GitHub do
     end
   end
 
-  # Reads the rest of the discussion when only a part of it was asked for.
+  # Reads the rest of the discussion when only a part of it was asked for. Asks only
+  # for what is missing: more could make GitHub give up again.
   defp complete([node], %{comments: size} = variables) when size < @comments do
-    if more?(node, "comments", @comments) or more?(node, "reviews", @reviews),
-      do: read_on(node, variables),
+    rest = %{
+      moreComments: more?(node, "comments", @comments),
+      commentsAfter: node["comments"]["pageInfo"]["endCursor"],
+      moreReviews: more?(node, "reviews", @reviews),
+      reviewsAfter: node["reviews"]["pageInfo"]["endCursor"]
+    }
+
+    if rest.moreComments or rest.moreReviews,
+      do: read_on(node, variables, rest),
       else: {:ok, [node]}
   end
 
   defp complete(nodes, _variables), do: {:ok, nodes}
 
-  defp read_on(node, variables) do
-    rest =
-      Map.merge(variables, %{
-        commentsAfter: node["comments"]["pageInfo"]["endCursor"],
-        reviewsAfter: node["reviews"]["pageInfo"]["endCursor"]
-      })
-
-    case Client.graphql(@read, rest) do
+  defp read_on(node, variables, rest) do
+    case Client.graphql(@read, Map.merge(variables, rest)) do
       {:ok, %{"nodes" => [%{} = more]}} ->
         joined = node |> join(more, "comments", @comments) |> join(more, "reviews", @reviews)
 
@@ -197,7 +194,9 @@ defmodule RetrievalNode.Ingest.GitHub do
   defp more?(node, key, max),
     do: node[key]["pageInfo"]["hasNextPage"] == true and length(node[key]["nodes"]) < max
 
-  # Past the end there is nothing, and no cursor: the last one stays.
+  defp join(node, more, key, _max) when not is_map_key(more, key), do: node
+
+  # An empty page has no cursor: the last one stays.
   defp join(node, more, key, max) do
     %{"nodes" => nodes, "pageInfo" => info} = more[key]
     cursor = info["endCursor"] || node[key]["pageInfo"]["endCursor"]
