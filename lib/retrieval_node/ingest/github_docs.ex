@@ -11,6 +11,9 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
 
   Each kind has its own key in the source's cursor (`SyncCursor`):
 
+    * `scope`: the options of the source that decide which items are indexed, as they
+      were at the last run. When they let in more, everything is read again; what they
+      no longer let in is removed by every run.
     * `watermark`: the latest update seen by the last complete pass.
     * `pass`, while one is unfinished: the cursor of the next page (`after`), the
       update it stops at (`until`, nil for everything), and the latest update it saw
@@ -29,7 +32,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
 
   import Ecto.Query
 
-  alias RetrievalNode.Ingest.{PendingChunks, SourceOwner, SyncCursor}
+  alias RetrievalNode.Ingest.{MaxAge, PendingChunks, SourceOwner, SyncCursor}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
 
@@ -41,15 +44,23 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   @overlap_s 300
 
   @type item :: %{required(:updated_at) => String.t(), optional(atom()) => term()}
+  @typedoc """
+  What `pull/2` walks: the documents of `kind`, whose cursor is under `key`. `scope`
+  holds the options that are set, `outside` tells which documents they leave out (see
+  `docs/2` for the fields). `page` lists items, `rows` makes the rows to stage of them.
+  """
   @type listing :: %{
+          kind: String.t(),
           key: String.t(),
+          scope: %{String.t() => term()},
+          outside: Ecto.Query.dynamic_expr(),
           page: (:updated | :created, String.t() | nil ->
                    {:ok, [item()], String.t() | nil} | term()),
           rows: ([item()] -> {:ok, [map()]} | term())
         }
 
-  @doc "The virtual path of a document."
-  @spec path(String.t(), term()) :: String.t()
+  @doc "The virtual path of a document. `id` is a number."
+  @spec path(String.t(), non_neg_integer()) :: String.t()
   def path(kind, id), do: "#{@root}#{kind}/#{id}"
 
   @doc "Whether `path` is virtual, rather than that of a file of the repository."
@@ -64,13 +75,18 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   end
 
   @doc """
-  Continues where the cursor says, a re-chunk first, then a pass. Stages a page's
-  rows and saves the cursor in one transaction. `{:snooze, seconds}` after
-  #{@max_pages} pages when more remain, or whatever stopped `listing`.
+  Removes what is out of scope, then continues where the cursor says, a re-chunk
+  first, then a pass. Stages a page's rows and saves the cursor in one transaction.
+  `{:snooze, seconds}` after #{@max_pages} pages when more remain, or whatever stopped
+  `listing`.
   """
   @spec pull(Source.t(), listing()) :: :ok | {:snooze, pos_integer()} | {:error, term()}
-  def pull(source, listing),
-    do: pull(source, listing, SyncCursor.get(source.id, listing.key) || %{}, 1)
+  def pull(source, listing) do
+    cursor = rescope(SyncCursor.get(source.id, listing.key) || %{}, listing.scope)
+    outside = source |> docs(under(listing.kind)) |> where(^listing.outside) |> paths()
+    remove!(source, listing.key, outside, cursor)
+    pull(source, listing, cursor, 1)
+  end
 
   defp pull(_source, _listing, _cursor, page) when page > @max_pages, do: {:snooze, 1}
 
@@ -86,7 +102,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
       pull(source, listing, cursor, page + 1)
     else
       stop ->
-        stopped(source, listing, %{cursor | "rechunk" => %{"after" => nil}}, stop)
+        stopped(source, listing, restart(cursor), stop)
     end
   end
 
@@ -94,16 +110,46 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     pass = cursor["pass"] || new_pass(cursor)
 
     with {:ok, items, next} <- listing.page.(:updated, pass["after"]),
-         {new, seen} = Enum.split_while(items, &newer?(&1, pass["until"])),
+         until = max(pass["until"] || "", MaxAge.cutoff(listing.scope)),
+         # ISO 8601 in UTC, to the second: they sort as text.
+         {new, seen} = Enum.split_while(items, &(&1.updated_at >= until)),
          {:ok, rows} <- listing.rows.(new) do
       cursor = advance(cursor, pass, items, if(seen == [], do: next))
       stage!(source, listing.key, rows, cursor)
       if cursor["pass"], do: pull(source, listing, cursor, page + 1), else: :ok
     else
       stop ->
-        over = Map.put(cursor, "pass", Map.drop(pass, ["after", "newest"]))
-        stopped(source, listing, over, stop)
+        stopped(source, listing, restart(Map.put(cursor, "pass", pass)), stop)
     end
+  end
+
+  # The cursors of another scope's listing are of no use. With more let in, neither is
+  # the watermark: what was left out may not have been updated since.
+  defp rescope(cursor, scope) do
+    old = cursor["scope"] || %{}
+
+    cond do
+      old == scope -> cursor
+      wider?(old, scope) -> cursor |> Map.take(["rechunk"]) |> restart() |> put_scope(scope)
+      true -> cursor |> restart() |> put_scope(scope)
+    end
+  end
+
+  defp wider?(old, new) do
+    Enum.any?(new, fn {option, value} -> value == true and old[option] != true end) or
+      MaxAge.cutoff(new) < MaxAge.cutoff(old)
+  end
+
+  defp put_scope(cursor, scope) when scope == %{}, do: Map.delete(cursor, "scope")
+  defp put_scope(cursor, scope), do: Map.put(cursor, "scope", scope)
+
+  # Each listing from its first page, still back to where it had to go.
+  defp restart(cursor) do
+    Map.new(cursor, fn
+      {"rechunk", _at} -> {"rechunk", %{"after" => nil}}
+      {"pass", pass} -> {"pass", Map.drop(pass, ["after", "newest"])}
+      other -> other
+    end)
   end
 
   # After a dead cursor, `start_over` is saved, or every retry would fail on it.
@@ -121,16 +167,12 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
 
   defp new_pass(_cursor), do: %{}
 
-  defp newer?(_item, nil), do: true
-  # ISO 8601 in UTC, to the second: they sort as text.
-  defp newer?(item, until), do: item.updated_at >= until
-
   defp advance(cursor, pass, items, next) do
     newest = pass["newest"] || items |> List.first(%{}) |> Map.get(:updated_at)
 
     if next,
       do: Map.put(cursor, "pass", Map.merge(pass, %{"after" => next, "newest" => newest})),
-      else: %{"watermark" => newest || cursor["watermark"]}
+      else: cursor |> Map.delete("pass") |> Map.put("watermark", newest || cursor["watermark"])
   end
 
   defp stage!(source, key, rows, cursor) do
@@ -184,31 +226,83 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   """
   @spec purge!(Source.t(), String.t(), String.t()) :: :ok
   def purge!(source, kind, key) do
-    paths = paths(source, path(kind, ""))
-    if paths == [], do: SyncCursor.delete!(source.id, key)
+    case source |> docs(under(kind)) |> paths() do
+      [] -> SyncCursor.delete!(source.id, key)
+      paths -> remove!(source, key, paths, %{})
+    end
+  end
 
-    # In batches, each of which counts even if a later one fails.
+  # In batches, each of which counts even if a later one fails.
+  defp remove!(source, key, paths, cursor) do
     for batch <- Enum.chunk_every(paths, 1000),
-        do: stage!(source, key, Enum.map(batch, &deletion_row(source, &1)), %{})
+        do: stage!(source, key, Enum.map(batch, &deletion_row(source, &1)), cursor)
 
     :ok
   end
 
-  # One statement, so the owner moving a row from staged to indexed can't hide it.
-  defp paths(source, prefix) do
-    chunks =
-      from c in Chunk,
-        where: c.source_id == ^source.id,
-        where: fragment("starts_with(?->>'path', ?)", c.metadata, ^prefix),
-        select: fragment("?->>'path'", c.metadata)
+  @doc "The rows that delete those of the documents `ids` that there are."
+  @spec deletions(Source.t(), String.t(), [term()]) :: [map()]
+  def deletions(_source, _kind, []), do: []
 
-    staged =
-      from p in PendingChunk,
-        where: p.source_id == ^source.id and p.status == "raw",
-        where: fragment("starts_with(?->>'path', ?)", p.metadata, ^prefix),
+  def deletions(source, kind, ids) do
+    paths = Enum.map(ids, &path(kind, &1))
+    there = dynamic([r], fragment("?->>'path'", r.metadata) in ^paths)
+    source |> docs(there) |> paths() |> Enum.map(&deletion_row(source, &1))
+  end
+
+  defp paths(docs) do
+    docs
+    |> distinct(true)
+    |> select([d], d.path)
+    |> Repo.all(timeout: PendingChunks.insert_timeout())
+  end
+
+  # The range is for the index on paths: a source may have a great many chunks of code.
+  # Ids are numbers, so it holds in any collation.
+  defp under(kind) do
+    dynamic(
+      [r],
+      fragment("starts_with(?->>'path', ?)", r.metadata, ^"#{@root}#{kind}/") and
+        fragment(
+          "?->>'path' BETWEEN ? AND ?",
+          r.metadata,
+          ^path(kind, 0),
+          ^path(kind, 999_999_999_999)
+        )
+    )
+  end
+
+  # The documents that `match` takes, each as its newest version says: the staged one,
+  # if any, since a pull request staged as merged may still be indexed as open. `dated`
+  # is what its age counts from. One statement, so the owner moving a row from staged to
+  # indexed can't hide it. One with a deletion staged counts as long as it is indexed,
+  # and so does one whose staged version the owner gave up on, which has no content.
+  defp docs(source, match) do
+    of_source = &(&1 |> where(source_id: ^source.id) |> where(^match))
+    newest = PendingChunk |> of_source.() |> distinct([p], p.natural_key)
+    newest = from p in newest, order_by: [asc: p.natural_key, desc: p.id]
+    staged = from p in subquery(newest), where: p.status == "raw", select: %{metadata: p.metadata}
+
+    staged_paths =
+      from p in subquery(newest),
+        where: p.status == "raw" and not is_nil(p.raw_content),
         select: fragment("?->>'path'", p.metadata)
 
-    chunks |> union(^staged) |> Repo.all()
+    indexed =
+      from c in of_source.(Chunk),
+        where: fragment("?->>'path'", c.metadata) not in subquery(staged_paths),
+        select: %{metadata: c.metadata}
+
+    docs =
+      from d in subquery(union_all(indexed, ^staged)),
+        select: %{
+          path: fragment("?->>'path'", d.metadata),
+          state: fragment("?->>'state'", d.metadata),
+          bot: fragment("jsonb_exists(?, 'bot')", d.metadata),
+          dated: fragment("coalesce(?->>'updated_at', ?->>'merged_at')", d.metadata, d.metadata)
+        }
+
+    from(d in subquery(docs))
   end
 
   defp sha256(data), do: :crypto.hash(:sha256, data) |> Base.encode16(case: :lower)

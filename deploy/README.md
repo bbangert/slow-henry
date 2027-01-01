@@ -454,6 +454,19 @@ rate limit makes it wait. Of each, the first 100 comments and 50 reviews are
 indexed, but not the comments on lines of the diff. After the option is turned
 off, the next sync removes them from the index.
 
+These options need it:
+
+| Option | Effect |
+| --- | --- |
+| `open_pull_requests = true` | Also indexes the open ones, drafts included, named `PR #12 [open]`. Once merged, one is replaced by its merged version; closed without a merge, it is removed. |
+| `bot_pull_requests = true` | Also the open ones that bots opened (Dependabot, Renovate). Needs `open_pull_requests`. Merged ones are indexed either way. |
+| `max_age = "2y"` | Only those merged, or if open last updated, in the last 2 years. A number from 1 to 999 and `d`, `w`, `m` or `y`. What gets older is removed by the hourly sync. The code is not limited. |
+
+Letting in more (an option turned on, a longer `max_age` or none) makes the next
+sync read the history again, back to `max_age`; what is indexed already is not
+embedded again. Letting in less removes documents; only a first read that is still
+unfinished starts over.
+
 The token is read at startup, so restart the server to change it. A repository
 it can't read fails its syncs with a warning that names the repository; the
 error is also on the `RepoSync` or `PullRequestSync` job. Fine-grained tokens can expire: note the

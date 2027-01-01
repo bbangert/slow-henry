@@ -580,6 +580,28 @@ defmodule RetrievalNode.SourcesFileTest do
                parse.("https://gitlab.com/my-org/adr.git", true)
     end
 
+    test "checks the other options about pull requests, and what each needs" do
+      parse = fn options -> SourcesFile.parse(%{"git" => [git("adr", @url_a, options)]}) end
+      on = %{"pull_requests" => true, "open_pull_requests" => true}
+
+      assert {:ok, [%{options: options}]} =
+               parse.(Map.merge(on, %{"bot_pull_requests" => false, "max_age" => "2y"}))
+
+      assert options == Map.put(on, "max_age", "2y")
+
+      for {options, error} <- [
+            {%{on | "open_pull_requests" => 1}, "`open_pull_requests` must be true or false"},
+            {%{"open_pull_requests" => true},
+             "`open_pull_requests` needs `pull_requests = true`"},
+            {%{"pull_requests" => true, "bot_pull_requests" => true},
+             "`bot_pull_requests` needs `open_pull_requests = true`"},
+            {%{"max_age" => "2y"}, "`max_age` needs `pull_requests = true`"},
+            {Map.put(on, "max_age", "2 years"),
+             ~s(`max_age` must be a number from 1 to 999 and d, w, m or y, like "2y")}
+          ],
+          do: assert(parse.(options) == {:error, "[[git]] #1: " <> error})
+    end
+
     test "rejects an exclude that isn't a list of patterns" do
       for bad <- ["docs", [1], [""], [" "], ["!"], ["/"], ["./docs"], ["a//b"], ["!!a"], ["a "]] do
         assert {:error, "[[git]] #1: `exclude` must be a list of path patterns"} =
