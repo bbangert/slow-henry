@@ -348,6 +348,36 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     end
   end
 
+  test "a run that continues another fails for what that one skipped", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    releases = for n <- 1..250, do: release(n, "v#{n}", commit)
+    serve(releases, ["RE_250"])
+    capture_log(fn -> assert {:snooze, _} = sync(ctx.source) end)
+    assert {:error, :releases_skipped} = sync(ctx.source)
+    assert length(staged(ctx.source)) == 249
+
+    # The next try has only that one to do.
+    serve(releases)
+    assert :ok = sync(ctx.source)
+    assert length(staged(ctx.source)) == 250
+    assert SyncCursor.get(ctx.source.id, "releases") == %{}
+  end
+
+  test "a mirror with tags only will do", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    {:ok, mirror} = GitMirror.mirror_path("app")
+
+    for ref <- String.split(git!(mirror, ["for-each-ref", "--format=%(refname)", "refs/heads"])),
+        do: git!(mirror, ["update-ref", "-d", ref])
+
+    assert {:error, _} = GitMirror.head_sha("app")
+    serve([release(1, "v1", commit)])
+    assert :ok = sync(ctx.source)
+    assert texts(ctx.source)["v1"] =~ "- Start"
+  end
+
   test "a re-chunk that leaves an unchanged one does it once it can", ctx do
     commit = commit!(ctx.src, ["Start"], "v1")
     fetch!(ctx.src)
@@ -556,7 +586,7 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     serve([release(1, "v1", String.duplicate("a", 40)), release(2, "gone", nil)])
 
     # No mirror at all: nothing is indexed by halves.
-    assert {:error, _} = sync(ctx.source)
+    assert {:error, :no_mirror} = sync(ctx.source)
     assert staged(ctx.source) == []
 
     fetch!(ctx.src)

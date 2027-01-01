@@ -60,7 +60,7 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   def perform(job), do: GitHubSync.perform(job, @key, @kind, &sync/2)
 
   defp sync(source, repo) do
-    with {:ok, _sha} <- GitMirror.head_sha(Source.mirror_slug(source)),
+    with :ok <- GitMirror.mirrored(Source.mirror_slug(source)),
          {:ok, releases} <- Releases.list(repo) do
       cutoff = MaxAge.cutoff(source.config)
       inside = Enum.filter(releases, &(&1.published_at >= cutoff))
@@ -73,7 +73,13 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
       |> to_do(indexed, cursor)
       |> Enum.chunk_every(@batch)
       |> stage(
-        %{source: source, repo: repo, releases: releases, indexed: indexed, failure: nil},
+        %{
+          source: source,
+          repo: repo,
+          releases: releases,
+          indexed: indexed,
+          failure: cursor[position(cursor)]["failed"] && {:error, :releases_skipped}
+        },
         cursor,
         1
       )
@@ -114,6 +120,10 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
     end
   end
 
+  # The run that ends the pass fails for what was skipped by those before it.
+  defp done(release, nil), do: %{"after" => release.id}
+  defp done(release, _failure), do: %{"after" => release.id, "failed" => true}
+
   defp position(%{"rechunk" => _}), do: "rechunk"
   defp position(_cursor), do: "pass"
 
@@ -144,7 +154,7 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
         cursor =
           cursor
           |> keep_forced(releases, read)
-          |> Map.put(position(cursor), %{"after" => List.last(releases).id})
+          |> Map.put(position(cursor), done(List.last(releases), sync.failure))
 
         GitHubDocs.stage!(sync.source, @key, rows, cursor)
         stage(batches, sync, cursor, if(documents == [], do: batch, else: batch + 1))

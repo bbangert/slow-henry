@@ -46,6 +46,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
           | :output_too_large
           | :git_supervisor_down
           | :empty_repo
+          | :no_mirror
           | :unresolved_ref
           | {:github_access, String.t()}
           | {:git, integer(), String.t()}
@@ -459,6 +460,18 @@ defmodule RetrievalNode.Ingest.GitMirror do
     else
       {:error, _} = error -> error
       _unsafe -> {:error, :invalid_ref}
+    end
+  end
+
+  @doc "Whether there is a mirror, also one without a branch, where `head_sha/2` fails."
+  @spec mirrored(repo) :: :ok | {:error, reason}
+  def mirrored(slug) do
+    with {:ok, path} <- mirror_path(slug),
+         {:ok, _} <- git(["--git-dir", path, "rev-parse", "--git-dir"]) do
+      :ok
+    else
+      {:error, {:git, _, _}} -> {:error, :no_mirror}
+      error -> error
     end
   end
 
