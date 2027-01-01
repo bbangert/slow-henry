@@ -434,27 +434,62 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
   @doc "Whether the mirror has the object `sha`."
   @spec has_object?(repo, String.t()) :: {:ok, boolean()} | {:error, reason}
-  def has_object?(slug, sha) do
-    with {:ok, sha} <- safe_ref(sha), {:ok, path} <- mirror_path(slug) do
-      case sync_git(path, ["cat-file", "-e", sha]) do
+  def has_object?(slug, sha), do: yes_or_no(slug, ["cat-file", "-e"], [sha])
+
+  # Git says no with exit status 1.
+  defp yes_or_no(slug, args, shas) do
+    with {:ok, path} <- mirror_path(slug),
+         true <- Enum.all?(shas, &match?({:ok, _}, safe_ref(&1))) do
+      case sync_git(path, args ++ shas) do
         {:ok, _} -> {:ok, true}
         {:error, {:git, 1, _}} -> {:ok, false}
         error -> error
       end
+    else
+      false -> {:error, :invalid_ref}
+      error -> error
     end
   end
 
-  @doc "The commits that have a tag and that `commit` contains, itself included."
-  @spec tagged_commits(repo, String.t()) :: {:ok, MapSet.t(String.t())} | {:error, reason}
-  def tagged_commits(slug, commit) do
-    # An annotated tag is an object of its own, `*` is what it points to.
-    args = ["for-each-ref", "--format=%(objectname) %(*objectname)"]
-
+  @doc """
+  Those of `commits` that `commit`, which the mirror has, contains. One command finds
+  those that have a tag. One can be without, as a tag may be made after its commit was
+  fetched: these, normally few, are looked at one by one.
+  """
+  @spec contained(repo, String.t(), [String.t()]) ::
+          {:ok, MapSet.t(String.t())} | {:error, reason}
+  def contained(slug, commit, commits) do
     with {:ok, commit} <- safe_ref(commit),
          {:ok, path} <- mirror_path(slug),
-         {:ok, out} <- sync_git(path, args ++ ["--merged=#{commit}", "refs/tags"]) do
-      {:ok, out |> String.split() |> MapSet.new()}
+         {:ok, tagged} <- tagged(path, []),
+         {:ok, contained} <- tagged(path, ["--merged=#{commit}"]) do
+      untagged = commits |> Enum.uniq() |> Enum.reject(&MapSet.member?(tagged, &1))
+      add_ancestors(slug, commit, untagged, contained)
     end
+  end
+
+  defp add_ancestors(_slug, _commit, [], contained), do: {:ok, contained}
+
+  defp add_ancestors(slug, commit, [other | others], contained) do
+    case ancestor?(slug, other, commit) do
+      {:ok, true} -> add_ancestors(slug, commit, others, MapSet.put(contained, other))
+      {:ok, false} -> add_ancestors(slug, commit, others, contained)
+      error -> error
+    end
+  end
+
+  # No if the mirror doesn't have it: it has all that `commit` contains.
+  defp ancestor?(slug, other, commit) do
+    with {:ok, true} <- has_object?(slug, other),
+         do: yes_or_no(slug, ["merge-base", "--is-ancestor"], [other, commit])
+  end
+
+  # An annotated tag is an object of its own, `*` is what it points to.
+  defp tagged(path, options) do
+    args = ["for-each-ref", "--format=%(objectname) %(*objectname)" | options]
+
+    with {:ok, out} <- sync_git(path, args ++ ["refs/tags"]),
+         do: {:ok, MapSet.new(String.split(out))}
   end
 
   @doc "Return a file's exact bytes at `ref` (default HEAD). The sole full-content path."

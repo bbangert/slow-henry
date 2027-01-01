@@ -276,6 +276,26 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     end
   end
 
+  test "knows the releases before it also when their tags aren't fetched yet", ctx do
+    one = commit!(ctx.src, ["Shipped (#1)"])
+    two = commit!(ctx.src, ["New (#2)"])
+    git!(ctx.src, ["checkout", "-q", "-b", "other", one])
+    side = commit!(ctx.src, ["Elsewhere"])
+    fetch!(ctx.src)
+    # Not fetched at all.
+    later = commit!(ctx.src, ["Later"])
+
+    serve(
+      [release(1, "v1", one), release(2, "side", side), release(3, "later", later)] ++
+        [release(4, "v2", two)]
+    )
+
+    assert :ok = sync(ctx.source)
+    text = texts(ctx.source)["v2"]
+    assert text =~ "before it: v1\n\nNotes 4.\n\n## Pull requests\n\n- #2 New\n"
+    refute text =~ "Shipped"
+  end
+
   test "doesn't stage again what the owner gave up on, until it changes", ctx do
     commit = commit!(ctx.src, ["Start"], "v1")
     fetch!(ctx.src)

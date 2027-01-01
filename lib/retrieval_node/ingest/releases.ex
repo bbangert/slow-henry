@@ -131,7 +131,8 @@ defmodule RetrievalNode.Ingest.Releases do
 
   def changes(slug, release, releases) do
     with {:ok, true} <- GitMirror.has_object?(slug, release.commit),
-         {:ok, contained} <- GitMirror.tagged_commits(slug, release.commit),
+         others = for(%{commit: commit} when commit != nil <- releases, do: commit),
+         {:ok, contained} <- GitMirror.contained(slug, release.commit, others),
          before = Enum.filter(releases, &before?(&1, release, contained)),
          commits = before |> Enum.map(& &1.commit) |> Enum.uniq(),
          {:ok, log} <- GitMirror.log(slug, release.commit, commits, @max_commits) do
