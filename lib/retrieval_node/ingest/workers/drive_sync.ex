@@ -35,6 +35,10 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   Losing it is harmless: the pass starts over, and skips what is held by then.
 
+  All of it belongs to one Google account (the cursor's `"account"`). When another
+  one is connected everything starts over, and its full pass drops the Docs that it
+  can't see.
+
   ## Failures
 
   A rate limit snoozes the job, and a failed listing or feed request, or refused
@@ -259,7 +263,9 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       walked: nil
     }
 
-    {outcome, run} = run |> seed_cursor() |> then_step(&full_pass/1) |> then_step(&changes/1)
+    {outcome, run} =
+      run |> for_account() |> seed_cursor() |> then_step(&full_pass/1) |> then_step(&changes/1)
+
     # Even if nothing was staged: an earlier notification may have been lost, and
     # rows that wait count as held, so nothing would stage them again.
     SourceOwner.notify(source.id)
@@ -297,6 +303,28 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       end
 
     if args != job.args, do: {:ok, _job} = Oban.update_job(job, %{args: args})
+  end
+
+  # A cursor from before the account was kept is taken for this one's.
+  defp for_account(%{state: %{cursor: cursor}} = run) do
+    account = Drive.account()
+
+    cond do
+      account == nil or cursor["account"] == account ->
+        run
+
+      cursor["account"] == nil ->
+        update_cursor!(run, %{"account" => account})
+
+      true ->
+        Logger.info("source=#{run.source.name} another Google account: starting over")
+        run = %{run | pass: nil, tried: nil, parents: %{}}
+        # The job's position goes first: a run that dies in between finds the old
+        # account still in the cursor, and starts over again.
+        save_position(run)
+        cursor = %{"start_page_token" => nil, "full_pass_due" => nil, "scope" => nil}
+        update_cursor!(run, Map.put(cursor, "account", account))
+    end
   end
 
   defp seed_cursor(%{state: %{cursor: %{"start_page_token" => token}}} = run)

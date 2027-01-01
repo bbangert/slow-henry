@@ -89,6 +89,21 @@ defmodule RetrievalNode.Google.OAuth do
     with {:ok, source, _config} <- load(config), do: {:ok, source}
   end
 
+  @doc """
+  Tells one connected account from the next: changes with the refresh token, so also
+  when the same account is connected again. nil without one.
+  """
+  @spec account(keyword()) :: String.t() | nil
+  def account(config \\ app_config()) do
+    case load(config) do
+      {:ok, _source, config} ->
+        :sha256 |> :crypto.hash(config[:refresh_token]) |> Base.encode16() |> binary_part(0, 16)
+
+      _ ->
+        nil
+    end
+  end
+
   @doc "A valid access token, refreshed when there is none or it is about to expire."
   @spec access_token(GenServer.server()) :: {:ok, String.t()} | {:error, reason()}
   def access_token(server \\ __MODULE__),

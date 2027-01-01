@@ -122,6 +122,22 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
       assert {:error, {:google_oauth, 400, "invalid_grant"}} = Drive.start_page_token()
     end
 
+    test "no token for a reason of Google's own is told from Drive refusing a Doc" do
+      answers = [
+        &Req.Test.json(&1, %{"unexpected" => true}),
+        &Req.Test.transport_error(&1, :econnrefused)
+      ]
+
+      for answer <- answers do
+        Req.Test.stub(__MODULE__, answer)
+        allow_owner()
+        OAuth.invalidate()
+        assert {:error, {:google_token, _} = reason} = Drive.start_page_token()
+        assert Drive.unauthorized?(reason)
+        refute Drive.refused?(reason)
+      end
+    end
+
     test "one stored by the settings page is used without a restart" do
       Application.put_env(:retrieval_node, :google, Keyword.delete(@google, :refresh_token))
       Application.put_env(:retrieval_node, :drive, [])

@@ -307,6 +307,19 @@ defmodule RetrievalNode.Ingest.Drive do
     do: match?({:ok, _source}, OAuth.status()) or config()[:access_token] not in [nil, ""]
 
   @doc """
+  Whose Drive this is: what positions in it (cursors, pages) belong to. nil without
+  credentials. Every static access token counts as the same account.
+  """
+  @spec account() :: String.t() | nil
+  def account do
+    cond do
+      account = OAuth.account() -> account
+      configured?() -> "static"
+      true -> nil
+    end
+  end
+
+  @doc """
   Whether a request failed for good because of the object it asked for (gone,
   forbidden, too large to export). Asking again won't help, and other objects
   may still work.
@@ -316,13 +329,14 @@ defmodule RetrievalNode.Ingest.Drive do
   def refused?(_reason), do: false
 
   @doc """
-  Whether a request failed because of the credentials, or of what they or the
-  Cloud project may do: every other request would fail too.
+  Whether a request failed for want of an access token, or because of what the
+  credentials or the Cloud project may do: every other request would fail too.
   """
   @spec unauthorized?(term()) :: boolean()
   def unauthorized?({:not_configured, _vars}), do: true
   def unauthorized?({:secrets, _reason}), do: true
   def unauthorized?({:google_oauth, _status, _code}), do: true
+  def unauthorized?({:google_token, _reason}), do: true
   def unauthorized?({:drive_http, 401, _body}), do: true
   def unauthorized?({:drive_forbidden, _reason}), do: true
   def unauthorized?(_reason), do: false
@@ -441,7 +455,7 @@ defmodule RetrievalNode.Ingest.Drive do
   defp retry_with_new_token(options) do
     OAuth.invalidate()
 
-    with {:ok, token} <- OAuth.access_token() do
+    with {:ok, token} <- access_token() do
       Req.get(req(token), options)
     end
   end
@@ -449,13 +463,21 @@ defmodule RetrievalNode.Ingest.Drive do
   defp auth do
     case {OAuth.status(), config()[:access_token]} do
       {{:ok, _source}, _} ->
-        with {:ok, token} <- OAuth.access_token(), do: {:ok, :oauth, token}
+        with {:ok, token} <- access_token(), do: {:ok, :oauth, token}
 
       {error, static} when static in [nil, ""] ->
         error
 
       {_, static} ->
         {:ok, :static, static}
+    end
+  end
+
+  # An error that isn't about one Doc must not look like one of Drive's own.
+  defp access_token do
+    case OAuth.access_token() do
+      {:error, reason} when not is_tuple(reason) -> {:error, {:google_token, reason}}
+      result -> result
     end
   end
 

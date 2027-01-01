@@ -10,8 +10,9 @@ defmodule RetrievalNode.Ingest.JiraConnectTest do
   @gateway "/ex/jira/c1d-2/rest/api/3/myself"
 
   setup do
+    previous = Application.fetch_env!(:retrieval_node, :jira_req_options)
     Application.put_env(:retrieval_node, :jira_req_options, plug: {Req.Test, __MODULE__})
-    on_exit(fn -> Application.delete_env(:retrieval_node, :jira_req_options) end)
+    on_exit(fn -> Application.put_env(:retrieval_node, :jira_req_options, previous) end)
   end
 
   defp connect(site \\ "you.atlassian.net"),

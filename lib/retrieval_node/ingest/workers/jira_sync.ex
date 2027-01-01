@@ -33,6 +33,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
     * `fields` — the optional fields (`Ingest.Jira.optional_fields/0`) the
       stored issues were rendered with. When the source's differ, every issue
       is fetched again.
+    * `site` — the Jira site all of this is about. When another one is connected,
+      every issue is fetched. What is indexed of the old one stays.
 
   `args["rechunk"]` (`Ingest.Rechunk`) first fetches every issue the source
   already holds again and stages it with `force: true`, one batch of keys per run
@@ -65,6 +67,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   alias RetrievalNode.Chunking
   alias RetrievalNode.Ingest
   alias RetrievalNode.Ingest.{Jira, PendingChunks, Rechunk, SourceOwner}
+  alias RetrievalNode.Jira.Credentials
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
@@ -144,7 +147,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   defp sync(%Source{id: source_id} = source) do
     state = get_or_create_sync_state(source_id)
     fields = Jira.enabled_fields(source.config)
-    cursor = cursor_for(state.cursor || %{}, fields)
+    cursor = cursor_for(state.cursor || %{}, fields, site())
 
     {since, page_token} =
       case cursor do
@@ -158,8 +161,20 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
   # Turning optional fields on or off changes every issue's text: start over.
   # The old watermark goes too, so an interrupted pass resumes inside the new one.
-  defp cursor_for(cursor, fields) do
-    if Map.get(cursor, "fields", []) == fields, do: cursor, else: %{"fields" => fields}
+  # So it does on another site. A cursor from before the site was kept is this one's.
+  defp cursor_for(cursor, fields, site) do
+    same_site? = site == nil or cursor["site"] in [nil, site]
+    same? = same_site? and Map.get(cursor, "fields", []) == fields
+    cursor = if same?, do: cursor, else: %{"fields" => fields}
+    if site, do: Map.put(cursor, "site", site), else: cursor
+  end
+
+  # nil without credentials, which the first request reports.
+  defp site do
+    case Credentials.get() do
+      {:ok, credentials} -> Credentials.site_url(credentials) || credentials.base_url
+      {:error, _reason} -> nil
+    end
   end
 
   defp pull(source, run, page) do

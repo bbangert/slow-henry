@@ -411,7 +411,9 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
       view |> form("#google-form", %{"google_code" => address}) |> render_submit()
       assert_receive {:asked, owner}
 
-      assert has_element?(view, "#connect-google[disabled]")
+      # Any button would do nothing.
+      assert has_element?(view, "main button[disabled]")
+      refute has_element?(view, "main button:not([disabled])")
       for event <- ~w(connect_google disconnect_google), do: render_hook(view, event, %{})
 
       send(owner, :answer)

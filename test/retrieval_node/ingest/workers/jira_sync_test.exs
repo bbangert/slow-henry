@@ -3,6 +3,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
   use RetrievalNode.DataCase, async: false
   use Oban.Testing, repo: RetrievalNode.Repo
 
+  import ExUnit.CaptureLog
+
   alias RetrievalNode.Chunking.MarkdownImpl
   alias RetrievalNode.Ingest.Jira
   alias RetrievalNode.Ingest.Workers.JiraSync
@@ -100,7 +102,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
 
     assert staged_keys() == ["jira:ENG-1", "jira:ENG-2"]
 
-    assert cursor(source) == %{
+    assert Map.delete(cursor(source), "site") == %{
              "resolutiondate_watermark" => "2026-04-01T10:00:00.000+0000"
            }
 
@@ -125,7 +127,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
     first_run = requests()
     assert length(first_run) == @max_pages
 
-    assert cursor(source) == %{
+    assert Map.delete(cursor(source), "site") == %{
              "resolutiondate_watermark" => "2026-03-01T10:00:00.000+0000",
              "resume" => %{
                "since" => "2026-01-10T00:00:00.000+0000",
@@ -207,7 +209,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
 
     assert :ok = run(source)
     assert length(requests()) == 1
-    assert cursor(source) == %{"resolutiondate_watermark" => watermark}
+    assert Map.delete(cursor(source), "site") == %{"resolutiondate_watermark" => watermark}
   end
 
   test "a token handed back unchanged is an error that restarts the pass" do
@@ -404,10 +406,71 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
     refute first["jql"] =~ "resolutiondate >="
 
     # The old watermark is gone, so the interrupted pass resumes inside the new one.
-    assert cursor(source) == %{
+    assert Map.delete(cursor(source), "site") == %{
              "fields" => ["reporter"],
              "resolutiondate_watermark" => "2026-03-01T10:00:00.000+0000",
              "resume" => %{"since" => nil, "page_token" => "t1"}
            }
+  end
+
+  describe "the connected site" do
+    setup do
+      prev = Application.fetch_env!(:retrieval_node, :jira)
+      on_exit(fn -> Application.put_env(:retrieval_node, :jira, prev) end)
+      stub(fn _ -> page([issue("ENG-1")], nil) end)
+    end
+
+    defp connect(url) do
+      jira = Application.fetch_env!(:retrieval_node, :jira)
+      Application.put_env(:retrieval_node, :jira, Keyword.put(jira, :base_url, url))
+    end
+
+    test "another one has every issue fetched, the same one only what is new" do
+      source = source!()
+
+      for {url, incremental?} <- [
+            {"https://one.test", false},
+            {"https://one.test", true},
+            {"https://two.test", false},
+            {"https://two.test", true}
+          ] do
+        connect(url)
+        assert :ok = run(source)
+        assert [%{"jql" => jql}] = requests()
+        assert jql =~ "resolutiondate >=" == incremental?
+        assert cursor(source)["site"] == url
+      end
+    end
+
+    test "a search left halfway isn't resumed on another one" do
+      source = source!()
+      resume = %{"since" => nil, "page_token" => "old"}
+      cursor!(source, %{"site" => "https://one.test", "resume" => resume})
+      connect("https://two.test")
+
+      assert :ok = run(source)
+      assert [request] = requests()
+      refute Map.has_key?(request, "nextPageToken")
+    end
+
+    test "a cursor from before sites were kept goes on" do
+      source = source!()
+      cursor!(source, %{"resolutiondate_watermark" => "2026-01-10T00:00:00.000+0000"})
+
+      assert :ok = run(source)
+      assert [%{"jql" => jql}] = requests()
+      assert jql =~ "resolutiondate >="
+      assert cursor(source)["site"]
+    end
+
+    test "missing credentials leave the cursor alone" do
+      source = source!()
+      kept = %{"site" => "https://one.test", "resolutiondate_watermark" => "2026-01-10"}
+      cursor!(source, kept)
+      connect(nil)
+
+      capture_log(fn -> run(source) end)
+      assert cursor(source) == kept
+    end
   end
 end

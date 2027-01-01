@@ -291,7 +291,9 @@ a large project fills in over several hours. Only issues with a resolution date
 are picked up after the first pass.
 
 Syncs never remove an issue. One that is reopened, moved or deleted in Jira
-keeps what was indexed, names included, even after a field is turned off.
+keeps what was indexed, names included, even after a field is turned off. The same
+goes for connecting another Jira site: the projects are then fetched from the start,
+next to what was indexed of the old one.
 
 The file deactivates Jira (or Drive) sources it does not list only while it has
 a `[[jira]]` (or `[drive]`) table. Sources registered earlier by `mix rn.seed`
@@ -378,6 +380,9 @@ same machine, you are done. Otherwise, or if the port is published under another
 page doesn't load: copy its whole address from the address bar and paste it in the
 form on the settings page, within ten minutes. The address is useless to anyone
 else, because the code in it can only be exchanged by the server that asked for it.
+
+Connecting another account replaces what is indexed: its Docs in scope are added by
+the next sync, and the Docs it can't see are removed.
 
 The refresh token is kept in `/data/secrets.toml`. Access is read-only, to Drive
 and to its labels. **Disconnect** removes the token from the server; to also revoke

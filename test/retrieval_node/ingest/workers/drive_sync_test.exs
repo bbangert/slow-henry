@@ -5,6 +5,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
 
   import ExUnit.CaptureLog
 
+  alias RetrievalNode.Google.OAuth
   alias RetrievalNode.Ingest.{DrivePolicy, FileIngest, PendingChunks, SourceOwner}
   alias RetrievalNode.Ingest.Workers.DriveSync
   alias RetrievalNode.Repo
@@ -188,6 +189,11 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
   end
 
   defp cursor(source), do: Repo.get_by!(SyncState, source_id: source.id).cursor
+
+  defp move_cursor!(state, token) do
+    cursor = Map.put(state.cursor, "start_page_token", token)
+    state |> Ecto.Changeset.change(cursor: cursor) |> Repo.update!()
+  end
 
   # Hours until the next full pass.
   defp due_in(source) do
@@ -450,6 +456,96 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       drive(files, page: 2)
       assert {:ok, _} = run(source, args)
       assert staged(source, "raw") == ["drive:d1", "drive:d2", "drive:d3"]
+    end
+  end
+
+  describe "another Google account" do
+    setup do
+      google = Application.get_env(:retrieval_node, :google, [])
+      options = Application.fetch_env!(:retrieval_node, :google_req_options)
+
+      on_exit(fn ->
+        Application.put_env(:retrieval_node, :google, google)
+        Application.put_env(:retrieval_node, :google_req_options, options)
+      end)
+    end
+
+    # The account is told by its refresh token. Nothing asks for an access token
+    # here but the sync, which is given one.
+    defp connect(refresh_token) do
+      Application.put_env(:retrieval_node, :google,
+        client_id: "cid",
+        client_secret: "csecret",
+        refresh_token: refresh_token
+      )
+
+      Application.put_env(:retrieval_node, :google_req_options,
+        plug: {Req.Test, __MODULE__.Token}
+      )
+
+      Req.Test.stub(__MODULE__.Token, fn conn ->
+        Req.Test.json(conn, %{"access_token" => "tok", "expires_in" => 3600})
+      end)
+
+      Req.Test.allow(__MODULE__.Token, self(), GenServer.whereis(OAuth))
+      OAuth.invalidate()
+      on_exit(&OAuth.invalidate/0)
+    end
+
+    test "starts over: a new cursor, its Docs, and none that it can't see", ctx do
+      %{source: source} = ctx
+      connect("one")
+      drive([doc("a")])
+      assert {:ok, _} = run(source)
+      account = cursor(source)["account"]
+      refute account =~ "one"
+
+      indexed!(source, "a")
+      Repo.delete_all(PendingChunk)
+      source |> then(&Repo.get_by!(SyncState, source_id: &1.id)) |> move_cursor!("t9")
+      connect("two")
+      drive([doc("b")])
+      assert {:ok, _} = run(source)
+      assert staged(source, "raw") == ["drive:b"]
+      assert staged(source, "deleted") == ["drive:a"]
+      assert %{"start_page_token" => "t0", "account" => other} = cursor(source)
+      assert other != account
+    end
+
+    test "doesn't go on with the pass left halfway", %{source: source} do
+      connect("one")
+      run_ms(0)
+      files = for n <- 1..3, do: doc("d#{n}")
+      drive(files, page: 1)
+      assert {{:snooze, 1}, %{"pass" => %{}} = args} = run(source)
+
+      # Not even if the run that finds out fails.
+      connect("two")
+      drive(files, fail: fn _conn -> {500, "no"} end)
+      assert {{:error, _}, after_switch} = run(source, args)
+      refute after_switch["pass"]
+
+      drive([doc("b")])
+      run_until_done(source, after_switch)
+      assert "drive:b" in staged(source, "raw")
+    end
+
+    test "a cursor from before accounts were kept goes on", %{source: source} do
+      passed!(source)
+      connect("one")
+      drive([doc("a")])
+      assert {:ok, _} = run(source)
+      assert staged(source, "raw") == []
+      assert cursor(source)["account"]
+    end
+
+    test "the same one goes on", %{source: source} do
+      connect("one")
+      drive([])
+      assert {:ok, _} = run(source)
+      drive([doc("a")])
+      assert {:ok, _} = run(source)
+      assert staged(source, "raw") == []
     end
   end
 

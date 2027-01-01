@@ -247,7 +247,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
           :if={@jira.source != :env and is_nil(@jira.error) and not @read_only}
           form={@jira_form}
           error={@jira_error}
-          checking={@busy == :jira}
+          busy={@busy}
           replacing={@jira.source == :secrets}
           connected={connected?(@socket)}
         />
@@ -288,7 +288,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
           >
             Disconnect
           </button>
-          <.google_consent :if={@google_url} url={@google_url} finishing={@busy == :google} />
+          <.google_consent :if={@google_url} url={@google_url} busy={@busy} />
           <p :if={@google_error} id="google-error" role="alert" class="text-error">{@google_error}</p>
         </div>
       </.service>
@@ -349,7 +349,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
 
   attr :form, :any, required: true
   attr :error, :string, required: true
-  attr :checking, :boolean, required: true
+  attr :busy, :atom, required: true, doc: "the service a check runs for; only one at a time"
   attr :replacing, :boolean, required: true
   attr :connected, :boolean, required: true
 
@@ -387,15 +387,15 @@ defmodule RetrievalNodeWeb.SettingsLive do
           your Atlassian account's API tokens</.link>. With scopes, it needs read:jira-user and read:jira-work.
       </p>
       <p :if={@error} id="jira-error" role="alert" class="mb-3 text-error">{@error}</p>
-      <.button variant="primary" disabled={@checking or not @connected}>
-        {if @checking, do: "Checking with Jira…", else: "Connect"}
+      <.button variant="primary" disabled={@busy != nil or not @connected}>
+        {if @busy == :jira, do: "Checking with Jira…", else: "Connect"}
       </.button>
     </.form>
     """
   end
 
   attr :url, :string, required: true
-  attr :finishing, :boolean, required: true
+  attr :busy, :atom, required: true
 
   # Posts for the same reason as the Jira form: the address holds a code.
   defp google_consent(assigns) do
@@ -433,8 +433,8 @@ defmodule RetrievalNodeWeb.SettingsLive do
             autocomplete="off"
             required
           />
-          <.button variant="primary" disabled={@finishing}>
-            {if @finishing, do: "Checking with Google…", else: "Finish"}
+          <.button variant="primary" disabled={@busy != nil}>
+            {if @busy == :google, do: "Checking with Google…", else: "Finish"}
           </.button>
         </.form>
       </li>
