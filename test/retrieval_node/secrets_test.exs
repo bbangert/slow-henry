@@ -127,10 +127,7 @@ defmodule RetrievalNode.SecretsTest do
   # A data directory so deep that the temporary directory fits in the system's
   # 4096 byte path limit, but not the file in it.
   test "what couldn't be stored isn't left on disk", %{data_dir: dir} do
-    missing = 4072 - byte_size(dir)
-    names = List.duplicate("/" <> String.duplicate("d", 199), div(missing, 200) - 1)
-    rest = "/" <> String.duplicate("d", rem(missing, 200) + 99)
-    deep = Enum.join([dir, names, rest, "/" <> String.duplicate("d", 99)])
+    deep = deepen(dir, 4072)
     assert byte_size(deep) == 4072
     Application.put_env(:retrieval_node, :data_dir, deep)
 
@@ -173,6 +170,12 @@ defmodule RetrievalNode.SecretsTest do
     refute inspect(message) =~ "s3cret"
     Task.shutdown(task, :brutal_kill)
   end
+
+  # Appends directories of at most 200 bytes each, whatever the length of `dir`.
+  defp deepen(dir, size) when size - byte_size(dir) < 200,
+    do: dir <> "/" <> String.duplicate("d", size - byte_size(dir) - 1)
+
+  defp deepen(dir, size), do: deepen(dir <> "/" <> String.duplicate("d", 99), size)
 
   defp wait_for_message(pid) do
     case Process.info(pid, :messages) do
