@@ -117,6 +117,7 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       drive = source(:drive_folder, "drive", %{config: scope})
       due = DateTime.utc_now() |> DateTime.add(1, :hour) |> DateTime.to_iso8601()
       cursor = %{"start_page_token" => "tok-0", "full_pass_due" => due, "scope" => scope}
+      cursor = Map.put(cursor, "account", "static")
       Repo.insert!(%SyncState{source_id: drive.id, cursor: cursor})
       chunk(drive, %{"doc_id" => "d1", "name" => "One"})
       chunk(drive, %{"doc_id" => "d1", "name" => "One"})
@@ -191,6 +192,18 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       drive_stub(%{"d1" => {500, "boom"}, "gone" => {404, "not found"}})
 
       assert {{:error, :export_incomplete}, args} = run_job(DriveSync, ctx.args)
+
+      assert args == Map.put(ctx.args, "rechunk_from", "")
+      assert cursor(ctx.drive) == "tok-0"
+    end
+
+    test "credentials refused halfway keep the batch, whatever came through", ctx do
+      drive_stub(%{"d1" => {200, "# One"}, "gone" => {401, "expired"}})
+
+      # Not exported: the stub would raise.
+      chunk(ctx.drive, %{"doc_id" => "last", "name" => "Last"})
+
+      assert {{:error, {:drive_http, 401, _}}, args} = run_job(DriveSync, ctx.args)
 
       assert args == Map.put(ctx.args, "rechunk_from", "")
       assert cursor(ctx.drive) == "tok-0"

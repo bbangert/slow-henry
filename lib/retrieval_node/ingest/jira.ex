@@ -48,16 +48,22 @@ defmodule RetrievalNode.Ingest.Jira do
   is nil for the first page; a later page must be asked for with the same
   watermark that produced its token. `optional` is the optional fields to fetch.
 
+  The credentials are the caller's, who asks for every page with the same ones: what
+  is connected can change in between, and a page token means nothing to another site.
+
   Returns `{:ok, issues, next_page_token}` (nil on the last page),
-  `{:snooze, seconds}` on a 429 (rate limit), or `{:error, reason}` —
-  `{:not_configured, vars}`, without any request, when credentials are missing.
+  `{:snooze, seconds}` on a 429 (rate limit), or `{:error, reason}`.
   """
-  @spec fetch_resolved_page(String.t(), String.t() | nil, String.t() | nil, [String.t()]) ::
+  @spec fetch_resolved_page(
+          Credentials.t(),
+          String.t(),
+          String.t() | nil,
+          String.t() | nil,
+          [String.t()]
+        ) ::
           {:ok, [issue], String.t() | nil} | {:snooze, pos_integer()} | {:error, term()}
-  def fetch_resolved_page(project_key, watermark, page_token, optional \\ []) do
-    with {:ok, credentials} <- Credentials.get(),
-         do: search(credentials, build_jql(project_key, watermark), page_token, optional)
-  end
+  def fetch_resolved_page(credentials, project_key, watermark, page_token, optional \\ []),
+    do: search(credentials, build_jql(project_key, watermark), page_token, optional)
 
   @doc """
   Every issue with one of these keys, whatever its status, with the `optional`

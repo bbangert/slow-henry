@@ -1,12 +1,16 @@
 defmodule RetrievalNodeWeb.SettingsLive do
   @moduledoc """
-  Which services the sources can use, and the form that connects Jira.
+  Which services the sources can use, and the way to connect Jira and Google Drive.
 
   A stored secret is never sent to the browser: a service is "connected", with the
   Jira site at most. What was typed is checked with Jira (`Ingest.Jira.connect/3`)
   before it is stored, and the token is not kept in the socket.
 
-  The form's fields are deliberately not nested (`api_token`, not
+  Google's consent page opens in another tab, and comes back to
+  `GoogleController`. This page stays open for when it can't: the address the
+  browser was sent to is then pasted here.
+
+  The forms' fields are deliberately not nested (`api_token`, not
   `jira[api_token]`): a form arrives as one URL-encoded string, in which Phoenix's
   parameter filter only recognizes `token=`.
   """
@@ -14,29 +18,31 @@ defmodule RetrievalNodeWeb.SettingsLive do
 
   alias RetrievalNode.{Embedding, GitHub}
   alias RetrievalNode.Embedding.{Health, Reembed}
-  alias RetrievalNode.Google
+  alias RetrievalNode.Google.OAuth
   alias RetrievalNode.Ingest.{Drive, Jira}
   alias RetrievalNode.Jira.Credentials
-  alias RetrievalNodeWeb.SettingsAccess
+  alias RetrievalNodeWeb.{GoogleConsent, SettingsAccess}
 
   on_mount SettingsAccess
 
   @impl true
-  def mount(_params, _session, socket) do
+  def mount(_params, session, socket) do
     {:ok,
      socket
      |> assign(
        page_title: "Settings",
        attempt: 0,
        jira_error: nil,
-       checking_jira: false,
-       google_missing: Google.OAuth.missing_vars(),
-       drive_configured: Drive.configured?(),
+       busy: nil,
+       browser: GoogleConsent.browser(session),
+       google_url: nil,
+       google_error: nil,
        github_configured: GitHub.token() != nil,
        profile: Embedding.profile()
      )
      |> assign_jira()
      |> assign_jira_form("", "")
+     |> assign_google()
      |> assign_async(:backend, fn -> {:ok, %{backend: Health.status()}} end)
      |> assign_async(:coverage, fn -> {:ok, %{coverage: Reembed.coverage()}} end)}
   end
@@ -49,6 +55,15 @@ defmodule RetrievalNodeWeb.SettingsLive do
       {:error, {:not_configured, _vars}} -> %{source: nil, site: nil, error: nil}
       {:error, reason} -> %{source: nil, site: nil, error: describe(reason)}
     end
+  end
+
+  # Having a token isn't enough: Google drops refresh tokens, those of an app in
+  # "Testing" after a week. The last sync since the start knows; asking Google here would let
+  # every visitor keep the token's owner busy.
+  defp assign_google(socket) do
+    socket
+    |> assign(google: OAuth.status(), drive_configured: Drive.configured?())
+    |> assign_async(:google_refusal, fn -> {:ok, %{google_refusal: OAuth.last_error()}} end)
   end
 
   # Only the host: a URL from the environment could hold a password.
@@ -67,7 +82,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
   #
   # Nothing else while a check runs: what it stores would undo it.
   @impl true
-  def handle_event(_event, _params, %{assigns: %{checking_jira: true}} = socket),
+  def handle_event(_event, _params, %{assigns: %{busy: busy}} = socket) when busy != nil,
     do: {:noreply, socket}
 
   def handle_event("save_jira", params, socket) do
@@ -84,7 +99,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
       true ->
         {:noreply,
          socket
-         |> assign(:checking_jira, true)
+         |> assign(:busy, :jira)
          |> start_async(:save_jira, fn -> save_jira(site, email, token) end)}
     end
   end
@@ -103,7 +118,32 @@ defmodule RetrievalNodeWeb.SettingsLive do
     end
   end
 
+  def handle_event("connect_google", _params, socket),
+    do: {:noreply, ask_google(socket, &GoogleConsent.start/1)}
+
+  def handle_event("disconnect_google", _params, socket),
+    do: {:noreply, ask_google(socket, fn _browser -> GoogleConsent.disconnect() end)}
+
+  def handle_event("finish_google", params, socket) do
+    answer = params |> text("google_code") |> GoogleConsent.params()
+
+    if is_map_key(answer, "state") do
+      {:noreply, ask_google(socket, &GoogleConsent.finish(answer, &1))}
+    else
+      message = "That isn't the address Google sent the browser to. Copy all of it."
+      {:noreply, assign(socket, :google_error, message)}
+    end
+  end
+
   def handle_event(_event, _params, socket), do: {:noreply, socket}
+
+  # Not in this process: the token's owner may be waiting for Google.
+  defp ask_google(%{assigns: %{browser: browser}} = socket, ask) do
+    socket
+    |> clear_flash()
+    |> assign(busy: :google, google_error: nil)
+    |> start_async(:google, fn -> ask.(browser) end)
+  end
 
   defp text(%{} = params, name) do
     case params[name] do
@@ -127,7 +167,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
 
   @impl true
   def handle_async(:save_jira, result, socket) do
-    socket = socket |> assign(:checking_jira, false) |> assign_jira()
+    socket = socket |> assign(:busy, nil) |> assign_jira()
 
     case result do
       {:ok, {:ok, name}} ->
@@ -144,6 +184,18 @@ defmodule RetrievalNodeWeb.SettingsLive do
     end
   end
 
+  # A link shown before is used up, or replaced, whatever was asked.
+  def handle_async(:google, result, socket) do
+    socket = socket |> assign(busy: nil, google_url: nil) |> assign_google()
+
+    case result do
+      {:ok, {:url, url}} -> {:noreply, assign(socket, :google_url, url)}
+      {:ok, {:ok, message}} -> {:noreply, put_flash(socket, :info, message)}
+      {:ok, {_error, message}} -> {:noreply, assign(socket, :google_error, message)}
+      {:exit, _reason} -> {:noreply, assign(socket, :google_error, "That failed. Try again.")}
+    end
+  end
+
   defp describe(:invalid_site),
     do: "That isn't a Jira Cloud site. Enter its address, like you.atlassian.net."
 
@@ -156,12 +208,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
   defp describe({:jira_http, status}), do: "Jira answered with HTTP status #{status}."
   defp describe(:invalid_response), do: "That site didn't answer like Jira Cloud."
 
-  defp describe({:secrets, reason}) when reason in [:unreadable, :not_a_regular_file],
-    do:
-      "The server's secrets.toml can't be used (#{reason}). Repair or remove it in the data directory."
-
-  defp describe({:secrets, reason}),
-    do: "The server can't use its secrets.toml (#{reason}). Check the data directory's owner."
+  defp describe({:secrets, reason}), do: SettingsAccess.describe_secrets(reason)
 
   defp describe(%{__exception__: true} = error),
     do: "Jira can't be reached: #{Exception.message(error)}"
@@ -191,7 +238,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
           type="button"
           phx-click="disconnect_jira"
           data-confirm="Remove the stored Jira credentials? Jira sources stop syncing; what is indexed stays."
-          disabled={@checking_jira}
+          disabled={@busy != nil}
           class="btn btn-sm btn-error btn-soft"
         >
           Disconnect
@@ -201,19 +248,50 @@ defmodule RetrievalNodeWeb.SettingsLive do
           :if={@jira.source != :env and is_nil(@jira.error) and not @read_only}
           form={@jira_form}
           error={@jira_error}
-          checking={@checking_jira}
+          busy={@busy}
           replacing={@jira.source == :secrets}
           connected={connected?(@socket)}
         />
       </.service>
 
-      <.service id="google" title="Google Drive" status={google_status(@google_missing, @drive_configured)}>
-        <p :if={@google_missing == []} class="opacity-70">
-          Set by GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REFRESH_TOKEN in the server's environment.
+      <.service
+        id="google"
+        title="Google Drive"
+        status={google_status(@google, @drive_configured, @google_refusal.result)}
+      >
+        <p :if={@google_refusal.result && match?({:ok, _}, @google)} id="google-refused" class="text-error">
+          Drive didn't sync the last time. {GoogleConsent.describe(@google_refusal.result)}
+          {if @google == {:ok, :env},
+            do: "If it lasts, replace the variables.",
+            else: "If it lasts, connect again."}
         </p>
-        <p :if={@google_missing != []} class="opacity-70">
-          Missing in the server's environment: {Enum.join(@google_missing, ", ")}.
-        </p>
+
+        <p class="opacity-70">{google_note(@google)}</p>
+
+        <div :if={can_connect_google?(@google) and not @read_only} class="space-y-3">
+          <button
+            id="connect-google"
+            type="button"
+            phx-click="connect_google"
+            disabled={@busy != nil}
+            class="btn btn-sm btn-primary"
+          >
+            {if match?({:ok, _}, @google), do: "Connect again", else: "Connect"}
+          </button>
+          <button
+            :if={@google == {:ok, :secrets}}
+            id="disconnect-google"
+            type="button"
+            phx-click="disconnect_google"
+            data-confirm="Remove the stored Google token? The Drive source stops syncing; what is indexed stays."
+            disabled={@busy != nil}
+            class="btn btn-sm btn-error btn-soft"
+          >
+            Disconnect
+          </button>
+          <.google_consent :if={@google_url} url={@google_url} busy={@busy} />
+          <p :if={@google_error} id="google-error" role="alert" class="text-error">{@google_error}</p>
+        </div>
       </.service>
 
       <.service
@@ -272,7 +350,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
 
   attr :form, :any, required: true
   attr :error, :string, required: true
-  attr :checking, :boolean, required: true
+  attr :busy, :atom, required: true, doc: "the service a check runs for; only one at a time"
   attr :replacing, :boolean, required: true
   attr :connected, :boolean, required: true
 
@@ -310,10 +388,59 @@ defmodule RetrievalNodeWeb.SettingsLive do
           your Atlassian account's API tokens</.link>. With scopes, it needs read:jira-user and read:jira-work.
       </p>
       <p :if={@error} id="jira-error" role="alert" class="mb-3 text-error">{@error}</p>
-      <.button variant="primary" disabled={@checking or not @connected}>
-        {if @checking, do: "Checking with Jira…", else: "Connect"}
+      <.button variant="primary" disabled={@busy != nil or not @connected}>
+        {if @busy == :jira, do: "Checking with Jira…", else: "Connect"}
       </.button>
     </.form>
+    """
+  end
+
+  attr :url, :string, required: true
+  attr :busy, :atom, required: true
+
+  # Posts for the same reason as the Jira form: the address holds a code.
+  defp google_consent(assigns) do
+    ~H"""
+    <ol id="google-consent" class="list-decimal space-y-3 pl-5">
+      <li>
+        <.link
+          id="google-consent-link"
+          href={@url}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="link"
+        >
+          Open Google's page</.link>
+        and allow access to Drive, and to its labels if you filter by label.
+        The link works once, for ten minutes.
+      </li>
+      <li>
+        If you then see this site again, you are done: reload this page. If the page doesn't load, because this
+        server runs on another machine, or says you are not connected yet, copy its whole address from the
+        address bar and paste it here:
+        <.form
+          for={%{}}
+          id="google-form"
+          action={~p"/settings"}
+          method="post"
+          phx-submit="finish_google"
+          class="mt-2 max-w-md"
+        >
+          <.input
+            id="google-code"
+            name="google_code"
+            value=""
+            label="Address"
+            placeholder={GoogleConsent.redirect_uri() <> "?state=…&code=…"}
+            autocomplete="off"
+            required
+          />
+          <.button variant="primary" disabled={@busy != nil}>
+            {if @busy == :google, do: "Checking with Google…", else: "Finish"}
+          </.button>
+        </.form>
+      </li>
+    </ol>
     """
   end
 
@@ -322,9 +449,36 @@ defmodule RetrievalNodeWeb.SettingsLive do
   defp jira_status(%{source: :secrets}), do: {:ok, "connected"}
   defp jira_status(%{source: nil}), do: {:off, "not connected"}
 
-  defp google_status([], _drive), do: {:ok, "connected by the environment"}
-  defp google_status(_missing, true), do: {:ok, "static token"}
-  defp google_status(_missing, false), do: {:off, "not connected"}
+  defp google_status({:ok, _source}, _drive, refusal) when refusal != nil,
+    do: {:error, "not working"}
+
+  defp google_status({:ok, :env}, _drive, _), do: {:ok, "connected by the environment"}
+  defp google_status({:ok, :secrets}, _drive, _), do: {:ok, "connected"}
+  defp google_status({:error, _}, true, _), do: {:ok, "static token"}
+  defp google_status({:error, {:secrets, _}}, false, _), do: {:error, "unusable"}
+  defp google_status({:error, _}, false, _), do: {:off, "not connected"}
+
+  defp google_note({:ok, :env}) do
+    "Set by GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REFRESH_TOKEN in the server's environment. " <>
+      "Change them there and restart."
+  end
+
+  defp google_note({:ok, :secrets}), do: "Read-only access, with a token stored on the server."
+
+  defp google_note({:error, {:not_configured, ["GOOGLE_REFRESH_TOKEN"]}}),
+    do: "The OAuth client is set. Connect an account to give it read-only access."
+
+  defp google_note({:error, {:not_configured, vars}}) do
+    "Needs an OAuth client of type Desktop app. Missing in the server's environment: " <>
+      Enum.join(vars -- ["GOOGLE_REFRESH_TOKEN"], ", ") <> "."
+  end
+
+  defp google_note({:error, reason}), do: GoogleConsent.describe(reason)
+
+  defp can_connect_google?({:ok, source}), do: source == :secrets
+
+  defp can_connect_google?({:error, reason}),
+    do: reason == {:not_configured, ["GOOGLE_REFRESH_TOKEN"]}
 
   defp badge(:ok), do: "badge-success"
   defp badge(:off), do: "badge-ghost"

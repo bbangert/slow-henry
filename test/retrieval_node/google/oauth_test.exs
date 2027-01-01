@@ -104,7 +104,7 @@ defmodule RetrievalNode.Google.OAuthTest do
     server = start_owner()
     Req.Test.stub(__MODULE__, &Req.Test.json(&1, %{}))
 
-    assert {:error, {:google_oauth, 200, :unknown}} = OAuth.access_token(server)
+    assert {:error, :invalid_response} = OAuth.access_token(server)
   end
 
   test "any blank or absent setting means not configured, and no request" do
@@ -114,7 +114,7 @@ defmodule RetrievalNode.Google.OAuthTest do
           refresh_token: "GOOGLE_REFRESH_TOKEN"
         ],
         config <- [Keyword.delete(@config, key), Keyword.put(@config, key, "")] do
-      assert OAuth.missing_vars(config) == [var]
+      assert OAuth.status(config) == {:error, {:not_configured, [var]}}
 
       id = System.unique_integer([:positive])
       name = :"oauth_#{id}"

@@ -63,6 +63,11 @@ config :retrieval_node, :jira,
 
 config :retrieval_node, :drive, access_token: "test-token"
 
+# A test that forgets its stub raises instead of reaching the real service.
+for key <- ~w(jira_req_options drive_req_options google_req_options github_req_options)a do
+  config :retrieval_node, key, plug: {Req.Test, RetrievalNode.NoStub}
+end
+
 # Never the dev data directory. Tests that store something use their own.
 config :retrieval_node,
        :data_dir,

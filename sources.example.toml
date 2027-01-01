@@ -56,8 +56,8 @@ pull_requests = true
 # reporter = true   # each is off by default, and changing one re-fetches
 # parent = true     # the project's issues
 
-# Google Docs. Needs GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and
-# GOOGLE_REFRESH_TOKEN. One table, naming what to index: every Doc in scope is
+# Google Docs. Needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, and an account
+# connected on the settings page (or GOOGLE_REFRESH_TOKEN). One table, naming what to index: every Doc in scope is
 # indexed, edits follow within half an hour, and a Doc that leaves the scope (or
 # a scope you narrow here) is dropped from the index.
 # [drive]

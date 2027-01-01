@@ -27,8 +27,23 @@ defmodule RetrievalNodeWeb.SettingsAccess do
 
   defp handle_event(_event, _params, socket) do
     if read_only?(),
-      do: {:halt, put_flash(socket, :error, "Settings are read-only on this server.")},
+      do: {:halt, put_flash(socket, :error, refusal())},
       else: {:cont, socket}
+  end
+
+  @doc "What a refused change is answered with."
+  @spec refusal() :: String.t()
+  def refusal, do: "Settings are read-only on this server."
+
+  @doc "Why `RetrievalNode.Secrets` can't be used, for people."
+  @spec describe_secrets(RetrievalNode.Secrets.reason()) :: String.t()
+  def describe_secrets(reason) when reason in [:unreadable, :not_a_regular_file] do
+    "The server's secrets.toml can't be used (#{reason}). " <>
+      "Repair or remove it in the data directory."
+  end
+
+  def describe_secrets(reason) do
+    "The server can't use its secrets.toml (#{reason}). Check the data directory's owner."
   end
 
   @doc "Says why the controls are missing. Nothing when they aren't."

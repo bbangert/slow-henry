@@ -3,6 +3,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
   use RetrievalNode.DataCase, async: false
   use Oban.Testing, repo: RetrievalNode.Repo
 
+  import ExUnit.CaptureLog
+
   alias RetrievalNode.Chunking.MarkdownImpl
   alias RetrievalNode.Ingest.Jira
   alias RetrievalNode.Ingest.Workers.JiraSync
@@ -74,8 +76,13 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
 
   defp cursor(source), do: Repo.get_by!(SyncState, source_id: source.id).cursor
 
-  defp cursor!(source, cursor),
-    do: Repo.insert!(%SyncState{source_id: source.id, cursor: cursor})
+  # Of the connected account, unless it says otherwise.
+  defp cursor!(source, cursor) do
+    id = "https://jira.test\0test@example.com\0https://jira.test"
+    account = :sha256 |> :crypto.hash(id) |> Base.encode16()
+    cursor = Map.merge(%{"account" => binary_part(account, 0, 16)}, cursor)
+    Repo.insert!(%SyncState{source_id: source.id, cursor: cursor})
+  end
 
   defp staged_keys,
     do: PendingChunk |> Repo.all() |> Enum.map(& &1.natural_key) |> Enum.sort()
@@ -100,7 +107,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
 
     assert staged_keys() == ["jira:ENG-1", "jira:ENG-2"]
 
-    assert cursor(source) == %{
+    assert Map.delete(cursor(source), "account") == %{
+             "fields" => [],
              "resolutiondate_watermark" => "2026-04-01T10:00:00.000+0000"
            }
 
@@ -125,7 +133,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
     first_run = requests()
     assert length(first_run) == @max_pages
 
-    assert cursor(source) == %{
+    assert Map.delete(cursor(source), "account") == %{
              "resolutiondate_watermark" => "2026-03-01T10:00:00.000+0000",
              "resume" => %{
                "since" => "2026-01-10T00:00:00.000+0000",
@@ -207,7 +215,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
 
     assert :ok = run(source)
     assert length(requests()) == 1
-    assert cursor(source) == %{"resolutiondate_watermark" => watermark}
+    assert Map.delete(cursor(source), "account") == %{"resolutiondate_watermark" => watermark}
   end
 
   test "a token handed back unchanged is an error that restarts the pass" do
@@ -404,10 +412,124 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
     refute first["jql"] =~ "resolutiondate >="
 
     # The old watermark is gone, so the interrupted pass resumes inside the new one.
-    assert cursor(source) == %{
+    assert Map.delete(cursor(source), "account") == %{
              "fields" => ["reporter"],
              "resolutiondate_watermark" => "2026-03-01T10:00:00.000+0000",
              "resume" => %{"since" => nil, "page_token" => "t1"}
            }
+  end
+
+  describe "the connected account" do
+    setup do
+      prev = Application.fetch_env!(:retrieval_node, :jira)
+      on_exit(fn -> Application.put_env(:retrieval_node, :jira, prev) end)
+      stub(fn _ -> page([issue("ENG-1")], nil) end)
+    end
+
+    defp connect(url, email \\ "one@example.com", site_url \\ nil) do
+      jira = [base_url: url, email: email, api_token: "test-token", site_url: site_url]
+      Application.put_env(:retrieval_node, :jira, jira)
+    end
+
+    test "another site or user has every issue fetched, the same only what is new" do
+      source = source!()
+
+      for {url, email, incremental?} <- [
+            {"https://one.test", "one@example.com", false},
+            {"https://one.test", "one@example.com", true},
+            {"https://two.test", "one@example.com", false},
+            {"https://two.test", "two@example.com", false},
+            {"https://two.test", "two@example.com", true}
+          ] do
+        connect(url, email)
+        assert :ok = run(source)
+        assert [%{"jql" => jql}] = requests()
+        assert jql =~ "resolutiondate >=" == incremental?
+        refute inspect(cursor(source)) =~ "example.com"
+      end
+    end
+
+    test "one connected during a run is asked by the next one, from the start" do
+      source = source!()
+      connect("https://one.test")
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        conn = Plug.Conn.fetch_query_params(conn)
+        send(self(), {:asked, conn.host, conn.query_params["nextPageToken"]})
+        connect("https://two.test")
+        next = if conn.query_params["nextPageToken"], do: nil, else: "t1"
+        {200, body} = page([issue("ENG-1")], next)
+        Req.Test.json(conn, body)
+      end)
+
+      assert :ok = run(source)
+      assert_received {:asked, "one.test", nil}
+      assert_received {:asked, "one.test", "t1"}
+      one = cursor(source)
+
+      assert :ok = run(source)
+      assert_received {:asked, "two.test", nil}
+      assert cursor(source)["account"] != one["account"]
+    end
+
+    test "issues get their links once the site behind the gateway is known" do
+      source = source!()
+      gateway = "https://api.atlassian.com/ex/jira/cloud"
+
+      for site <- [nil, "https://one.test"] do
+        connect(gateway, "one@example.com", site)
+        Repo.delete_all(PendingChunk)
+        assert :ok = run(source)
+        assert_received {:request, "/ex/jira/cloud/rest/api/3/search/jql", %{"jql" => jql}}
+        refute jql =~ "resolutiondate >="
+        assert Repo.one!(PendingChunk).metadata["url"] == (site && site <> "/browse/ENG-1")
+      end
+    end
+
+    test "an issue that only differs by its site isn't taken for unchanged" do
+      source = source!()
+
+      [one, again, two] =
+        for url <- ["https://one.test", "https://one.test", "https://two.test"] do
+          connect(url)
+          Repo.delete_all(PendingChunk)
+          assert :ok = run(source)
+          Repo.one!(PendingChunk)
+        end
+
+      assert one.raw_content == two.raw_content
+      assert one.natural_key == two.natural_key
+      assert two.metadata["url"] == "https://two.test/browse/ENG-1"
+      assert again.content_hash == one.content_hash
+      assert two.content_hash != one.content_hash
+    end
+
+    test "a search left halfway isn't resumed for another one, or an unknown one" do
+      for account <- ["another", nil] do
+        source = source!()
+
+        cursor!(source, %{
+          "account" => account,
+          "resolutiondate_watermark" => "2026-01-10T00:00:00.000+0000",
+          "resume" => %{"since" => nil, "page_token" => "old"}
+        })
+
+        assert :ok = run(source)
+        assert [request] = requests()
+        refute Map.has_key?(request, "nextPageToken")
+        refute request["jql"] =~ "resolutiondate >="
+        Repo.delete!(source)
+      end
+    end
+
+    test "missing credentials leave the cursor alone" do
+      source = source!()
+      kept = %{"account" => "one", "resolutiondate_watermark" => "2026-01-10"}
+      cursor!(source, kept)
+      connect(nil)
+
+      capture_log(fn -> run(source) end)
+      assert cursor(source) == kept
+    end
   end
 end
