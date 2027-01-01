@@ -148,8 +148,17 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
   defp sync(%Source{id: source_id} = source) do
     state = get_or_create_sync_state(source_id)
+
+    case Credentials.get() do
+      {:ok, credentials} -> sync(source, state, credentials)
+      {:error, {:not_configured, vars}} -> not_configured(source, vars)
+      error -> error
+    end
+  end
+
+  defp sync(source, state, credentials) do
     fields = Jira.enabled_fields(source.config)
-    cursor = cursor_for(state.cursor || %{}, fields, account())
+    cursor = cursor_for(state.cursor || %{}, fields, account(credentials))
 
     {since, page_token} =
       case cursor do
@@ -157,7 +166,16 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
         _ -> {cursor["resolutiondate_watermark"], nil}
       end
 
-    run = %{state: state, cursor: cursor, fields: fields, since: since, page_token: page_token}
+    run = %{
+      # For the whole run, as the cursor belongs to them.
+      credentials: credentials,
+      state: state,
+      cursor: cursor,
+      fields: fields,
+      since: since,
+      page_token: page_token
+    }
+
     pull(source, run, 1)
   end
 
@@ -168,26 +186,19 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   defp cursor_for(cursor, fields, account) do
     same? = cursor["account"] == account and Map.get(cursor, "fields", []) == fields
 
-    if account == nil or same?,
-      do: cursor,
-      else: %{"fields" => fields, "account" => account}
+    if same?, do: cursor, else: %{"fields" => fields, "account" => account}
   end
 
-  # nil without credentials, which the first request reports.
-  defp account do
-    case Credentials.get() do
-      # Also where links go: the gateway's address alone doesn't tell.
-      {:ok, %{base_url: url, email: email} = credentials} ->
-        id = [url, 0, email, 0, Credentials.site_url(credentials) || ""]
-        :sha256 |> :crypto.hash(id) |> Base.encode16() |> binary_part(0, 16)
-
-      {:error, _reason} ->
-        nil
-    end
+  # Also where links go: the gateway's address alone doesn't tell.
+  defp account(%Credentials{base_url: url, email: email} = credentials) do
+    id = [url, 0, email, 0, Credentials.site_url(credentials) || ""]
+    :sha256 |> :crypto.hash(id) |> Base.encode16() |> binary_part(0, 16)
   end
 
   defp pull(source, run, page) do
-    case Jira.fetch_resolved_page(source.identifier, run.since, run.page_token, run.fields) do
+    %{credentials: credentials, since: since, page_token: token, fields: fields} = run
+
+    case Jira.fetch_resolved_page(credentials, source.identifier, since, token, fields) do
       {:ok, issues, next} ->
         run = stage!(source, run, issues, next)
 
@@ -204,9 +215,6 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
       {:snooze, seconds} ->
         {:snooze, seconds}
-
-      {:error, {:not_configured, vars}} ->
-        not_configured(source, vars)
 
       {:error, reason} ->
         failed(run, reason)

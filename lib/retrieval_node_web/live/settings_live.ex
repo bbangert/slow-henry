@@ -26,7 +26,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
   on_mount SettingsAccess
 
   @impl true
-  def mount(_params, _session, socket) do
+  def mount(_params, session, socket) do
     {:ok,
      socket
      |> assign(
@@ -34,6 +34,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
        attempt: 0,
        jira_error: nil,
        busy: nil,
+       browser: GoogleConsent.browser(session),
        google_url: nil,
        google_error: nil,
        github_configured: GitHub.token() != nil,
@@ -118,16 +119,16 @@ defmodule RetrievalNodeWeb.SettingsLive do
   end
 
   def handle_event("connect_google", _params, socket),
-    do: {:noreply, ask_google(socket, &GoogleConsent.start/0)}
+    do: {:noreply, ask_google(socket, &GoogleConsent.start/1)}
 
   def handle_event("disconnect_google", _params, socket),
-    do: {:noreply, ask_google(socket, &GoogleConsent.disconnect/0)}
+    do: {:noreply, ask_google(socket, fn _browser -> GoogleConsent.disconnect() end)}
 
   def handle_event("finish_google", params, socket) do
     answer = params |> text("google_code") |> GoogleConsent.params()
 
     if is_map_key(answer, "state") do
-      {:noreply, ask_google(socket, fn -> GoogleConsent.finish(answer) end)}
+      {:noreply, ask_google(socket, &GoogleConsent.finish(answer, &1))}
     else
       message = "That isn't the address Google sent the browser to. Copy all of it."
       {:noreply, assign(socket, :google_error, message)}
@@ -137,11 +138,11 @@ defmodule RetrievalNodeWeb.SettingsLive do
   def handle_event(_event, _params, socket), do: {:noreply, socket}
 
   # Not in this process: the token's owner may be waiting for Google.
-  defp ask_google(socket, ask) do
+  defp ask_google(%{assigns: %{browser: browser}} = socket, ask) do
     socket
     |> clear_flash()
     |> assign(busy: :google, google_error: nil)
-    |> start_async(:google, ask)
+    |> start_async(:google, fn -> ask.(browser) end)
   end
 
   defp text(%{} = params, name) do
@@ -190,7 +191,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
     case result do
       {:ok, {:url, url}} -> {:noreply, assign(socket, :google_url, url)}
       {:ok, {:ok, message}} -> {:noreply, put_flash(socket, :info, message)}
-      {:ok, {:error, message}} -> {:noreply, assign(socket, :google_error, message)}
+      {:ok, {_error, message}} -> {:noreply, assign(socket, :google_error, message)}
       {:exit, _reason} -> {:noreply, assign(socket, :google_error, "That failed. Try again.")}
     end
   end
@@ -415,7 +416,8 @@ defmodule RetrievalNodeWeb.SettingsLive do
       </li>
       <li>
         If you then see this site again, you are done: reload this page. If the page doesn't load, because this
-        server runs on another machine, copy its whole address from the address bar and paste it here:
+        server runs on another machine, or says you are not connected yet, copy its whole address from the
+        address bar and paste it here:
         <.form
           for={%{}}
           id="google-form"

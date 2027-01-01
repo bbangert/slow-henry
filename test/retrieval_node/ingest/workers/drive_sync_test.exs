@@ -531,6 +531,34 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       assert "drive:b" in staged(source, "raw")
     end
 
+    test "connected during a listing: the next run starts over at once", ctx do
+      %{source: source} = ctx
+      connect("one")
+      indexed!(source, "a")
+      test = self()
+
+      # The Docs of "one" are met before "two", who can't see them, is connected.
+      drive([doc("a")],
+        fail: fn conn ->
+          if conn.request_path == "/drive/v3/changes" and is_nil(Process.get(:switched)) do
+            Process.put(:switched, true)
+            assert self() == test
+            connect("two")
+          end
+
+          nil
+        end
+      )
+
+      assert {{:snooze, 1}, args} = run(source)
+      assert staged(source, "deleted") == []
+
+      drive([doc("b")])
+      assert {:ok, _} = run(source, args)
+      assert staged(source, "deleted") == ["drive:a"]
+      assert "drive:b" in staged(source, "raw")
+    end
+
     test "may have made a cursor that doesn't say whose it is", %{source: source} do
       passed!(source, 3600, nil)
       drive([doc("a")])

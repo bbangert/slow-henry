@@ -34,14 +34,14 @@ defmodule RetrievalNode.Google.ConsentTest do
   end
 
   defp start(server) do
-    {:ok, url} = OAuth.start_consent(@redirect, server)
+    {:ok, url} = OAuth.start_consent(@redirect, "browser", server)
     uri = URI.parse(url)
     assert {uri.scheme, uri.host} == {"https", "accounts.google.com"}
     URI.decode_query(uri.query)
   end
 
   defp finish(server, asked, params \\ %{"code" => "code-1"}),
-    do: OAuth.finish_consent(Map.put(params, "state", asked["state"]), server)
+    do: OAuth.finish_consent(Map.put(params, "state", asked["state"]), "browser", server)
 
   defp stored do
     {:ok, secrets} = Secrets.take(["google_refresh_token"])
@@ -101,7 +101,9 @@ defmodule RetrievalNode.Google.ConsentTest do
   test "a state is needed, and works once", %{server: server} do
     stub(200, @granted)
     code = %{"code" => "code-1"}
-    assert OAuth.finish_consent(Map.put(code, "state", ""), server) == {:error, :invalid_state}
+
+    assert OAuth.finish_consent(Map.put(code, "state", ""), "browser", server) ==
+             {:error, :invalid_state}
 
     replaced = start(server)
     asked = start(server)
@@ -112,12 +114,25 @@ defmodule RetrievalNode.Google.ConsentTest do
           Map.put(code, "state", %{"a" => asked["state"]}),
           Map.put(code, "state", replaced["state"])
         ] do
-      assert OAuth.finish_consent(params, server) == {:error, :invalid_state}
+      assert OAuth.finish_consent(params, "browser", server) == {:error, :invalid_state}
     end
 
     refute_received {:token_request, _}
     assert {:ok, _} = finish(server, asked)
     assert finish(server, asked) == {:error, :invalid_state}
+  end
+
+  test "only the browser that started it can finish it", %{server: server} do
+    stub(200, @granted)
+    asked = start(server)
+    params = %{"code" => "code-1", "state" => asked["state"]}
+
+    for other <- ["another", "", nil],
+        do: assert(OAuth.finish_consent(params, other, server) == {:error, :other_browser})
+
+    refute_received {:token_request, _}
+    assert stored() == nil
+    assert {:ok, _} = finish(server, asked)
   end
 
   test "a state expires", %{server: server} do
@@ -171,7 +186,7 @@ defmodule RetrievalNode.Google.ConsentTest do
     server = start_owner(config)
 
     assert OAuth.status(config) == {:ok, :env}
-    assert OAuth.start_consent(@redirect, server) == {:error, :set_by_environment}
+    assert OAuth.start_consent(@redirect, "browser", server) == {:error, :set_by_environment}
 
     stub(200, @granted)
     {:ok, _} = OAuth.access_token(server)
@@ -180,7 +195,7 @@ defmodule RetrievalNode.Google.ConsentTest do
 
   test "without a client there is no consent" do
     server = start_owner(client_id: "cid")
-    assert {:error, {:not_configured, vars}} = OAuth.start_consent(@redirect, server)
+    assert {:error, {:not_configured, vars}} = OAuth.start_consent(@redirect, "browser", server)
     assert "GOOGLE_CLIENT_SECRET" in vars
   end
 
@@ -203,7 +218,7 @@ defmodule RetrievalNode.Google.ConsentTest do
 
     assert OAuth.status(@client) == error
     assert OAuth.access_token(server) == error
-    assert OAuth.start_consent(@redirect, server) == error
+    assert OAuth.start_consent(@redirect, "browser", server) == error
     assert OAuth.disconnect(server) == error
   end
 
@@ -212,7 +227,7 @@ defmodule RetrievalNode.Google.ConsentTest do
     refute inspect(:sys.get_status(server)) =~ asked["state"]
 
     gone = :"gone_#{System.unique_integer([:positive])}"
-    exit = catch_exit(OAuth.finish_consent(%{"code" => "c0de"}, gone))
+    exit = catch_exit(OAuth.finish_consent(%{"code" => "c0de"}, "browser", gone))
     refute inspect(exit) =~ "c0de"
   end
 end

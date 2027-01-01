@@ -30,6 +30,11 @@ defmodule RetrievalNode.Ingest.JiraConnectTest do
     end)
   end
 
+  defp credentials do
+    {:ok, credentials} = Credentials.get()
+    credentials
+  end
+
   test "a token without scopes works on the site" do
     stub(%{{"you.atlassian.net", @myself} => {200, %{"displayName" => "You"}}})
 
@@ -63,7 +68,7 @@ defmodule RetrievalNode.Ingest.JiraConnectTest do
     assert_received {:request, {"api.atlassian.com", @gateway}, [@basic]}
 
     :ok = Credentials.store(connected)
-    assert {:ok, [issue], nil} = Jira.fetch_resolved_page("ENG", nil, nil)
+    assert {:ok, [issue], nil} = Jira.fetch_resolved_page(credentials(), "ENG", nil, nil)
     assert issue.metadata["url"] == "https://you.atlassian.net/browse/ENG-1"
   end
 
@@ -167,7 +172,7 @@ defmodule RetrievalNode.Ingest.JiraConnectTest do
     assert connect() == {:error, :invalid_response}
 
     :ok = Credentials.store(%Credentials{base_url: "https://a.test", email: "e", api_token: "t"})
-    assert Jira.fetch_resolved_page("ENG", nil, nil) == {:error, :invalid_response}
+    assert Jira.fetch_resolved_page(credentials(), "ENG", nil, nil) == {:error, :invalid_response}
   end
 
   test "no answer at all" do

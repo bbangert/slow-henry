@@ -376,10 +376,12 @@ before, without a scope, until `[drive]` is back.
 
 Google then sends the browser to `http://localhost:<PORT>/google/callback`: it
 accepts only the browser's own machine for a Desktop app. If the browser runs on the
-same machine, you are done. Otherwise, or if the port is published under another number, that
-page doesn't load: copy its whole address from the address bar and paste it in the
-form on the settings page, within ten minutes. The address is useless to anyone
-else, because the code in it can only be exchanged by the server that asked for it.
+same machine and has the settings page open at `localhost`, you are done. Otherwise
+that page doesn't load, or says that you are not connected yet: copy its whole address
+from the address bar and paste it in the form on the settings page, within ten
+minutes. Never give that address to anyone: whoever started the sign-in could connect
+your account with it.
+Only the browser you pressed **Connect** in can finish it.
 
 Connecting another account replaces what is indexed: its Docs in scope are added by
 the next sync, and the Docs it can't see are removed.

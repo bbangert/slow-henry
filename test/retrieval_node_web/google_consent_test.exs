@@ -33,15 +33,17 @@ defmodule RetrievalNodeWeb.GoogleConsentTest do
     Req.Test.allow(__MODULE__, self(), Process.whereis(OAuth))
   end
 
-  defp start do
-    {:url, url} = GoogleConsent.start()
+  # In the browser of `conn`, which the settings page was opened with.
+  defp start(conn) do
+    {:url, url} = conn |> get_session() |> GoogleConsent.browser() |> GoogleConsent.start()
     URI.decode_query(URI.parse(url).query)
   end
 
   defp flash(conn), do: conn.assigns.flash
 
   test "stores the token and leaves the address", %{conn: conn} do
-    asked = start()
+    conn = get(conn, ~p"/settings")
+    asked = start(conn)
     assert asked["redirect_uri"] == "http://localhost:4002/google/callback"
 
     # Whatever the request says its host is.
@@ -66,7 +68,8 @@ defmodule RetrievalNodeWeb.GoogleConsentTest do
   end
 
   test "read-only settings refuse it, whoever started it", %{conn: conn} do
-    asked = start()
+    conn = get(conn, ~p"/settings")
+    asked = start(conn)
     Application.delete_env(:retrieval_node, :settings_writable)
 
     conn = get(conn, ~p"/google/callback?#{%{state: asked["state"], code: "c"}}")
@@ -75,10 +78,33 @@ defmodule RetrievalNodeWeb.GoogleConsentTest do
     assert {:error, _} = OAuth.status()
   end
 
+  # Somebody started it and sent the address to another person.
+  test "another browser can't finish it, and is told what that means", %{conn: conn} do
+    started = get(conn, ~p"/settings")
+    asked = start(started)
+    path = ~p"/google/callback?#{%{state: asked["state"], code: "c"}}"
+
+    for victim <- [build_conn(), get(build_conn(), ~p"/settings")] do
+      answer = get(victim, path)
+      assert text_response(answer, 403) =~ "close this page"
+    end
+
+    refute_received :exchanged
+    assert {:error, _} = OAuth.status()
+
+    # Still good where it was started.
+    assert started |> get(path) |> flash() == %{"info" => "Connected to Google Drive."}
+  end
+
+  test "a page from before browsers had an id asks for a reload" do
+    assert {:error, "Reload this page" <> _} = GoogleConsent.start(nil)
+  end
+
   test "every reason has a description" do
     for reason <- [
           :set_by_environment,
           :invalid_state,
+          :other_browser,
           :denied,
           :drive_not_granted,
           :no_refresh_token,

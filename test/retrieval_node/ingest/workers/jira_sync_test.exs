@@ -449,6 +449,29 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
       end
     end
 
+    test "one connected during a run is asked by the next one, from the start" do
+      source = source!()
+      connect("https://one.test")
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        conn = Plug.Conn.fetch_query_params(conn)
+        send(self(), {:asked, conn.host, conn.query_params["nextPageToken"]})
+        connect("https://two.test")
+        next = if conn.query_params["nextPageToken"], do: nil, else: "t1"
+        {200, body} = page([issue("ENG-1")], next)
+        Req.Test.json(conn, body)
+      end)
+
+      assert :ok = run(source)
+      assert_received {:asked, "one.test", nil}
+      assert_received {:asked, "one.test", "t1"}
+      one = cursor(source)
+
+      assert :ok = run(source)
+      assert_received {:asked, "two.test", nil}
+      assert cursor(source)["account"] != one["account"]
+    end
+
     test "issues get their links once the site behind the gateway is known" do
       source = source!()
       gateway = "https://api.atlassian.com/ex/jira/cloud"

@@ -2,7 +2,7 @@ defmodule RetrievalNodeWeb.GoogleConsent do
   @moduledoc """
   The way back from Google's consent page: to `GoogleController`, or with the
   address of that page pasted in the settings when the browser can't reach this
-  server at `localhost`. Both end in `finish/1`.
+  server at `localhost`. Both end in `finish/2`, in the browser that started it.
   """
   use RetrievalNodeWeb, :verified_routes
 
@@ -20,30 +20,46 @@ defmodule RetrievalNodeWeb.GoogleConsent do
   @spec redirect_uri() :: String.t()
   def redirect_uri, do: "http://localhost:#{Endpoint.struct_url().port}#{~p"/google/callback"}"
 
-  @doc "Starts a consent: the address of Google's page."
-  @spec start() :: {:url | :error, String.t()}
-  def start do
+  @doc """
+  The browser of a session, by an id that `RetrievalNodeWeb.Router` puts there. The
+  session's cookie is signed, and not readable by scripts.
+  """
+  @spec browser(map()) :: String.t() | nil
+  def browser(session), do: session["browser_id"]
+
+  @doc "Starts a consent in `browser`: the address of Google's page."
+  @spec start(String.t() | nil) :: {:url | :error, String.t()}
+  # A page opened before the last update of the server.
+  def start(nil), do: {:error, "Reload this page, then try again."}
+
+  def start(browser) do
     answer(fn ->
-      with {:ok, url} <- OAuth.start_consent(redirect_uri()), do: {:url, url}
+      with {:ok, url} <- OAuth.start_consent(redirect_uri(), browser), do: {:url, url}
     end)
   end
 
-  @doc "Ends it with the parameters Google added to the redirect URI."
-  @spec finish(map()) :: {:ok | :error, String.t()}
-  def finish(params) do
+  @doc """
+  Ends it with the parameters Google added to the redirect URI. `:elsewhere` when it
+  was started in another browser, or in this one at another address of the server.
+  """
+  @spec finish(map(), String.t() | nil) :: {:ok | :error | :elsewhere, String.t()}
+  def finish(params, browser) do
     # A controller's request doesn't go through the guard of the settings page.
     if SettingsAccess.read_only?(),
       do: {:error, SettingsAccess.refusal()},
-      else: answer(fn -> exchange(params) end)
+      else: answer(fn -> exchange(params, browser) end)
   end
 
-  defp exchange(params) do
-    case OAuth.finish_consent(params) do
+  defp exchange(params, browser) do
+    case OAuth.finish_consent(params, browser) do
       {:ok, %{labels: true}} ->
         {:ok, "Connected to Google Drive."}
 
       {:ok, %{labels: false}} ->
         {:ok, "Connected to Google Drive, without access to labels: include_labels won't work."}
+
+      {:error, :other_browser} ->
+        {:elsewhere, describe(:other_browser)}
 
       error ->
         error
@@ -85,6 +101,9 @@ defmodule RetrievalNodeWeb.GoogleConsent do
 
   def describe(:invalid_state),
     do: "This answer from Google doesn't belong to a sign-in that is under way. Start again."
+
+  def describe(:other_browser),
+    do: "This sign-in was started in another browser. Connect from this one instead."
 
   def describe(:denied), do: "Google didn't grant access. Start again to retry."
 

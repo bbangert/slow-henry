@@ -397,6 +397,21 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
       assert status(view, "google") == "connected by the environment"
     end
 
+    test "an address pasted in another browser than the one that started it is refused" do
+      {:ok, view, _html} = live(build_conn(), ~p"/settings")
+      asked = start_google(view)
+      address = "http://localhost/?" <> URI.encode_query(%{state: asked["state"], code: "c0de"})
+
+      {:ok, other, _html} = live(build_conn(), ~p"/settings")
+      render_hook(other, "finish_google", %{"google_code" => address})
+      render_async(other)
+      assert has_element?(other, "#google-error", "another browser")
+      refute_received {:google, _}
+
+      stub_google(200, @granted)
+      assert paste(view, address) =~ "Connected to Google Drive."
+    end
+
     test "nothing else happens while Google is asked", %{conn: conn} do
       test = self()
 

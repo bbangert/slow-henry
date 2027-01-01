@@ -8,6 +8,7 @@ defmodule RetrievalNodeWeb.Router do
   pipeline :browser do
     plug :accepts, ["html"]
     plug :fetch_session
+    plug :put_browser_id
     plug :fetch_live_flash
     plug :put_root_layout, html: {RetrievalNodeWeb.Layouts, :root}
     plug :protect_from_forgery
@@ -19,6 +20,13 @@ defmodule RetrievalNodeWeb.Router do
           "style-src 'self' 'unsafe-inline'; img-src 'self' data:; " <>
           "connect-src 'self'; frame-ancestors 'none'"
     }
+  end
+
+  # Tells this browser from others (RetrievalNodeWeb.GoogleConsent).
+  defp put_browser_id(conn, _opts) do
+    if get_session(conn, "browser_id"),
+      do: conn,
+      else: put_session(conn, "browser_id", Base.url_encode64(:crypto.strong_rand_bytes(32)))
   end
 
   pipeline :api do

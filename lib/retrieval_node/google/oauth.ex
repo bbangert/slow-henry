@@ -17,9 +17,11 @@ defmodule RetrievalNode.Google.OAuth do
 
   ## Consent
 
-  `start_consent/2` returns the Google page to open. Google sends the browser to
-  the redirect URI with a code, which `finish_consent/2` exchanges. The code is
-  bound to this process by PKCE and by `state`, which works once, for ten minutes.
+  `start_consent/3` returns the Google page to open. Google sends the browser to
+  the redirect URI with a code, which `finish_consent/3` exchanges. The code is
+  bound to this process by PKCE and by `state`, which works once, for ten minutes,
+  and only in the browser that started it: else somebody could send the page's
+  address to another person, whose account would then be connected here.
   One consent is pending at a time: starting another one replaces it.
 
   ## Ownership
@@ -66,6 +68,7 @@ defmodule RetrievalNode.Google.OAuth do
           reason()
           | :set_by_environment
           | :invalid_state
+          | :other_browser
           | :denied
           | :no_refresh_token
           | :drive_not_granted
@@ -117,23 +120,27 @@ defmodule RetrievalNode.Google.OAuth do
   @spec last_error(GenServer.server()) :: reason() | nil
   def last_error(server \\ __MODULE__), do: GenServer.call(server, :last_error, @call_timeout)
 
-  @doc "The Google page that asks for access and comes back to `redirect_uri`."
-  @spec start_consent(String.t(), GenServer.server()) ::
+  @doc """
+  The Google page that asks for access and comes back to `redirect_uri`. `browser`
+  is an id of the browser that will open it, and that only it can present.
+  """
+  @spec start_consent(String.t(), String.t(), GenServer.server()) ::
           {:ok, String.t()} | {:error, consent_reason()}
-  def start_consent(redirect_uri, server \\ __MODULE__),
-    do: GenServer.call(server, {:start_consent, redirect_uri}, @call_timeout)
+  def start_consent(redirect_uri, browser, server \\ __MODULE__),
+    do: GenServer.call(server, {:start_consent, redirect_uri, browser}, @call_timeout)
 
   @doc """
   Exchanges the code Google sent to the redirect URI, given that URI's query
   parameters, and stores the refresh token, which is used from then on. Says
-  whether access to Drive labels was granted too.
+  whether access to Drive labels was granted too. `:other_browser` leaves the consent
+  pending for the one that started it.
   """
-  @spec finish_consent(map(), GenServer.server()) ::
+  @spec finish_consent(map(), String.t() | nil, GenServer.server()) ::
           {:ok, %{labels: boolean()}} | {:error, consent_reason()}
-  def finish_consent(params, server \\ __MODULE__) do
+  def finish_consent(params, browser, server \\ __MODULE__) do
     # A function, because a failed call puts the message in the caller's exit
     # reason, which is logged: inspecting a function doesn't show what it holds.
-    GenServer.call(server, {:finish_consent, fn -> params end}, @call_timeout)
+    GenServer.call(server, {:finish_consent, browser, fn -> params end}, @call_timeout)
   end
 
   @doc "Forgets the stored refresh token. The environment's stays."
@@ -167,13 +174,14 @@ defmodule RetrievalNode.Google.OAuth do
 
   def handle_call(:last_error, _from, state), do: {:reply, state.error, state}
 
-  def handle_call({:start_consent, redirect_uri}, _from, state) do
+  def handle_call({:start_consent, redirect_uri, browser}, _from, state) do
     case client(config(state.opts)) do
       {:ok, config} ->
         consent = %{
           state: random(),
           verifier: random(),
           redirect_uri: redirect_uri,
+          browser: browser,
           expires_at: now() + @consent_ttl_s
         }
 
@@ -184,20 +192,25 @@ defmodule RetrievalNode.Google.OAuth do
     end
   end
 
-  def handle_call({:finish_consent, params}, _from, %{consent: consent} = state) do
+  def handle_call({:finish_consent, browser, params}, _from, %{consent: consent} = state) do
     params = params.()
 
-    # Used up by the first answer that carries its `state`, whatever comes of it.
-    if pending?(consent, params) do
-      case redeem(params, consent, state.opts) do
-        {:ok, granted} ->
-          {:reply, {:ok, granted}, %{state | consent: nil, token: nil, error: nil}}
+    cond do
+      not pending?(consent, params) ->
+        {:reply, {:error, :invalid_state}, state}
 
-        error ->
-          {:reply, error, %{state | consent: nil}}
-      end
-    else
-      {:reply, {:error, :invalid_state}, state}
+      consent.browser != browser ->
+        {:reply, {:error, :other_browser}, state}
+
+      # Used up by the first answer that gets here, whatever comes of it.
+      true ->
+        case redeem(params, consent, state.opts) do
+          {:ok, granted} ->
+            {:reply, {:ok, granted}, %{state | consent: nil, token: nil, error: nil}}
+
+          error ->
+            {:reply, error, %{state | consent: nil}}
+        end
     end
   end
 

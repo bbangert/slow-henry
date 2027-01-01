@@ -266,6 +266,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     {outcome, run} =
       run |> for_account() |> seed_cursor() |> then_step(&full_pass/1) |> then_step(&changes/1)
 
+    outcome = if outcome == :ok and account_changed?(run), do: :more, else: outcome
+
     # Even if nothing was staged: an earlier notification may have been lost, and
     # rows that wait count as held, so nothing would stage them again.
     SourceOwner.notify(source.id)
@@ -322,6 +324,12 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       update_cursor!(run, Map.put(cursor, "account", account))
     end
   end
+
+  # Every request uses the account connected just then, so one that was connected
+  # during the run answered a part of it. The next run starts over at once. A run that
+  # failed is tried again anyway.
+  defp account_changed?(%{state: %{cursor: cursor}}),
+    do: Drive.account() not in [nil, cursor["account"]]
 
   defp seed_cursor(%{state: %{cursor: %{"start_page_token" => token}}} = run)
        when is_binary(token),
