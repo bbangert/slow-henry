@@ -48,7 +48,10 @@ defmodule RetrievalNode.Jira.Credentials do
           {:ok, t()} | {:error, {:not_configured, [String.t()]} | {:secrets, Secrets.reason()}}
   def get, do: with({:ok, _source, credentials} <- load(), do: {:ok, credentials})
 
-  @doc "Where the credentials in use come from, nil without any."
+  @doc """
+  Where the credentials in use come from; nil when there are none to use, which
+  `get/0` explains.
+  """
   @spec source() :: :env | :secrets | nil
   def source do
     case load() do

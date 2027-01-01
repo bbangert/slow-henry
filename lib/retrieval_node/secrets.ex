@@ -123,19 +123,26 @@ defmodule RetrievalNode.Secrets do
   # sobelow_skip ["Traversal.FileModule"]
   defp write(secrets) do
     private = path() <> ".tmp"
-    file = Path.join(private, @file_name)
+    body = [@header | secrets |> Enum.sort() |> Enum.map(&line/1)]
 
     with :ok <- File.mkdir_p(RetrievalNode.data_dir()),
          # What an interrupted write left behind.
          {:ok, _} <- remove(private),
          :ok <- File.mkdir(private),
-         :ok <- File.chmod(private, 0o700),
-         :ok <- File.write(file, [@header | secrets |> Enum.sort() |> Enum.map(&line/1)], [:sync]),
-         :ok <- File.chmod(file, 0o600),
-         :ok <- File.rename(file, path()) do
-      _ = File.rmdir(private)
-      :ok
+         :ok <- File.chmod(private, 0o700) do
+      result = replace(Path.join(private, @file_name), body)
+      # Also after a failure: what was refused must not stay on disk.
+      _ = remove(private)
+      result
     end
+  end
+
+  # sobelow: same paths as write/1.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp replace(new, body) do
+    with :ok <- File.write(new, body, [:sync]),
+         :ok <- File.chmod(new, 0o600),
+         do: File.rename(new, path())
   end
 
   # sobelow_skip ["Traversal.FileModule"]

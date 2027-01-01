@@ -90,16 +90,35 @@ defmodule RetrievalNode.Ingest.JiraConnectTest do
     end
   end
 
-  test "refused, and the gateway has no answer either: the site's explanation" do
-    for status <- [404, 500] do
+  test "refused, and the gateway doesn't know the site: the site's explanation" do
+    stub(%{
+      {"you.atlassian.net", @myself} => {401, %{"message" => "site"}},
+      {"you.atlassian.net", @tenant_info} => {200, %{"cloudId" => "c1d-2"}}
+    })
+
+    assert connect() == {:error, {:unauthorized, 401, "site"}}
+  end
+
+  # A good token with scopes gets the same refusal from the site.
+  test "refused, and Atlassian fails to say more: not the token's fault" do
+    for status <- [429, 500, 503], failing <- [:tenant_info, :gateway] do
+      tenant = if failing == :tenant_info, do: {status, %{}}, else: {200, %{"cloudId" => "c1d-2"}}
+
       stub(%{
-        {"you.atlassian.net", @myself} => {401, %{"message" => "site"}},
-        {"you.atlassian.net", @tenant_info} => {200, %{"cloudId" => "c1d-2"}},
+        {"you.atlassian.net", @myself} => {401, %{}},
+        {"you.atlassian.net", @tenant_info} => tenant,
         {"api.atlassian.com", @gateway} => {status, %{}}
       })
 
-      assert connect() == {:error, {:unauthorized, 401, "site"}}
+      assert connect() == {:error, {:jira_http, status}}
     end
+
+    Req.Test.stub(__MODULE__, fn
+      %{request_path: @myself} = conn -> Plug.Conn.send_resp(conn, 401, "")
+      conn -> Req.Test.transport_error(conn, :timeout)
+    end)
+
+    assert {:error, %Req.TransportError{reason: :timeout}} = connect()
   end
 
   test "nothing is sent anywhere but to atlassian.net" do

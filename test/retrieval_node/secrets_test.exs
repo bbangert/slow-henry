@@ -124,6 +124,20 @@ defmodule RetrievalNode.SecretsTest do
     assert Secrets.take(["a"]) == {:ok, %{"a" => "1"}}
   end
 
+  # A data directory so deep that the temporary directory fits in the system's
+  # 4096 byte path limit, but not the file in it.
+  test "what couldn't be stored isn't left on disk", %{data_dir: dir} do
+    missing = 4072 - byte_size(dir)
+    names = List.duplicate("/" <> String.duplicate("d", 199), div(missing, 200) - 1)
+    rest = "/" <> String.duplicate("d", rem(missing, 200) + 99)
+    deep = Enum.join([dir, names, rest, "/" <> String.duplicate("d", 99)])
+    assert byte_size(deep) == 4072
+    Application.put_env(:retrieval_node, :data_dir, deep)
+
+    assert {:error, :enametoolong} = Secrets.put(%{"a" => "s3cret"})
+    assert File.ls!(deep) == []
+  end
+
   test "a data directory that can't be created is an error", %{data_dir: dir} do
     File.write!(dir, "a file, not a directory")
     assert {:error, :enotdir} = Secrets.put(%{"a" => "1"})

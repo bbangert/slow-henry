@@ -130,15 +130,21 @@ defmodule RetrievalNode.Ingest.Jira do
   defp connect_gateway(%Credentials{base_url: site} = credentials, refused) do
     gateway = "https://api.atlassian.com/ex/jira/"
 
-    with id when is_binary(id) <- cloud_id(site),
+    with {:ok, id} <- cloud_id(site),
          {:ok, _, _} = connected <-
            myself(%{credentials | base_url: gateway <> id, site_url: site}) do
       connected
     else
-      {:error, {:unauthorized, _, _}} = explained -> explained
-      _ -> refused
+      {:error, reason} -> if conclusive?(reason), do: {:error, reason}, else: refused
     end
   end
+
+  # Whether the gateway says more than the site's refusal. An outage does: the site
+  # refuses every token with scopes, so the token may well be good.
+  defp conclusive?({:unauthorized, _, _}), do: true
+  defp conclusive?({:jira_http, status}), do: status == 429 or status >= 500
+  defp conclusive?(%{__exception__: true}), do: true
+  defp conclusive?(_reason), do: false
 
   # Without following a redirect: a site that answers with one isn't serving Jira.
   defp myself(credentials) do
@@ -167,10 +173,13 @@ defmodule RetrievalNode.Ingest.Jira do
   defp cloud_id(site) do
     case Req.get(req(site), url: "/_edge/tenant_info", redirect: false) do
       {:ok, %{status: 200, body: %{"cloudId" => id}}} when is_binary(id) ->
-        if id =~ ~r/\A[A-Za-z0-9-]+\z/, do: id
+        if id =~ ~r/\A[A-Za-z0-9-]+\z/, do: {:ok, id}, else: {:error, :invalid_response}
 
-      _ ->
-        nil
+      {:ok, %{status: status}} ->
+        {:error, {:jira_http, status}}
+
+      {:error, reason} ->
+        {:error, request_error(reason)}
     end
   end
 
