@@ -126,6 +126,27 @@ defmodule RetrievalNode.MCP.GetDocumentTest do
     assert err(%{id: "1aBcD_x", repo: "PROJ"}) =~ "document not found"
   end
 
+  test "of two sources that have a document, the first by name is taken, or the one asked for" do
+    for name <- ["B", "A"],
+        do: :drive_folder |> source(name) |> index_other("drive", "doc_id", "d1", "# In #{name}")
+
+    assert %{"content" => "# In A", "repo" => "A"} = ok(%{id: "d1"})
+    assert %{"content" => "# In B", "repo" => "B"} = ok(%{id: "d1", repo: "B"})
+  end
+
+  test "no line is lost or repeated where a long table or code block was split" do
+    table = Enum.map_join(1..300, "\n", &"| row #{&1} | some cell text |")
+    code = Enum.map_join(1..300, "\n", &"  call(#{&1})#{if rem(&1, 9) == 0, do: "\n\n"}")
+    text = "# Long\n\n| a | b |\n| - | - |\n#{table}\n\n```sh\n#{code}\n```\n\nThe end."
+    source = source(:git_repo, "acme/app")
+    assert %{chunks: chunks} = index_pull(source, 5, text)
+    assert chunks > 5
+
+    lines = fn text -> text |> String.split("\n") |> Enum.reject(&(String.trim(&1) == "")) end
+    assert %{"content" => content} = ok(%{id: ".git/pulls/5", repo: "acme/app"})
+    assert lines.(content) == lines.(text)
+  end
+
   test "secrets are redacted in what it returns" do
     jira = source(:jira_project, "PROJ")
     secret = "ghp_" <> String.duplicate("a1B2", 9)
@@ -177,7 +198,7 @@ defmodule RetrievalNode.MCP.GetDocumentTest do
       metadata: %{"path" => "lib/a.ex"}
     })
 
-    assert err(%{id: "lib/a.ex", repo: "acme/app"}) =~ "use get_file"
+    assert err(%{id: "lib/a.ex", repo: "acme/app"}) =~ "get_file"
 
     assert run(GetFile, %{repo: "acme/app", path: ".git/pulls/1"}, true) =~ "get_document"
   end

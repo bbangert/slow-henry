@@ -8,8 +8,9 @@ defmodule RetrievalNode.MCP.Tools.GetDocument do
   `issue_key` (Jira) or `doc_id` (Drive). A GitHub document also needs the hit's `repo`.
 
   Returns `{id, repo, source_type, metadata, content}`. `content` is markdown, put together
-  from what is indexed: as of the last sync, with secrets redacted. Where a long table or
-  code block was split for indexing, it has an extra blank line.
+  from what is indexed: as of the last sync, with the secrets that were found redacted. Its
+  blank lines may differ from the original: one may be added inside a long paragraph,
+  list, table or code block, and repeated ones may be dropped.
   """
   use Anubis.Server.Component, type: :tool
 
@@ -47,7 +48,7 @@ defmodule RetrievalNode.MCP.Tools.GetDocument do
   defp format_error(:repo_not_found), do: "repo not found (see list_repos)"
 
   defp format_error(:document_not_found),
-    do: "document not found — for a file of a repository, use get_file"
+    do: "document not found — check id and repo (files of a repository: get_file)"
 
   defp format_error(message) when is_binary(message), do: message
 end

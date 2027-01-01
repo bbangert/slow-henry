@@ -272,6 +272,18 @@ defmodule RetrievalNodeWeb.MemoryMCPTest do
                ~w(get_document get_file grep list_repos related_code semantic_search)
     end
 
+    test "get_document takes an id alone over /mcp, and needs one" do
+      call = fn args ->
+        rpc("/mcp", "tools/call", %{"name" => "get_document", "arguments" => args})
+      end
+
+      assert {200, %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}}} =
+               call.(%{"id" => "PROJ-1"})
+
+      assert text =~ "document not found"
+      assert {_status, %{"error" => %{"message" => _}}} = call.(%{"repo" => "x"})
+    end
+
     test "GET /memory/mcp is 405" do
       conn = get(build_conn(), "/memory/mcp")
       assert conn.status == 405

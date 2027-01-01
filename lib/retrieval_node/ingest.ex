@@ -89,8 +89,11 @@ defmodule RetrievalNode.Ingest do
   document (`Ingest.GitHubDocs`), which needs `repo`, a Jira issue key or the id of a
   Drive doc. `repo` is as in `list_repos/0`, whose sources are those looked at.
 
-  Chunks don't overlap and cover everything but blank lines. Whether one stood between two
-  chunks is not known, so there always is one, also where a long table was split.
+  Chunks don't overlap and cover everything but blank lines. How many stood between two
+  chunks is not known, so there always is one, also where a long paragraph, list, table or
+  code block was split.
+
+  The first source that has `id`, by type and name, is taken.
   """
   @spec document(String.t(), String.t() | nil) ::
           {:ok, document()} | {:error, :repo_required | :repo_not_found | :document_not_found}
@@ -464,7 +467,7 @@ defmodule RetrievalNode.Ingest do
 
   @doc """
   The chunks of one file of `source`, in file order (`metadata.chunk_index`, written by
-  `Ingest.FileIngest`; chunks ingested before it existed fall back to insertion order).
+  `Ingest.FileIngest`; chunks ingested before it existed come last, in no set order).
   `key` is the file's identity, whatever the source's type. nil if it is blank.
   """
   @spec ordered_file_chunks_query(Source.t(), String.t()) :: Ecto.Query.t() | nil

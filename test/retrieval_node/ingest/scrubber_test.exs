@@ -198,12 +198,21 @@ defmodule RetrievalNode.Ingest.ScrubberTest do
       assert_receive {:degraded, %{count: 1}}
     end
 
-    test "jira text is scanned by regex directly" do
-      assert {:ok, %{scrub_mode: "regex", secrets_status: :clean}} =
+    test "jira text is scanned by both, and by regex without gitleaks" do
+      assert {:ok, %{scrub_mode: "gitleaks_degraded_regex", secrets_status: :clean}} =
                Scrubber.scrub("a normal jira comment", :jira_project)
 
-      assert {:ok, %{scrub_mode: "regex", secrets_status: :redacted}} =
-               Scrubber.scrub("password = #{@aws_key}", :jira_project)
+      text = "password = #{@aws_key}, token glx_only-gitleaks"
+      assert {:ok, %{redacted_content: degraded}} = Scrubber.scrub(text, :jira_project)
+      refute degraded =~ @aws_key
+
+      stub_gitleaks!("glx_only-gitleaks")
+
+      assert {:ok, %{scrub_mode: "gitleaks+regex", redacted_content: redacted}} =
+               Scrubber.scrub(text, :jira_project)
+
+      refute redacted =~ @aws_key
+      refute redacted =~ "glx_only"
     end
 
     # A gitleaks that reports `secret` where the text it scans holds it.

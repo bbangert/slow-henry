@@ -141,8 +141,8 @@ defmodule RetrievalNode.Inventory do
 
   @doc """
   Chunks of one file of a source, in file order (`metadata.chunk_index`, written
-  by `Ingest.FileIngest`; chunks ingested before it existed fall back to
-  insertion order).
+  by `Ingest.FileIngest`; chunks ingested before it existed come last,
+  in no set order).
   """
   def file_chunks(%Source{} = source, key) do
     case Ingest.ordered_file_chunks_query(source, key) do
