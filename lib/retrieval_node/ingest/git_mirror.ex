@@ -986,7 +986,8 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp safe_url(url) when is_binary(url) do
     cond do
       String.starts_with?(url, "-") -> {:error, :invalid_url}
-      String.contains?(url, "::") -> {:error, :invalid_url}
+      # `helper::address` runs git-remote-helper. Not the `::` of an IPv6 address.
+      String.match?(url, ~r{\A[^/@]*::}) -> {:error, :invalid_url}
       String.match?(url, ~r/[[:cntrl:]]/) -> {:error, :invalid_url}
       scp_like?(url) -> {:ok, url}
       not Enum.any?(@allowed_url_schemes, &String.starts_with?(url, &1)) -> {:error, :invalid_url}

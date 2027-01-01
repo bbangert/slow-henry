@@ -102,6 +102,8 @@ defmodule RetrievalNode.SourcesFile do
   # default mirror slug; GitMirror.mirror_path/1 adds Path.safe_relative/1.
   @name_format ~r/\A\.?[A-Za-z0-9][A-Za-z0-9._-]*\z/
   @url_schemes ~w(https:// http:// ssh:// git:// file://)
+  # For a message, without the `://` that `Source.hide_password/1` looks for.
+  @scheme_names "https, http, ssh, git or file (like https://host/path)"
   # Also keeps the key safe to interpolate into JQL.
   @project_format ~r/\A[A-Z][A-Z0-9_]*\z/
   @drive_id_format ~r/\A[A-Za-z0-9_-]+\z/
@@ -581,12 +583,12 @@ defmodule RetrievalNode.SourcesFile do
 
       not Enum.any?(@url_schemes, &String.starts_with?(url, &1)) ->
         # Not quoted: without a known scheme a password in it can't be told apart.
-        {:error,
-         "invalid url for #{inspect(name)}, it must start with #{Enum.join(@url_schemes, " ")}"}
+        {:error, "invalid url for #{inspect(name)}, its scheme must be #{@scheme_names}"}
 
       not Source.host?(url) ->
         {:error,
-         "invalid url for #{inspect(name)}, it needs a host, with nothing after it but a port"}
+         "invalid url for #{inspect(name)}, it needs a host, with nothing after it but a port, " <>
+           "and a password can only be in an https one (with / as %2F)"}
 
       not PathFilter.valid?(Map.get(item, "exclude", [])) ->
         {:error, "`exclude` must be a list of path patterns"}

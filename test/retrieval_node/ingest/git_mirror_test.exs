@@ -435,9 +435,14 @@ defmodule RetrievalNode.Ingest.GitMirrorTest do
             "https://me:s3cret",
             "https://me n:s3cret/a",
             "https://me:a\nb@h/a",
-            "https:///a"
+            "https:///a",
+            "ssh://me:s3cret@h/a",
+            "git://me:s3cret@h/a"
           ],
           do: assert({:error, :invalid_url} = GitMirror.ensure_mirror("evil", url))
+
+      # Nothing listens there.
+      assert {:error, {:git, 128, _}} = GitMirror.ensure_mirror("v6", "git://[::1]:1/a")
     end
   end
 

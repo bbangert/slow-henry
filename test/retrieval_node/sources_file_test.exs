@@ -72,6 +72,9 @@ defmodule RetrievalNode.SourcesFileTest do
             {git.("a", "ssh://git@/a.git"), "invalid url"},
             {git.("a", "file://"), "invalid url"},
             {git.("a", "https://[dead]/a.git"), "invalid url"},
+            {git.("a", "https://me:s3/cret@h/a"), "invalid url"},
+            {git.("a", "ssh://me:s3cret@h/a"), "invalid url"},
+            {git.("a", "git://me:s3cret@h/a"), "invalid url"},
             {git.("a", "https://u@[abc:deadbeef]:1/a.git"), "invalid url"},
             {~s([[git]]\nname = "a"\nurl = "file:me:s3cret://x@h"\n), "invalid url"},
             {~s([[git]]\nname = "a"\nurl = "x://me:s3cret@h"\n), "invalid url"},
@@ -102,9 +105,18 @@ defmodule RetrievalNode.SourcesFileTest do
                SourcesFile.parse(%{"git" => [git("adr", @url_a, %{"active" => "no"})]})
     end
 
+    test "an scp-like url is refused with the schemes there are" do
+      body = ~s([[git]]\nname = "a"\nurl = "git@github.com:o/a.git"\n)
+      assert {:error, error} = SourcesFile.decode("/config/sources.toml", body)
+
+      assert error ==
+               "[[git]] #1: invalid url for \"a\", its scheme must be https, http, ssh, git " <>
+                 "or file (like https://host/path)"
+    end
+
     test "takes every usual form of url" do
       for url <-
-            ~w(https://h/a https://h:8443/a https://me:p:w/d@h:1/a https://@h/a
+            ~w(https://h/a https://h:8443/a https://me:p:w%2Fd@h:1/a https://h/@scope/a file:///srv/a@v1+b.git https://@h/a
                     ssh://git@h:22/~me/a.git ssh://git@[::1]:22/a https://[2001:db8:0:0:0:0:0:1]/a git://h/a file:///srv/a:b.git) do
         assert {:ok, [%{identifier: ^url}]} = SourcesFile.parse(%{"git" => [git("a", url)]})
       end
