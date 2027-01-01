@@ -26,8 +26,6 @@ defmodule RetrievalNode.Ingest.Releases do
   # Commits looked at, and lines listed, pull requests first.
   @max_commits 1000
   @max_lines 300
-  # Releases before it that are compared with, the latest: each is an argument of git.
-  @max_before 500
   @max_bytes 256 * 1024
 
   @list """
@@ -36,7 +34,7 @@ defmodule RetrievalNode.Ingest.Releases do
       releases(first: $first, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          id databaseId tagName isDraft isPrerelease publishedAt updatedAt
+          id databaseId tagName url isDraft isPrerelease publishedAt updatedAt
           tagCommit { oid }
         }
       }
@@ -47,7 +45,7 @@ defmodule RetrievalNode.Ingest.Releases do
   @read """
   query($ids: [ID!]!) {
     nodes(ids: $ids) {
-      ... on Release { id name description url author { login __typename } }
+      ... on Release { id name description author { login __typename } }
     }
   }
   """
@@ -60,6 +58,7 @@ defmodule RetrievalNode.Ingest.Releases do
           id: pos_integer(),
           node_id: String.t(),
           tag: String.t(),
+          url: String.t(),
           prerelease?: boolean(),
           published_at: String.t(),
           updated_at: String.t(),
@@ -113,6 +112,7 @@ defmodule RetrievalNode.Ingest.Releases do
       id: node["databaseId"],
       node_id: node["id"],
       tag: node["tagName"],
+      url: node["url"],
       prerelease?: node["isPrerelease"],
       published_at: node["publishedAt"] || "",
       updated_at: node["updatedAt"],
@@ -122,21 +122,24 @@ defmodule RetrievalNode.Ingest.Releases do
 
   @doc """
   What `release` has that none of the `releases` before it has, those whose commit it
-  contains. `:unknown` if the mirror `slug` doesn't have its commit, yet or any more.
+  contains. `:unknown` if the mirror `slug` doesn't have its commit, yet or any more, or
+  if the messages of the commits are too large to read.
   """
   @spec changes(String.t(), listed(), [listed()]) ::
           {:ok, changes() | :unknown} | {:error, term()}
   def changes(_slug, %{commit: nil}, _releases), do: {:ok, :unknown}
 
   def changes(slug, release, releases) do
-    with {:ok, contained} <- GitMirror.tagged_commits(slug, release.commit),
+    with {:ok, true} <- GitMirror.has_object?(slug, release.commit),
+         {:ok, contained} <- GitMirror.tagged_commits(slug, release.commit),
          before = Enum.filter(releases, &before?(&1, release, contained)),
-         commits = before |> Enum.map(& &1.commit) |> Enum.uniq() |> Enum.take(@max_before),
+         commits = before |> Enum.map(& &1.commit) |> Enum.uniq(),
          {:ok, log} <- GitMirror.log(slug, release.commit, commits, @max_commits) do
       {:ok, log |> Enum.map(&change/1) |> changes(List.first(before))}
     else
-      # Not in the mirror. Anything else, like a timeout, may not last.
-      {:error, {:git, _code, _message}} -> {:ok, :unknown}
+      {:ok, false} -> {:ok, :unknown}
+      # It would be again. Without this, one release would keep out all others.
+      {:error, :output_too_large} -> {:ok, :unknown}
       error -> error
     end
   end
@@ -203,7 +206,7 @@ defmodule RetrievalNode.Ingest.Releases do
 
   defp document(repo, {release, changes}, node, safe) do
     metadata =
-      Map.merge(named(release.tag, node["url"], release.tag in safe), %{
+      Map.merge(named(release, release.tag in safe), %{
         "published_at" => release.published_at,
         "author" => GitHub.login(node["author"]),
         "revision" => revision(release, changes)
@@ -213,11 +216,12 @@ defmodule RetrievalNode.Ingest.Releases do
     %{id: release.id, text: render(repo, release, changes, node), metadata: metadata}
   end
 
-  # Anything can be in a tag, and the url has it too.
-  defp named(tag, url, true),
+  # Anything can be in a tag, and the url has it too. Both are from the same answer, or a
+  # release that got another tag since would have a url that wasn't scanned.
+  defp named(%{tag: tag, url: url}, true),
     do: %{"name" => "Release #{tag}", "release" => tag, "url" => url}
 
-  defp named(_tag, _url, false), do: %{"name" => "Release", "release" => "[REDACTED]"}
+  defp named(_release, false), do: %{"name" => "Release", "release" => "[REDACTED]"}
 
   # A scan takes a tenth of a second, whether of one tag or of all.
   defp without_secrets(tags) do

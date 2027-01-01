@@ -69,6 +69,13 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     git!(src, ["rev-parse", "HEAD"])
   end
 
+  # Without the limits of a command line.
+  defp commit_file!(src, message) do
+    path = src <> "-message"
+    File.write!(path, message)
+    git!(src, ["commit", "-q", "--allow-empty", "--cleanup=verbatim", "-F", path])
+  end
+
   # As `RepoSync` does.
   defp fetch!(src), do: {:ok, _} = GitMirror.ensure_mirror("app", "file://" <> src)
 
@@ -106,6 +113,8 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
         case variables do
           %{"ids" => ids} ->
             send(parent, {:read, ids})
+            # The tag, and the url with it, may not be that of the list any more.
+            refute query =~ "url"
             %{"nodes" => for(id <- ids, do: asked.(Enum.find(releases, &(&1["id"] == id))))}
 
           %{"first" => first} ->
@@ -397,8 +406,7 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
   test "lists at most 300 changes, pull requests first, whatever their encoding", ctx do
     commits = for n <- 1..200, do: "commit #{n}"
     commit!(ctx.src, commits ++ for(n <- 1..150, do: "Change #{n} (##{n})"))
-    File.write!(Path.join(ctx.src, "message"), ["latin ", 0xE9, " (#999)"])
-    git!(ctx.src, ~w(-c i18n.commitEncoding=UTF-8 commit -q --allow-empty -F) ++ ["message"])
+    commit_file!(ctx.src, ["latin ", 0xE9, " (#999)"])
     commit = git!(ctx.src, ["rev-parse", "HEAD"])
     git!(ctx.src, ["tag", "v1"])
     fetch!(ctx.src)
@@ -410,6 +418,56 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     assert length(Regex.scan(~r/^- commit/m, text)) == 149
     assert text =~ "- commit 200\n"
     assert text =~ "\n\nThere are at least 51 more.\n"
+  end
+
+  test "a commit message can hold anything, and any amount of it", ctx do
+    commit!(ctx.src, ["Start"], "v1")
+    forged = "Real\n\nbody \x1eForged change (#999)\x1ftext\x1f"
+    huge = String.duplicate("word ", 20_000) <> "(#8)\n\n" <> String.duplicate("line\n", 20_000)
+    merge = "Merge pull request #9 from a/b\n\nTitle\nmore"
+    for message <- [forged, huge, merge], do: commit_file!(ctx.src, message)
+    commit = git!(ctx.src, ["rev-parse", "HEAD"])
+    fetch!(ctx.src)
+
+    assert {:ok, [merge, huge, forged, start]} = GitMirror.log("app", commit, [], 10)
+    assert merge == %{subject: "Merge pull request #9 from a/b", body: "Title\nmore"}
+    assert huge.subject =~ ~r/^word .*\(#8\)$/
+    assert String.length(huge.subject) <= 1000
+    assert forged.subject == "Real" and forged.body =~ "Forged change"
+    assert start == %{subject: "Start", body: ""}
+
+    # One whose history can't be read has its notes, and doesn't stop the others.
+    one = git!(ctx.src, ["rev-parse", "v1"])
+    commit_file!(ctx.src, "Bomb\n\na" <> String.duplicate("\n", 25_000_000) <> "b")
+    bomb = git!(ctx.src, ["rev-parse", "HEAD"])
+    git!(ctx.src, ["tag", "v2"])
+    fetch!(ctx.src)
+    assert {:error, :output_too_large} = GitMirror.log("app", bomb, [], 10)
+    serve([release(1, "v1", one), release(2, "v2", bomb)])
+    assert :ok = sync(ctx.source)
+    assert %{"v1" => complete, "v2" => notes} = texts(ctx.source)
+    assert complete =~ "- Start" and notes =~ "Notes 2." and not (notes =~ "##")
+    assert :ok = sync(ctx.source)
+    assert length(staged(ctx.source)) == 2
+  end
+
+  test "a damaged mirror fails the sync, and leaves the document as it was", ctx do
+    commit!(ctx.src, ["Start"])
+    # A clone has packs, a fetch single files.
+    fetch!(ctx.src)
+    middle = commit!(ctx.src, ["Middle"])
+    commit = commit!(ctx.src, ["End"], "v1")
+    fetch!(ctx.src)
+    serve([release(1, "v1", commit)])
+    assert :ok = sync(ctx.source)
+    changes(ctx.source)
+
+    {:ok, mirror} = GitMirror.mirror_path("app")
+    <<directory::binary-size(2), file::binary>> = middle
+    File.rm!(Path.join([mirror, "objects", directory, file]))
+    serve([release(1, "v1", commit, %{"updatedAt" => "2026-03-01T00:00:00Z"})])
+    assert {:error, {:git, _, _}} = sync(ctx.source)
+    assert staged(ctx.source) == []
   end
 
   test "nothing of a secret in a tag, a name, the notes or a commit is indexed", ctx do
