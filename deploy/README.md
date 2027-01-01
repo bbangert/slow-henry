@@ -335,8 +335,9 @@ fetched without it.
 
 `git` gets the token through its environment: it is not written to the mirrors,
 passed on a command line or logged. Only `github.com` is covered, not GitHub
-Enterprise Server. When set, it replaces any credential `git` itself has for
-github.com.
+Enterprise Server. When set, it replaces any credential helper `git` itself has
+for github.com. A password written in a source's URL, a `.netrc` entry or a
+configured `http.extraHeader` still wins over it.
 
 The token is read at startup, so restart the server to change it. A repository
 it can't read fails its syncs with a warning that names the repository; the

@@ -135,6 +135,16 @@ defmodule RetrievalNode.Ingest.GitMirror do
       not GitHub.https_url?(url) ->
         error
 
+      # Git uses a password in the URL and never asks for the token.
+      url_password?(url) ->
+        if msg =~ @token_refused,
+          do:
+            {:error,
+             {:github_access,
+              "GitHub refused the password in the source's URL for #{repo_path(url)}: " <>
+                "fix it, or remove it and set GITHUB_TOKEN (git: #{msg})"}},
+          else: error
+
       GitHub.token() && msg =~ @token_refused ->
         {:error,
          {:github_access,
@@ -154,6 +164,8 @@ defmodule RetrievalNode.Ingest.GitMirror do
   end
 
   defp explain_refusal(result, _url), do: result
+
+  defp url_password?(url), do: (URI.parse(url).userinfo || "") =~ ":"
 
   # Without any user:password@ the URL holds.
   defp repo_path(url), do: "github.com#{URI.parse(url).path}"
@@ -491,15 +503,21 @@ defmodule RetrievalNode.Ingest.GitMirror do
     {args, env} = command_args_env(command)
 
     port =
-      Port.open({:spawn_executable, git}, [
-        :binary,
-        :exit_status,
-        :use_stdio,
-        :hide,
-        :stderr_to_stdout,
-        args: args,
-        env: env
-      ])
+      try do
+        Port.open({:spawn_executable, git}, [
+          :binary,
+          :exit_status,
+          :use_stdio,
+          :hide,
+          :stderr_to_stdout,
+          args: args,
+          env: env
+        ])
+      rescue
+        # Its stacktrace holds these options, token included, and would be logged
+        # with the task's crash report.
+        error -> exit({:git_not_started, Exception.message(error)})
+      end
 
     os_pid =
       case Port.info(port, :os_pid) do
@@ -513,7 +531,12 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # A command that contacts a remote must fail instead of prompting, which would
   # hang on a terminal until the timeout, and must fail in English, which
   # explain_refusal/2 reads. github.com also gets the token (see the moduledoc).
-  @remote_env [{~c"GIT_TERMINAL_PROMPT", ~c"0"}, {~c"LC_ALL", ~c"C"}]
+  # An empty GIT_ASKPASS also turns off core.askPass and SSH_ASKPASS dialogs.
+  @remote_env [
+    {~c"GIT_TERMINAL_PROMPT", ~c"0"},
+    {~c"GIT_ASKPASS", ~c""},
+    {~c"LC_ALL", ~c"C"}
+  ]
 
   # The empty helper drops the ones configured elsewhere for github.com, which
   # git would ask first.
@@ -531,8 +554,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp command_args_env({:remote, args, url}) do
     case GitHub.https_url?(url) && GitHub.token() do
       token when is_binary(token) ->
-        # The raw bytes: a charlist of code points would be re-encoded.
-        env = [{~c"RN_GITHUB_TOKEN", :binary.bin_to_list(token)} | @remote_env]
+        env = [{~c"RN_GITHUB_TOKEN", String.to_charlist(token)} | @remote_env]
         {@credential_args ++ args, env}
 
       _ ->

@@ -25,7 +25,7 @@ defmodule RetrievalNode.Ingest.GitMirrorGitHubAuthTest do
     File.write!(Path.join(bin, "git"), """
     #!/bin/sh
     echo "$*" >> "#{dir}/args"
-    echo "prompt=$GIT_TERMINAL_PROMPT" >> "#{dir}/env"
+    echo "prompt=$GIT_TERMINAL_PROMPT askpass=$GIT_ASKPASS locale=$LC_ALL" >> "#{dir}/env"
     if test "$1" = "-c"; then
       for host in github.com evil.example; do
         printf 'protocol=https\\nhost=%s\\n\\n' "$host" |
@@ -110,10 +110,10 @@ defmodule RetrievalNode.Ingest.GitMirrorGitHubAuthTest do
     refute read(dir, "args") =~ "credential"
   end
 
-  test "a remote command never prompts, token or not", %{tmp_dir: dir} do
+  test "a remote command never prompts, and answers in English, token or not", %{tmp_dir: dir} do
     Application.delete_env(:retrieval_node, :github)
     assert {:ok, _} = GitMirror.ensure_mirror("acme/app", @github)
-    assert read(dir, "env") == "prompt=0\n"
+    assert read(dir, "env") == "prompt=0 askpass= locale=C\n"
   end
 
   test "a refused token is explained, without showing it", %{tmp_dir: dir} do
@@ -143,6 +143,16 @@ defmodule RetrievalNode.Ingest.GitMirrorGitHubAuthTest do
     assert message =~ "set GITHUB_TOKEN"
   end
 
+  test "a refused password in the URL is not blamed on the token, nor shown", %{tmp_dir: dir} do
+    reply(dir, "fatal: Authentication failed for '#{@github}/'")
+
+    assert {:error, {:github_access, message}} =
+             GitMirror.ensure_mirror("acme/app", "https://me:old-pat@github.com/acme/app.git")
+
+    assert message =~ "refused the password in the source's URL for github.com/acme/app.git"
+    refute message =~ "old-pat"
+  end
+
   test "any other failure, or any other host's, keeps git's own error", %{tmp_dir: dir} do
     reply(dir, "fatal: unable to access: The requested URL returned error: 502")
     assert {:error, {:git, 128, _}} = GitMirror.ensure_mirror("acme/app", @github)
@@ -151,6 +161,20 @@ defmodule RetrievalNode.Ingest.GitMirrorGitHubAuthTest do
 
     assert {:error, {:git, 128, _}} =
              GitMirror.ensure_mirror("acme/app", "https://gitlab.com/acme/app.git")
+  end
+
+  test "a git that can't be started doesn't log the token" do
+    # Port.open/2 refuses a NUL in an environment variable.
+    Application.put_env(:retrieval_node, :github, token: @token <> "\0")
+
+    log =
+      capture_log(fn ->
+        assert {:error, _} = GitMirror.ensure_mirror("acme/app", @github)
+      end)
+
+    assert log =~ "git_not_started"
+    # The charlist would print as integers, so look for the variable.
+    refute log =~ "RN_GITHUB_TOKEN"
   end
 
   test "a sync of a repository the token can't read fails with a warning", %{tmp_dir: dir} do
