@@ -61,6 +61,9 @@ A multi-arch container image is published for each release:
 [deploy/README.md](deploy/README.md#container-image) for the compose file and
 settings.
 
+The server's `/settings` page shows how to connect Claude Code, VS Code and other MCP
+clients to it.
+
 ## GPU embedding (optional)
 
 By default embeddings run in-process (Bumblebee/EXLA on the CPU). Instead, they can

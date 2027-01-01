@@ -96,6 +96,17 @@ defmodule RetrievalNodeWeb.SettingsLive do
     assign(socket, attempt: attempt, jira_form: to_form(params, id: "jira-form-#{attempt}"))
   end
 
+  # The address this browser reached the server at is one that clients can use too. It ends
+  # up in a shell, and a link to this server can have any name: browsers allow `$(…)` in one.
+  @impl true
+  def handle_params(_params, uri, socket) do
+    uri = URI.parse(uri)
+    plain? = String.match?(uri.host || "", ~r/\A[A-Za-z0-9._:-]+\z/)
+    base = if plain?, do: uri, else: URI.parse(RetrievalNodeWeb.Endpoint.url())
+    url = &URI.to_string(%URI{scheme: base.scheme, host: base.host, port: base.port, path: &1})
+    {:noreply, assign(socket, :mcp, %{code: url.("/mcp"), memory: url.("/memory/mcp")})}
+  end
+
   # The clauses match any params: a crash report shows the arguments that didn't.
   #
   # Nothing else while a check runs: what it stores would undo it.
@@ -281,7 +292,9 @@ defmodule RetrievalNodeWeb.SettingsLive do
     <Layouts.app flash={@flash} active={:settings}>
       <.header>
         Settings
-        <:subtitle>Services the sources in sources.toml can use.</:subtitle>
+        <:subtitle>
+          Services the sources in sources.toml can use. <span id="version">Slow Henry {version()}</span>
+        </:subtitle>
       </.header>
 
       <SettingsAccess.notice read_only={@read_only} />
@@ -386,8 +399,43 @@ defmodule RetrievalNodeWeb.SettingsLive do
           </p>
         </.async_result>
       </section>
+
+      <.mcp code={@mcp.code} memory={@mcp.memory} />
     </Layouts.app>
     """
+  end
+
+  defp version, do: Application.spec(:retrieval_node, :vsn)
+
+  attr :code, :string, required: true
+  attr :memory, :string, required: true
+
+  defp mcp(assigns) do
+    ~H"""
+    <section id="mcp" class="space-y-2 rounded-box border border-base-300 p-4 text-sm">
+      <h2 class="text-base font-semibold">Connect an MCP client</h2>
+      <p class="opacity-70">
+        Two servers over Streamable HTTP, without a login: one searches the index, the other keeps
+        memories for agents. The second is optional.
+      </p>
+      <p>Claude Code:</p>
+      <pre id="mcp-claude" class="select-all overflow-x-auto rounded-box bg-base-200 p-3 text-xs">{"claude mcp add --transport http slow-henry #{@code}\nclaude mcp add --transport http slow-henry-memory #{@memory}"}</pre>
+      <p>VS Code, in <code>.mcp.json</code> at the root of the workspace:</p>
+      <pre id="mcp-vscode" class="select-all overflow-x-auto rounded-box bg-base-200 p-3 text-xs">{vscode(@code, @memory)}</pre>
+      <p>
+        Other clients: add a remote server with the address <code class="select-all">{@code}</code>.
+      </p>
+    </section>
+    """
+  end
+
+  defp vscode(code, memory) do
+    servers = [{"slow-henry", code}, {"slow-henry-memory", memory}]
+
+    servers =
+      for {name, url} <- servers, into: %{}, do: {name, %{type: "http", url: url, tools: ["*"]}}
+
+    Jason.encode!(%{mcpServers: servers}, pretty: true)
   end
 
   attr :form, :any, required: true

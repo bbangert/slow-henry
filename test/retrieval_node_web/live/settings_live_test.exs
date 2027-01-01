@@ -658,6 +658,48 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
     end
   end
 
+  test "MCP clients are told the address the page was opened at", %{conn: conn} do
+    put_env(:settings_writable, false)
+    conn = %{conn | host: "henry.lan", port: 4000}
+    {:ok, view, html} = live(conn, "http://henry.lan:4000/settings?x=1")
+    assert has_element?(view, "#version", to_string(Application.spec(:retrieval_node, :vsn)))
+
+    assert html =~
+             "claude mcp add --transport http slow-henry http://henry.lan:4000/mcp\n" <>
+               "claude mcp add --transport http slow-henry-memory http://henry.lan:4000/memory/mcp"
+
+    json =
+      view |> element("#mcp-vscode") |> render() |> LazyHTML.from_fragment() |> LazyHTML.text()
+
+    assert Jason.decode!(json) == %{
+             "mcpServers" => %{
+               "slow-henry" => %{
+                 "type" => "http",
+                 "url" => "http://henry.lan:4000/mcp",
+                 "tools" => ["*"]
+               },
+               "slow-henry-memory" => %{
+                 "type" => "http",
+                 "url" => "http://henry.lan:4000/memory/mcp",
+                 "tools" => ["*"]
+               }
+             }
+           }
+  end
+
+  test "a host name that a shell would run isn't in the commands", %{conn: conn} do
+    for host <- ["$(id).henry.lan", "`id`.henry.lan", "a;id", "a&id"] do
+      {:ok, view, _html} = live(%{conn | host: host}, "http://#{host}/settings")
+      url = RetrievalNodeWeb.Endpoint.url()
+      assert has_element?(view, "#mcp-claude", "slow-henry #{url}/mcp")
+      assert has_element?(view, "#mcp-claude", "slow-henry-memory #{url}/memory/mcp")
+      refute view |> element("#mcp") |> render() =~ "henry.lan"
+    end
+
+    {:ok, view, _html} = live(%{conn | host: "[fd00::1]", port: 4000}, ~p"/settings")
+    assert has_element?(view, "#mcp-claude", "slow-henry http://[fd00::1]:4000/mcp")
+  end
+
   test "the index section counts chunks of another embedding profile", %{conn: conn} do
     source = Repo.insert!(%Source{source_type: :git_repo, name: "s", identifier: "file:///s.git"})
 
