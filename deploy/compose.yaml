@@ -24,6 +24,9 @@ services:
   app:
     image: ghcr.io/bbangert/slow-henry:latest
     restart: unless-stopped
+    # Docker's 10 seconds can be too short to store GitHub App tokens that are being
+    # refreshed, and the old ones no longer work.
+    stop_grace_period: 1m
     depends_on:
       db:
         condition: service_healthy
@@ -51,6 +54,8 @@ services:
       # GOOGLE_REFRESH_TOKEN: ${GOOGLE_REFRESH_TOKEN}
       # Private GitHub repositories (see README.md, "Private repositories"):
       # GITHUB_TOKEN: ${GITHUB_TOKEN}
+      # Or a GitHub App, connected on the settings page:
+      # GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID}
     ports:
       # The app has no authentication: widen this only on a network you trust.
       - "127.0.0.1:4000:4000"

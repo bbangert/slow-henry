@@ -34,7 +34,8 @@ defmodule RetrievalNode.Secrets do
   """
   @name ~S"[a-z][a-z0-9_]*"
 
-  @type reason :: :invalid_secret | :not_a_regular_file | :unreadable | File.posix()
+  @type reason ::
+          :invalid_secret | :not_a_regular_file | :unreadable | :unavailable | File.posix()
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
@@ -48,12 +49,18 @@ defmodule RetrievalNode.Secrets do
     with {:ok, secrets} <- read(), do: {:ok, Map.take(secrets, names)}
   end
 
-  @doc "Sets every secret in `changes` at once; nil removes one."
+  @doc """
+  Sets every secret in `changes` at once; nil removes one. `:unavailable`: no answer
+  in time, so it may still happen. An error and not an exit, which would take along
+  a caller that holds the only copy of a secret.
+  """
   @spec put(%{String.t() => String.t() | nil}) :: :ok | {:error, reason()}
   def put(changes) when is_map(changes) do
     # A function, because a failed call puts the message in the caller's exit
     # reason, which is logged: inspecting a function doesn't show what it holds.
     GenServer.call(__MODULE__, {:put, fn -> changes end})
+  catch
+    :exit, _reason -> {:error, :unavailable}
   end
 
   @impl true

@@ -1,6 +1,6 @@
 defmodule RetrievalNode.GitHub.Client do
   @moduledoc """
-  One GraphQL request to GitHub with `GitHub.token/0`, and what its answer means
+  One GraphQL request to GitHub with `GitHub.credential/0`, and what its answer means
   for a sync job. While one is rate limited, none is sent for any source (`Cooldown`).
 
   GitHub reports most failures, an exhausted rate limit included, with status 200
@@ -11,8 +11,8 @@ defmodule RetrievalNode.GitHub.Client do
     * `{:error, :rate_limited}`: a secondary rate limit without a time. GitHub's docs
       ask for at least a minute, longer each time, and to give up in the end.
     * `{:error, {:not_configured, vars}}`: no token, and no request was made.
-    * `{:error, {:github_access, message}}`: the token was refused, or can't see
-      the repository or the field asked for.
+    * `{:error, {:github_access, message}}`: the token was refused, can't see the
+      repository or the field asked for, or couldn't be refreshed (no request then).
     * `{:error, :too_costly}`: GitHub gave up on the query (it stops one after 10
       seconds) or didn't answer, or the answer is too big; a smaller page may pass.
     * `{:error, :invalid_cursor}`: the `after` cursor is no longer accepted.
@@ -34,15 +34,19 @@ defmodule RetrievalNode.GitHub.Client do
   @doc "Runs `query` and returns its `data`. An answer with any error is a failure."
   @spec graphql(String.t(), map()) :: {:ok, map()} | failure()
   def graphql(query, variables) do
-    cond do
-      is_nil(GitHub.token()) -> {:error, {:not_configured, ["GITHUB_TOKEN"]}}
-      (seconds = Cooldown.left()) > 0 -> {:snooze, seconds}
-      true -> request(%{query: query, variables: variables})
+    case {GitHub.credential(), Cooldown.left()} do
+      {nil, _} -> {:error, {:not_configured, ["GITHUB_TOKEN"]}}
+      {{:error, message}, _} -> {:error, {:github_access, message}}
+      {_, seconds} when seconds > 0 -> {:snooze, seconds}
+      {credential, 0} -> request(%{query: query, variables: variables}, credential)
     end
   end
 
-  defp request(payload) do
-    case req() |> Req.post(json: payload, into: &collect/2) |> decode() do
+  defp request(payload, {source, token}) do
+    # A function, so that the token is not in the options a crash would print.
+    case req(fn -> {:bearer, token} end)
+         |> Req.post(json: payload, into: &collect/2)
+         |> decode() do
       {:ok, %{status: 200, body: %{"errors" => [_ | _] = errors}} = resp} ->
         failed(resp, errors)
 
@@ -50,6 +54,9 @@ defmodule RetrievalNode.GitHub.Client do
         Cooldown.succeeded()
         if header(resp, "x-ratelimit-remaining") == 0, do: wait(resp)
         {:ok, data}
+
+      {:ok, %{status: 401}} ->
+        {:error, {:github_access, unauthorized(source)}}
 
       {:ok, resp} ->
         refused(resp)
@@ -94,8 +101,10 @@ defmodule RetrievalNode.GitHub.Client do
   defp reason(%Req.TransportError{reason: reason}), do: reason
   defp reason(%struct{}), do: struct
 
-  defp refused(%{status: 401}),
-    do: {:error, {:github_access, "GitHub refused GITHUB_TOKEN (expired or revoked?)"}}
+  defp unauthorized(:env), do: "GitHub refused GITHUB_TOKEN (expired or revoked?)"
+
+  defp unauthorized(:app),
+    do: "GitHub refused the GitHub App (revoked?): connect it again on the settings page"
 
   defp refused(%{status: status}) when status in [502, 504], do: {:error, :too_costly}
   defp refused(%{status: 429} = resp), do: wait(resp)
@@ -170,11 +179,10 @@ defmodule RetrievalNode.GitHub.Client do
 
   defp truncate(text), do: String.slice(text, 0, 300)
 
-  defp req do
+  defp req(auth) do
     [
       url: @url,
-      # A function, so that the token is not in the options a crash would print.
-      auth: fn -> {:bearer, GitHub.token() || ""} end,
+      auth: auth,
       retry: false,
       redirect: false,
       finch: [name: RetrievalNode.Finch]

@@ -149,26 +149,27 @@ defmodule RetrievalNode.SecretsTest do
     assert map_size(secrets) == 20
   end
 
-  test "neither the process nor a failed call shows a secret" do
+  test "a lost writer is an error, and nothing shows a secret" do
     :ok = Secrets.put(%{"a" => "s3cret"})
     refute inspect(:sys.get_status(Secrets)) =~ "s3cret"
 
+    pid = Process.whereis(Secrets)
     :ok = :sys.suspend(Secrets)
-
-    # Waits for the queued write, so that it lands in this test's directory.
-    on_exit(fn ->
-      :sys.resume(Secrets)
-      :sys.get_state(Secrets)
-    end)
-
-    task =
-      Task.Supervisor.async_nolink(RetrievalNode.ChunkTaskSupervisor, fn ->
-        Secrets.put(%{"a" => "s3cret"})
-      end)
-
-    {:messages, [message]} = wait_for_message(Process.whereis(Secrets))
+    task = Task.async(fn -> Secrets.put(%{"a" => "s3cret"}) end)
+    {:messages, [message]} = wait_for_message(pid)
     refute inspect(message) =~ "s3cret"
-    Task.shutdown(task, :brutal_kill)
+
+    # Its supervisor starts another one.
+    Process.exit(pid, :kill)
+    assert Task.await(task) == {:error, :unavailable}
+    wait_for_start(pid)
+  end
+
+  defp wait_for_start(old) do
+    case Process.whereis(Secrets) do
+      pid when pid in [nil, old] -> wait_for_start(old)
+      _new -> :ok
+    end
   end
 
   # Appends directories of at most 200 bytes each, whatever the length of `dir`.

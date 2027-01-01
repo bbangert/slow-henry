@@ -8,6 +8,7 @@ defmodule RetrievalNode.Ingest.GitMirrorGitHubAuthTest do
   alias RetrievalNode.Ingest.GitMirror
   alias RetrievalNode.Ingest.Workers.RepoSync
   alias RetrievalNode.Retrieval.Source
+  alias RetrievalNode.Secrets
 
   @moduletag :tmp_dir
 
@@ -129,6 +130,47 @@ defmodule RetrievalNode.Ingest.GitMirrorGitHubAuthTest do
       assert message =~ refusal
       refute message =~ @token
     end
+  end
+
+  test "the token of a connected GitHub App is used first, and named when refused", %{
+    tmp_dir: dir
+  } do
+    Application.put_env(:retrieval_node, :github, token: @token, client_id: "cid")
+    :ok = Secrets.put(%{"github_access_token" => "app-t0ken"})
+    on_exit(fn -> File.rm_rf!(Secrets.path()) end)
+
+    assert {:ok, _} = GitMirror.ensure_mirror("acme/app", @github)
+    assert read(dir, "calls") =~ "clone token=app-t0ken"
+    refute read(dir, "args") =~ "app-t0ken"
+
+    reply(dir, "remote: Repository not found.")
+    assert {:error, {:github_access, message}} = GitMirror.ensure_mirror("acme/app", @github)
+    assert message =~ "refused the GitHub App for github.com/acme/app.git"
+    refute message =~ "app-t0ken"
+  end
+
+  test "without a valid token of the App, public repositories still sync", %{tmp_dir: dir} do
+    Application.put_env(:retrieval_node, :github, client_id: "cid")
+
+    :ok =
+      Secrets.put(%{
+        "github_access_token" => "app-t0ken",
+        "github_access_token_expires_at" => "1",
+        "github_refresh_token" => "app-ref"
+      })
+
+    on_exit(fn -> File.rm_rf!(Secrets.path()) end)
+
+    RetrievalNode.SecretsCase.github_unreachable()
+
+    capture_log(fn ->
+      assert {:ok, _} = GitMirror.ensure_mirror("acme/app", @github)
+      refute read(dir, "calls") =~ "app-t0ken"
+
+      reply(dir, "fatal: could not read Username for 'https://github.com'")
+      assert {:error, {:github_access, message}} = GitMirror.ensure_mirror("acme/app", @github)
+      assert message =~ "github.com/acme/app.git can't be read: the GitHub App has no valid token"
+    end)
   end
 
   test "a private repository without a token asks for one", %{tmp_dir: dir} do

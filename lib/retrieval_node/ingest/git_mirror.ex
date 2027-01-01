@@ -20,14 +20,14 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
   ## GitHub credentials
 
-  With a `GITHUB_TOKEN` (`RetrievalNode.GitHub`), every command that contacts
+  With a token for GitHub (`RetrievalNode.GitHub`), every command that contacts
   `https://github.com` gets a git credential helper that answers with it. Git
   asks a helper only once the server has refused an anonymous request, and only
   for the host it is set for, so public repositories never see the token and
   neither does a host GitHub might redirect to. The helper is set with `-c`
   (nothing is written to the mirror's config) and reads the token from the git
   process's environment, where it is put at the moment the process is opened:
-  it is never in an argument, a URL, or a closure or message of this app.
+  it is never in an argument or a URL, and a crash report doesn't show it.
 
   Errors surface as `{:error, reason}` tuples so callers need no bare rescue.
   """
@@ -92,14 +92,14 @@ defmodule RetrievalNode.Ingest.GitMirror do
   (empty repo, detached HEAD) leaves `HEAD` unchanged and still succeeds; a failed
   fetch or HEAD update returns the error.
 
-  A GitHub repository that `GITHUB_TOKEN` can't read, or that needs one when none
-  is set, is `{:error, {:github_access, message}}`, which says what to check.
+  A GitHub repository that the token can't read, or that needs one when there is
+  none, is `{:error, {:github_access, message}}`, which says what to check.
   """
   @spec ensure_mirror(repo, String.t()) :: {:ok, String.t()} | {:error, reason}
   def ensure_mirror(slug, url) do
     with {:ok, path} <- mirror_path(slug),
          {:ok, safe_url} <- safe_url(url),
-         {:ok, _out} <- path |> clone_or_fetch(safe_url) |> explain_refusal(safe_url) do
+         {:ok, _out} <- clone_or_fetch(path, safe_url) do
       {:ok, path}
     end
   end
@@ -123,15 +123,23 @@ defmodule RetrievalNode.Ingest.GitMirror do
     end
   end
 
-  # Runs a command that contacts the remote at `url`.
-  defp remote_git(args, url), do: git({:remote, args, url}, [0], network_timeout())
+  # Runs a command that contacts the remote at `url`. The token is asked for once, so
+  # that a refusal names the one that was used.
+  defp remote_git(args, url) do
+    credential = if GitHub.https_url?(url), do: GitHub.credential()
+
+    # A function, which doesn't show what it holds when a crash prints the command.
+    {:remote, args, fn -> credential end}
+    |> git([0], network_timeout())
+    |> explain_refusal(url, credential)
+  end
 
   # GitHub's own wording misleads: a token without read access is told "Write
   # access to repository not granted", and a private repository "not found".
   @token_refused ~r/returned error: 40[13]|Repository not found|not granted|Authentication failed|could not read (Username|Password)/
   @login_needed ~r/could not read (Username|Password)/
 
-  defp explain_refusal({:error, {:git, _code, msg}} = error, url) do
+  defp explain_refusal({:error, {:git, _code, msg}} = error, url, credential) do
     cond do
       not GitHub.https_url?(url) ->
         error
@@ -146,25 +154,47 @@ defmodule RetrievalNode.Ingest.GitMirror do
                 "fix it, or remove it and set GITHUB_TOKEN (git: #{msg})"}},
           else: error
 
-      GitHub.token() && msg =~ @token_refused ->
-        {:error,
-         {:github_access,
-          "GitHub refused GITHUB_TOKEN for #{repo_path(url)}: check that the repository " <>
-            "exists, and that the token is valid, covers it and has Contents read access " <>
-            "(git: #{msg})"}}
-
-      is_nil(GitHub.token()) and msg =~ @login_needed ->
-        {:error,
-         {:github_access,
-          "#{repo_path(url)} is private or does not exist: set GITHUB_TOKEN to a token " <>
-            "with Contents read access to it (git: #{msg})"}}
+      msg =~ @token_refused ->
+        refused(credential, error, msg, url)
 
       true ->
         error
     end
   end
 
-  defp explain_refusal(result, _url), do: result
+  defp explain_refusal(result, _url, _credential), do: result
+
+  defp refused({:env, _token}, _error, msg, url) do
+    {:error,
+     {:github_access,
+      "GitHub refused GITHUB_TOKEN for #{repo_path(url)}: check that the repository " <>
+        "exists, and that the token is valid, covers it and has Contents read access " <>
+        "(git: #{msg})"}}
+  end
+
+  defp refused({:app, _token}, _error, msg, url) do
+    {:error,
+     {:github_access,
+      "GitHub refused the GitHub App for #{repo_path(url)}: check that the repository exists, " <>
+        "that the App is installed on it with Contents read access, and that the account " <>
+        "connected on the settings page can read it. If no private repository syncs, connect " <>
+        "it again (git: #{msg})"}}
+  end
+
+  # Tried without a token, which is enough for a public repository.
+  defp refused({:error, message}, _error, msg, url),
+    do: {:error, {:github_access, "#{repo_path(url)} can't be read: #{message} (git: #{msg})"}}
+
+  defp refused(nil, error, msg, url) do
+    if msg =~ @login_needed do
+      {:error,
+       {:github_access,
+        "#{repo_path(url)} is private or does not exist: connect GitHub on the settings page, " <>
+          "or set GITHUB_TOKEN to a token with Contents read access to it (git: #{msg})"}}
+    else
+      error
+    end
+  end
 
   defp url_password?(url), do: (URI.parse(url).userinfo || "") =~ ":"
 
@@ -634,7 +664,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
   # A command that contacts a remote must fail instead of prompting, which would
   # hang on a terminal until the timeout, and must fail in English, which
-  # explain_refusal/2 reads. github.com also gets the token (see the moduledoc).
+  # explain_refusal/3 reads. github.com also gets the token (see the moduledoc).
   # An empty GIT_ASKPASS also turns off core.askPass dialogs. ssh asks for itself
   # (key passphrase, password, unknown host): send all of its prompts to a program
   # that refuses. GIT_SSH_COMMAND could too, but would replace the operator's own.
@@ -659,9 +689,9 @@ defmodule RetrievalNode.Ingest.GitMirror do
     "#{@credential_key}=#{String.trim(@credential_helper)}"
   ]
 
-  defp command_args_env({:remote, args, url}) do
-    case GitHub.https_url?(url) && GitHub.token() do
-      token when is_binary(token) ->
+  defp command_args_env({:remote, args, credential}) do
+    case credential.() do
+      {source, token} when source in [:app, :env] ->
         env = [{~c"RN_GITHUB_TOKEN", String.to_charlist(token)} | @remote_env]
         {@credential_args ++ args, env}
 

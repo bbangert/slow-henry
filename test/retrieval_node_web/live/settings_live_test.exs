@@ -6,7 +6,8 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
   import ExUnit.CaptureLog
   import Phoenix.LiveViewTest
 
-  alias RetrievalNode.{Embedding, Repo, Secrets}
+  alias RetrievalNode.{Embedding, GitHub, Repo, Secrets}
+  alias RetrievalNode.GitHub.App
   alias RetrievalNode.Google.OAuth
   alias RetrievalNode.Jira.Credentials
   alias RetrievalNode.Retrieval.{Chunk, Source}
@@ -522,6 +523,139 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
     refute has_element?(view, "#disconnect-google")
     assert status(view, "github") == "token set"
     for secret <- ~w(g-s3cret g-t0ken gh-t0ken), do: refute(html =~ secret)
+  end
+
+  describe "GitHub" do
+    setup do
+      put_env(:github, client_id: "cid")
+      put_env(:github_oauth_req_options, plug: {Req.Test, App})
+      on_exit(fn -> App.disconnect() end)
+    end
+
+    defp stub_github(body) do
+      Req.Test.stub(App, &Req.Test.json(&1, body))
+      Req.Test.allow(App, self(), Process.whereis(App))
+    end
+
+    # The page asks again once the tokens' owner says that something changed.
+    defp settle(view) do
+      render_async(view)
+      render_async(view)
+    end
+
+    @device %{"device_code" => "dev-c0de", "user_code" => "WDJB-MJHT", "interval" => 60}
+    @tokens %{"access_token" => "gh-acc", "refresh_token" => "gh-ref", "expires_in" => 28_800}
+
+    test "is connected with a code, and the page follows by itself", %{conn: conn} do
+      stub_github(@device)
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      render_async(view)
+      assert status(view, "github") == "public repositories only"
+
+      view |> element("#connect-github") |> render_click()
+      settle(view)
+      assert has_element?(view, "#github-code", "WDJB-MJHT")
+      assert has_element?(view, ~s(#github-code a[href="https://github.com/login/device"]))
+
+      stub_github(@tokens)
+      send(App, {:poll, :sys.get_state(App).device.ref})
+      assert %{connected: true} = App.status()
+      html = settle(view)
+      assert status(view, "github") == "connected"
+      refute has_element?(view, "#github-code")
+
+      state = inspect(:sys.get_state(view.pid), limit: :infinity, printable_limit: :infinity)
+
+      for secret <- ~w(dev-c0de gh-acc gh-ref),
+          shown <- [html, state],
+          do: refute(shown =~ secret)
+
+      view |> element("#disconnect-github") |> render_click()
+      settle(view)
+      assert status(view, "github") == "public repositories only"
+      assert GitHub.credential() == nil
+    end
+
+    test "a code is gone from open pages when its process restarts", %{conn: conn} do
+      stub_github(@device)
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      render_async(view)
+      view |> element("#connect-github") |> render_click()
+      settle(view)
+      assert has_element?(view, "#github-code")
+
+      :ok = App.subscribe()
+      :ok = Supervisor.terminate_child(RetrievalNode.Supervisor, App)
+      {:ok, _pid} = Supervisor.restart_child(RetrievalNode.Supervisor, App)
+      assert_receive {:github_app, :changed}
+      settle(view)
+      refute has_element?(view, "#github-code")
+    end
+
+    test "a refusal is explained", %{conn: conn} do
+      stub_github(%{"error" => "device_flow_disabled"})
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      view |> element("#connect-github") |> render_click()
+      settle(view)
+      assert has_element?(view, "#github-error", "enable the device flow")
+    end
+
+    test "tokens that no longer work are reported", %{conn: conn} do
+      expired = %{"github_access_token_expires_at" => "1", "github_refresh_token" => "gh-ref"}
+      :ok = Secrets.put(Map.put(expired, "github_access_token", "gh-acc"))
+      stub_github(%{"error" => "bad_refresh_token"})
+      capture_log(fn -> assert {:error, _} = App.token() end)
+
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      render_async(view)
+      assert status(view, "github") == "not working"
+      assert has_element?(view, "#github-failed", "Connect again")
+    end
+
+    test "one that still works is connected, with a warning that it can't be refreshed", ctx do
+      RetrievalNode.SecretsCase.github_unreachable()
+      expires_at = Integer.to_string(System.os_time(:second) + 200)
+
+      :ok =
+        Secrets.put(%{
+          "github_access_token" => "gh-acc",
+          "github_access_token_expires_at" => expires_at,
+          "github_refresh_token" => "gh-ref-unreachable"
+        })
+
+      capture_log(fn -> assert {:ok, "gh-acc"} = App.token() end)
+      {:ok, view, _html} = live(ctx.conn, ~p"/settings")
+      render_async(view)
+      assert status(view, "github") == "connected"
+      assert has_element?(view, "#github-failed", "still works")
+    end
+
+    test "a code isn't shown in read-only mode", %{conn: conn} do
+      stub_github(@device)
+      {:ok, _code} = App.connect()
+      Application.delete_env(:retrieval_node, :settings_writable)
+      {:ok, view, _html} = live(conn, ~p"/settings")
+
+      refute render_async(view) =~ "WDJB-MJHT"
+      refute has_element?(view, "#connect-github")
+    end
+
+    test "every reason has a description" do
+      codes = ~w(access_denied expired_token device_flow_disabled incorrect_client_credentials
+                 bad_refresh_token another)
+
+      for reason <-
+            [
+              {:not_configured, ["GITHUB_CLIENT_ID"]},
+              {:secrets, :eacces},
+              {:github_http, 404},
+              {:github_http, 500},
+              :invalid_response,
+              %Req.TransportError{reason: :timeout}
+            ] ++ Enum.map(codes, &{:github_oauth, &1}) do
+        assert is_binary(RetrievalNodeWeb.SettingsComponents.describe_github(reason))
+      end
+    end
   end
 
   test "the index section counts chunks of another embedding profile", %{conn: conn} do
