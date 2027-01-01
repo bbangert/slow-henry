@@ -180,8 +180,9 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   end
 
   @doc """
-  Stages the deletion of every document of `kind`, indexed or staged, and removes
-  its `key` from the cursor: turned on again, everything is read again.
+  Stages the deletion of every document of `kind`, indexed or staged, and empties
+  its `key` in the cursor: turned on again, everything is read again. The key goes
+  once no document is left, so a deletion the owner gave up on is staged again.
   """
   @spec purge!(Source.t(), String.t(), String.t()) :: :ok
   def purge!(source, kind, key) do
@@ -190,7 +191,10 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
         fn ->
           rows = source |> paths(path(kind, "")) |> Enum.map(&deletion_row(source, &1))
           {:ok, _ids} = PendingChunks.insert_raw_all(rows)
-          SyncCursor.delete!(source.id, key)
+
+          if rows == [],
+            do: SyncCursor.delete!(source.id, key),
+            else: SyncCursor.put!(source.id, %{key => %{}})
         end,
         timeout: PendingChunks.insert_timeout()
       )

@@ -8,7 +8,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   so the next sync stages it again.
 
   With the option off, every indexed one is staged for deletion, without asking
-  GitHub. `due/1` keeps selecting a source until that is done, so turning the
+  GitHub. `due/1` keeps selecting a source until none is left, so turning the
   option off while a sync is running is not lost.
 
   `args["rechunk"]` (`Ingest.Rechunk`) fetches everything again and stages it with

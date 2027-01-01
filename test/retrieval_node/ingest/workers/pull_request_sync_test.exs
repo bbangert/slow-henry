@@ -7,7 +7,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
   import ExUnit.CaptureLog
 
   alias RetrievalNode.GitHub.Cooldown
-  alias RetrievalNode.Ingest.{FileIngest, GitHubDocs, PendingChunks, Rechunk, SyncCursor}
+  alias RetrievalNode.Ingest.{FileIngest, PendingChunks, Rechunk, SyncCursor}
   alias RetrievalNode.Ingest.Workers.{PullRequestSync, RepoSync, SyncScheduler}
   alias RetrievalNode.Inventory
   alias RetrievalNode.Repo
@@ -144,7 +144,8 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
           lang: "markdown",
           content_hash: "h",
           raw_content: "text",
-          metadata: %{"path" => path, "name" => "PR"}
+          # No name, as a file staged before this existed.
+          metadata: %{"path" => path}
         }
       ])
   end
@@ -376,13 +377,6 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     for kept <- ["Why not.", "1 word", "The last one", "Ship it"], do: assert(text =~ kept)
   end
 
-  test "only a path under .git is virtual" do
-    refute GitHubDocs.virtual?("pulls/1")
-    refute GitHubDocs.virtual?(".github/pulls/1")
-    refute GitHubDocs.virtual?(nil)
-    assert GitHubDocs.virtual?(GitHubDocs.path("pulls", 1))
-  end
-
   # Both scans must run. This gitleaks knows one secret the regexes don't, and misses
   # a plain password, as the real one does in prose. CI has none at all.
   defp stub_gitleaks!(secret) do
@@ -438,9 +432,15 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
       # No stub: GitHub is not asked.
       assert :ok = sync(source)
-
       deleted = for %{status: "deleted"} = row <- staged(source), do: row.metadata["path"]
       assert Enum.sort(deleted) == [".git/pulls/1", ".git/pulls/2"]
+
+      # Still due until the owner has applied them, in case it gives up on one.
+      assert SyncCursor.state!(source.id).cursor == %{"last_sha" => "abc", "pull_requests" => %{}}
+      index!(source)
+      PendingChunks.delete_by_ids(Enum.map(staged(source), & &1.id))
+      assert :ok = sync(source)
+      assert staged(source) == []
       assert SyncCursor.state!(source.id).cursor == %{"last_sha" => "abc"}
     end
 

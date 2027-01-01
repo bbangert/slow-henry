@@ -302,9 +302,8 @@ defmodule RetrievalNode.Ingest.FileIngest do
 
   # A GitHub document goes by its name ("PR #12"): its path names no file.
   defp file_prefix(row) do
-    if github_doc?(row),
-      do: row.metadata["name"],
-      else: Map.get(row.metadata || %{}, "path") || row.natural_key
+    metadata = row.metadata || %{}
+    (github_doc?(row) && metadata["name"]) || metadata["path"] || row.natural_key
   end
 
   # Assigns each entity/reference to the chunk containing it: by byte range when
