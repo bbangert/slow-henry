@@ -629,7 +629,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
     end
   end
 
-  # Shared by run_git/4 (buffered) and run_grep/2 (streaming): opens git as a raw
+  # Shared by run_git/5 (buffered) and run_grep/2 (streaming): opens git as a raw
   # Port and captures its OS pid so an early-termination path (grep budget, or a
   # git_timeout on either) can SIGKILL the process directly — see the module doc
   # / @default_git_timeout comment for why Port.close/1 alone isn't enough.
@@ -762,7 +762,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
     end
   end
 
-  # `grep`'s streaming counterpart to `run_git/4`. Same task wrapper, but the
+  # `grep`'s streaming counterpart to `run_git/5`. Same task wrapper, but the
   # task body reads the Port itself (via grep_receive/6) instead of buffering to
   # completion, so it can also stop early — and SIGKILL — on a byte/match budget.
   defp run_grep(git, args) do
@@ -832,9 +832,16 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # is waiting for a result, so release the port, SIGKILL git, and exit :normal
   # (a :temporary task exiting normally logs nothing).
   defp abandon_git(port, os_pid) do
-    Port.close(port)
+    close_port(port)
     kill_os_pid(os_pid)
     exit(:normal)
+  end
+
+  # It is closed already if git has just ended, with its last output still unread.
+  defp close_port(port) do
+    Port.close(port)
+  rescue
+    ArgumentError -> true
   end
 
   defp remaining_ms(%{deadline: deadline}),
@@ -845,7 +852,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp collect_git(port, os_pid, %{caller_mref: mref} = guard, chunks, left) do
     receive do
       {^port, {:data, chunk}} when byte_size(chunk) > left ->
-        Port.close(port)
+        close_port(port)
         kill_os_pid(os_pid)
         :too_large
 
@@ -885,7 +892,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
           # arbitrarily), so SIGKILL the OS process directly too. Killing right
           # here, at the moment we decide to stop, means os_pid still names the
           # git process we're abandoning — pid reuse is not a practical race.
-          Port.close(port)
+          close_port(port)
           kill_os_pid(os_pid)
           {:ok, complete_records(chunks), true}
         else

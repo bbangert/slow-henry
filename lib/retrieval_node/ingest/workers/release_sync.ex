@@ -11,7 +11,7 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   is no longer listed. What is staged counts as indexed. A run stops after 240 documents
   and the next one continues: they go by id, the highest first, and the cursor has the
   last one done, of a `pass` or of a `rechunk`, which stages every one. What is new or
-  changes behind it waits for the next pass.
+  changes behind it waits for the next pass. A pass that fails begins again.
 
   One published since `RepoSync` last fetched is indexed without its changes, and again
   once the mirror has its commit. Without a mirror, the job fails and is tried again. One
@@ -92,10 +92,17 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   defp stage(_batches, _sync, _cursor, batch) when batch > @max_batches, do: {:snooze, 1}
 
   defp stage([releases | batches], sync, cursor, batch) do
-    with {:ok, rows} <- rows(releases, sync, is_map_key(cursor, "rechunk")) do
-      cursor = Map.put(cursor, position(cursor), %{"after" => List.last(releases).id})
-      GitHubDocs.stage!(sync.source, @key, rows, cursor)
-      stage(batches, sync, cursor, if(rows == [], do: batch, else: batch + 1))
+    case rows(releases, sync, is_map_key(cursor, "rechunk")) do
+      {:ok, rows} ->
+        cursor = Map.put(cursor, position(cursor), %{"after" => List.last(releases).id})
+        GitHubDocs.stage!(sync.source, @key, rows, cursor)
+        stage(batches, sync, cursor, if(rows == [], do: batch, else: batch + 1))
+
+      # One that fails every time must not keep out what is published later: the next
+      # pass begins with it. What was staged is not staged again.
+      failure ->
+        SyncCursor.put!(sync.source.id, %{@key => Map.delete(cursor, "pass")})
+        failure
     end
   end
 

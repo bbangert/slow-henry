@@ -101,7 +101,7 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
 
   # Lists the releases, the last created first, and reads them, only with the fields
   # asked for. Reports what is read.
-  defp serve(releases) do
+  defp serve(releases, missing \\ []) do
     parent = self()
 
     Req.Test.stub(__MODULE__, fn conn ->
@@ -115,7 +115,8 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
             send(parent, {:read, ids})
             # The tag, and the url with it, may not be that of the list any more.
             refute query =~ "url"
-            %{"nodes" => for(id <- ids, do: asked.(Enum.find(releases, &(&1["id"] == id))))}
+            found = Enum.reject(releases, &(&1["id"] in missing))
+            %{"nodes" => Enum.map(ids, &node(found, &1, asked))}
 
           %{"first" => first} ->
             assert query =~ "releases(" and query =~ "field: CREATED_AT, direction: DESC"
@@ -129,6 +130,11 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
 
       Req.Test.json(conn, %{"data" => data})
     end)
+  end
+
+  defp node(releases, id, asked) do
+    release = Enum.find(releases, &(&1["id"] == id))
+    release && asked.(release)
   end
 
   defp sync(source), do: perform_job(ReleaseSync, %{"source_id" => source.id})
@@ -287,6 +293,47 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     assert :ok = sync(ctx.source)
     assert length(staged(ctx.source)) == 10
     assert SyncCursor.get(ctx.source.id, "releases") == %{}
+  end
+
+  test "a pass that fails begins again, with what is published since", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    # The unfinished pass is at 9, and GitHub no longer finds the next one by its node.
+    SyncCursor.put!(ctx.source.id, %{"releases" => %{"pass" => %{"after" => 9}}})
+    listed = for n <- 1..20, do: release(n, "v#{n}", commit)
+    serve(listed, ["RE_8"])
+    assert {:error, :item_missing} = sync(ctx.source)
+    assert SyncCursor.get(ctx.source.id, "releases") == %{}
+    assert {:error, :item_missing} = sync(ctx.source)
+
+    assert for(row <- staged(ctx.source), do: row.metadata["release"]) ==
+             for(n <- 20..13//-1, do: "v#{n}")
+  end
+
+  test "a re-chunk during a pass stages every one", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    serve(for n <- 1..5, do: release(n, "v#{n}", commit))
+    SyncCursor.put!(ctx.source.id, %{"releases" => %{"pass" => %{"after" => 3}}})
+    GitHubDocs.rechunk!(ctx.source, "releases")
+    assert :ok = sync(ctx.source)
+    forced = for %{force: true} = row <- staged(ctx.source), do: row.metadata["release"]
+    assert forced == ~w(v5 v4 v3 v2 v1)
+    assert SyncCursor.get(ctx.source.id, "releases") == %{}
+  end
+
+  test "long notes are kept whole, and what has no room is counted", ctx do
+    commit = commit!(ctx.src, for(n <- 1..50, do: "commit #{n}"), "v1")
+    fetch!(ctx.src)
+    # Room for a few lines of about 12 bytes.
+    notes = String.duplicate("x", 256 * 1024 - 400)
+    serve([release(1, "v1", commit, %{"description" => notes})])
+    assert :ok = sync(ctx.source)
+    assert [%{raw_content: text}] = staged(ctx.source)
+    assert byte_size(text) <= 256 * 1024 and text =~ notes
+    listed = length(Regex.scan(~r/^- commit/m, text))
+    assert listed in 1..20
+    assert text =~ "There are at least #{50 - listed} more.\n"
   end
 
   test "one that is back before its deletion is applied stays", ctx do
