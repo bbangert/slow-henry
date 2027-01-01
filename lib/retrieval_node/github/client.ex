@@ -3,6 +3,8 @@ defmodule RetrievalNode.GitHub.Client do
   One GraphQL request to GitHub with `GitHub.token/0`, and what its answer means
   for a sync job.
 
+  While one request is rate limited, none is sent for any source (`Cooldown`).
+
   GitHub reports most failures, an exhausted rate limit included, with status 200
   and an `errors` list, so both are read here:
 
@@ -23,6 +25,7 @@ defmodule RetrievalNode.GitHub.Client do
   """
 
   alias RetrievalNode.GitHub
+  alias RetrievalNode.GitHub.Cooldown
 
   @url "https://api.github.com/graphql"
   # No limit of GitHub's lasts longer: a bigger value would be a mistake, and the
@@ -35,9 +38,11 @@ defmodule RetrievalNode.GitHub.Client do
   @doc "Runs `query` and returns its `data`. An answer with any error is a failure."
   @spec graphql(String.t(), map()) :: {:ok, map()} | failure()
   def graphql(query, variables) do
-    if GitHub.token(),
-      do: request(%{query: query, variables: variables}),
-      else: {:error, {:not_configured, ["GITHUB_TOKEN"]}}
+    cond do
+      is_nil(GitHub.token()) -> {:error, {:not_configured, ["GITHUB_TOKEN"]}}
+      (seconds = Cooldown.left()) > 0 -> {:snooze, seconds}
+      true -> request(%{query: query, variables: variables})
+    end
   end
 
   defp request(payload) do
@@ -137,8 +142,14 @@ defmodule RetrievalNode.GitHub.Client do
         do: header(resp, "x-ratelimit-reset") - System.os_time(:second) + 1
 
     case Enum.reject([header(resp, "retry-after"), reset], &is_nil/1) do
-      [] -> {:error, :rate_limited}
-      waits -> {:snooze, waits |> Enum.max() |> max(1) |> min(@max_wait)}
+      [] ->
+        Cooldown.start(60)
+        {:error, :rate_limited}
+
+      waits ->
+        seconds = waits |> Enum.max() |> max(1) |> min(@max_wait)
+        Cooldown.start(seconds)
+        {:snooze, seconds}
     end
   end
 

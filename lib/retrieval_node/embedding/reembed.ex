@@ -126,18 +126,24 @@ defmodule RetrievalNode.Embedding.Reembed do
     end
   end
 
-  # Waits for a running pull request sync before queuing anything: both syncs start
-  # over each time this asks for them.
+  # Queues both syncs or, while one of them is running, neither: each starts over
+  # every time this asks for it.
   defp full_resync(source) do
     due = Source |> where(id: ^source.id) |> PullRequestSync.due() |> Repo.all()
 
-    with false <- due != [] and PullRequestSync.running?(source.id),
-         {:ok, %{busy: []}} <- Ingest.force_full_resync_git_source(source),
-         {:ok, %{busy: []}} <- Ingest.enqueue_resync(due, PullRequestSync, %{"rechunk" => true}) do
-      :ok
-    else
+    Repo.transaction(fn ->
+      with {:ok, %{busy: []}} <- Ingest.force_full_resync_git_source(source),
+           {:ok, %{busy: []}} <- Ingest.enqueue_resync(due, PullRequestSync, %{"rechunk" => true}) do
+        :ok
+      else
+        {:ok, _busy} -> Repo.rollback(:busy)
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      {:error, :busy} -> {:snooze, @busy_snooze_s}
       {:error, reason} -> {:error, reason}
-      _busy -> {:snooze, @busy_snooze_s}
     end
   end
 

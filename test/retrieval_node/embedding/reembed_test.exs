@@ -451,6 +451,7 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       {:ok, job} = Oban.insert(PullRequestSync.new(%{"source_id" => source.id}))
       Repo.update_all(where(Oban.Job, id: ^job.id), set: [state: "executing"])
       assert {:snooze, _} = Reembed.hand_over(source.id)
+      # Not the files' alone: the next try would queue them again.
       refute_enqueued(worker: RepoSync)
 
       Repo.delete!(job)

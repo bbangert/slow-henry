@@ -3,7 +3,7 @@ defmodule RetrievalNode.GitHubClientTest do
   use ExUnit.Case, async: false
 
   alias RetrievalNode.GitHub
-  alias RetrievalNode.GitHub.Client
+  alias RetrievalNode.GitHub.{Client, Cooldown}
 
   @token "github_pat_very_secret"
 
@@ -14,10 +14,14 @@ defmodule RetrievalNode.GitHubClientTest do
       on_exit(fn -> Application.put_env(:retrieval_node, key, prev) end)
     end
 
+    on_exit(&Cooldown.clear/0)
+
     :ok
   end
 
   defp answer(status, body, headers \\ []) do
+    Cooldown.clear()
+
     Req.Test.stub(Client, fn conn ->
       conn = Enum.reduce(headers, conn, fn {k, v}, c -> Plug.Conn.put_resp_header(c, k, v) end)
       conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
@@ -70,6 +74,22 @@ defmodule RetrievalNode.GitHubClientTest do
     assert answer(200, limited) == {:error, :rate_limited}
     assert answer(429, %{}) == {:error, :rate_limited}
     assert answer(429, %{}, [{"retry-after", "Fri, 01 Jan 2027"}]) == {:error, :rate_limited}
+  end
+
+  test "a rate limit holds back every request, until the later of its times" do
+    assert answer(429, %{}, [{"retry-after", "300"}]) == {:snooze, 300}
+    # No stub call: a request would succeed.
+    Req.Test.stub(Client, &Req.Test.json(&1, %{"data" => %{}}))
+    assert {:snooze, seconds} = Client.graphql("q", %{})
+    assert seconds in 290..300
+    Cooldown.start(10)
+    assert Cooldown.left() > 200
+
+    assert answer(429, %{}) == {:error, :rate_limited}
+    assert Cooldown.left() in 55..60
+    Cooldown.clear()
+    Req.Test.stub(Client, &Req.Test.json(&1, %{"data" => %{}}))
+    assert Client.graphql("q", %{}) == {:ok, %{}}
   end
 
   test "the last request the limit allows is an answer like any other" do

@@ -23,13 +23,15 @@ defmodule RetrievalNode.Ingest.GitHub do
 
   alias RetrievalNode.GitHub.Client
 
+  # Listed per request.
+  @listed 25
   # What is read of each pull request.
   @comments 100
   @reviews 50
   # {pull requests, comments, reviews} per request. GitHub allows 100 of each, but
   # stops a query after 10 seconds: then the next, smaller, size is tried. With the
-  # last one, the rest of the discussion takes more requests (`complete/3`).
-  @page_sizes [
+  # last one, the rest of the discussion takes more requests (`complete/2`).
+  @sizes [
     {25, @comments, @reviews},
     {5, @comments, @reviews},
     {1, @comments, @reviews},
@@ -44,25 +46,31 @@ defmodule RetrievalNode.Ingest.GitHub do
   # What a document has besides its introduction and its entries.
   @headings "\n\n## Comments\n\n## Reviews\n"
 
-  @pull_requests """
-  query($owner: String!, $name: String!, $order: IssueOrder!, $after: String,
-        $first: Int!, $comments: Int!, $reviews: Int!,
-        $commentsAfter: String, $reviewsAfter: String) {
+  @list """
+  query($owner: String!, $name: String!, $order: IssueOrder!, $first: Int!, $after: String) {
     repository(owner: $owner, name: $name) {
-      items: pullRequests(states: MERGED, first: $first, after: $after,
-                          orderBy: $order) {
+      items: pullRequests(states: MERGED, first: $first, after: $after, orderBy: $order) {
         pageInfo { hasNextPage endCursor }
-        nodes {
-          number title body url mergedAt updatedAt
-          author { login __typename }
-          comments(first: $comments, after: $commentsAfter) {
-            pageInfo { hasNextPage endCursor }
-            nodes { body isMinimized author { login __typename } }
-          }
-          reviews(first: $reviews, after: $reviewsAfter) {
-            pageInfo { hasNextPage endCursor }
-            nodes { body state isMinimized author { login __typename } }
-          }
+        nodes { id updatedAt }
+      }
+    }
+  }
+  """
+
+  @read """
+  query($ids: [ID!]!, $comments: Int!, $reviews: Int!,
+        $commentsAfter: String, $reviewsAfter: String) {
+    nodes(ids: $ids) {
+      ... on PullRequest {
+        id number title body url mergedAt
+        author { login __typename }
+        comments(first: $comments, after: $commentsAfter) {
+          pageInfo { hasNextPage endCursor }
+          nodes { body isMinimized author { login __typename } }
+        }
+        reviews(first: $reviews, after: $reviewsAfter) {
+          pageInfo { hasNextPage endCursor }
+          nodes { body state isMinimized author { login __typename } }
         }
       }
     }
@@ -74,85 +82,101 @@ defmodule RetrievalNode.Ingest.GitHub do
                 gemini-code-assist sourcery-ai greptile-apps ellipsis-dev
                 qodo-merge-pro devin-ai-integration cursor claude)
 
+  @type listed :: %{id: String.t(), updated_at: String.t()}
   @type pull_request :: %{
           number: pos_integer(),
           url: String.t(),
           merged_at: String.t(),
-          updated_at: String.t(),
           author: String.t(),
           reviewers: [String.t()],
           text: String.t()
         }
 
   @doc """
-  One page of the merged pull requests of `{owner, name}`, after the cursor
+  Lists one page of the merged pull requests of `{owner, name}`, after the cursor
   `after_cursor` (nil for the first page): latest update first, or in the order they
   were `:created`. Returns them with the next page's cursor, nil on the last one.
   """
-  @spec merged_pull_requests({String.t(), String.t()}, :updated | :created, String.t() | nil) ::
-          {:ok, [pull_request()], String.t() | nil} | Client.failure()
-  def merged_pull_requests({owner, name} = repo, order, after_cursor) do
-    variables = %{owner: owner, name: name, order: @orders[order], after: after_cursor}
+  @spec list_merged({String.t(), String.t()}, :updated | :created, String.t() | nil) ::
+          {:ok, [listed()], String.t() | nil} | Client.failure()
+  def list_merged({owner, name}, order, after_cursor) do
+    variables = %{
+      owner: owner,
+      name: name,
+      order: @orders[order],
+      first: @listed,
+      after: after_cursor
+    }
 
-    with {:ok, nodes, next} <- page(@pull_requests, variables, @page_sizes),
-         do: {:ok, Enum.map(nodes, &pull_request(repo, &1)), next}
-  end
-
-  defp page(query, variables, [{first, comments, reviews} | smaller]) do
-    sized = Map.merge(variables, %{first: first, comments: comments, reviews: reviews})
-
-    with {:ok, nodes, info} <- items(query, sized),
-         {:ok, nodes} <- complete(query, sized, nodes) do
-      next = if info["hasNextPage"], do: info["endCursor"]
-
-      # Following it would read this page for ever.
-      if next && next == variables.after,
-        do: {:error, :invalid_cursor},
-        else: {:ok, nodes, next}
-    else
-      {:error, :too_costly} when smaller != [] -> page(query, variables, smaller)
-      failure -> failure
-    end
-  end
-
-  defp items(query, variables) do
-    case Client.graphql(query, variables) do
+    case Client.graphql(@list, variables) do
       {:ok, %{"repository" => %{"items" => %{"nodes" => nodes, "pageInfo" => info}}}} ->
-        {:ok, Enum.reject(nodes, &is_nil/1), info}
+        listed = for %{} = n <- nodes, do: %{id: n["id"], updated_at: n["updatedAt"]}
+        next = if info["hasNextPage"], do: info["endCursor"]
+        # Following the same cursor would read this page for ever.
+        if next && next == after_cursor, do: {:error, :invalid_cursor}, else: {:ok, listed, next}
 
       {:ok, _no_repository} ->
-        {:error,
-         {:github_access, "GitHub returned nothing for #{variables.owner}/#{variables.name}"}}
+        {:error, {:github_access, "GitHub returned nothing for #{owner}/#{name}"}}
 
       failure ->
         failure
     end
   end
 
-  # Reads the rest of the discussion of a page that asked for only a part of it.
-  defp complete(query, %{comments: size} = variables, [node]) when size < @comments do
-    if more?(node, "comments", @comments) or more?(node, "reviews", @reviews) do
-      rest =
-        Map.merge(variables, %{
-          commentsAfter: node["comments"]["pageInfo"]["endCursor"],
-          reviewsAfter: node["reviews"]["pageInfo"]["endCursor"]
-        })
-
-      with {:ok, [more], _info} <- items(query, rest),
-           joined = node |> join(more, "comments", @comments) |> join(more, "reviews", @reviews),
-           true <- more["number"] == node["number"] and joined != node do
-        complete(query, variables, [joined])
-      else
-        {:ok, _nodes, _info} -> {:error, :listing_changed}
-        false -> {:error, :listing_changed}
-        failure -> failure
-      end
-    else
-      {:ok, [node]}
-    end
+  @doc """
+  Reads listed pull requests of `repo`, all or none. One that GitHub can't return even
+  in parts fails them all: skipping it would, when GitHub is down, skip every one.
+  """
+  @spec read({String.t(), String.t()}, [listed()]) ::
+          {:ok, [pull_request()]} | Client.failure()
+  def read(repo, listed) do
+    with {:ok, nodes} <- listed |> Enum.map(& &1.id) |> read_sized(@sizes),
+         do: {:ok, Enum.map(nodes, &pull_request(repo, &1))}
   end
 
-  defp complete(_query, _variables, nodes), do: {:ok, nodes}
+  defp read_sized(ids, [{size, comments, reviews} | smaller]) do
+    ids
+    |> Enum.chunk_every(size)
+    |> Enum.reduce_while({:ok, []}, fn ids, {:ok, done} ->
+      result =
+        case nodes(%{ids: ids, comments: comments, reviews: reviews}) do
+          {:error, :too_costly} when smaller != [] -> read_sized(ids, smaller)
+          result -> result
+        end
+
+      case result do
+        {:ok, nodes} -> {:cont, {:ok, done ++ nodes}}
+        failure -> {:halt, failure}
+      end
+    end)
+  end
+
+  defp nodes(variables) do
+    with {:ok, %{"nodes" => nodes}} <- Client.graphql(@read, variables),
+         do: nodes |> Enum.reject(&is_nil/1) |> complete(variables)
+  end
+
+  # Reads the rest of the discussion when only a part of it was asked for.
+  defp complete([node], %{comments: size} = variables) when size < @comments do
+    if more?(node, "comments", @comments) or more?(node, "reviews", @reviews),
+      do: read_on(node, variables),
+      else: {:ok, [node]}
+  end
+
+  defp complete(nodes, _variables), do: {:ok, nodes}
+
+  defp read_on(node, variables) do
+    rest =
+      Map.merge(variables, %{
+        commentsAfter: node["comments"]["pageInfo"]["endCursor"],
+        reviewsAfter: node["reviews"]["pageInfo"]["endCursor"]
+      })
+
+    with {:ok, %{"nodes" => [%{} = more]}} <- Client.graphql(@read, rest) do
+      joined = node |> join(more, "comments", @comments) |> join(more, "reviews", @reviews)
+      if joined == node, do: {:error, :discussion_incomplete}, else: complete([joined], variables)
+    end
+  end
 
   defp more?(node, key, max),
     do: node[key]["pageInfo"]["hasNextPage"] == true and length(node[key]["nodes"]) < max
@@ -173,7 +197,6 @@ defmodule RetrievalNode.Ingest.GitHub do
       number: node["number"],
       url: node["url"],
       merged_at: node["mergedAt"],
-      updated_at: node["updatedAt"],
       author: login(node["author"]),
       reviewers: reviewers(node),
       text: render(repo, node)

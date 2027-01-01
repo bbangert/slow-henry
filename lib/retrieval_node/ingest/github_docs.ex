@@ -48,7 +48,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
           key: String.t(),
           page: (:updated | :created, String.t() | nil ->
                    {:ok, [item()], String.t() | nil} | term()),
-          row: (item() -> map())
+          rows: ([item()] -> {:ok, [map()]} | term())
         }
 
   @doc "The virtual path of a document."
@@ -69,7 +69,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   @doc """
   Continues where the cursor says, a re-chunk first, then a pass. Stages a page's
   rows and saves the cursor in one transaction. `{:snooze, seconds}` after
-  #{@max_pages} pages when more remain, or whatever stopped `listing.page`.
+  #{@max_pages} pages when more remain, or whatever stopped `listing`.
   """
   @spec pull(Source.t(), listing()) :: :ok | {:snooze, pos_integer()} | {:error, term()}
   def pull(source, listing),
@@ -78,17 +78,16 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   defp pull(_source, _listing, _cursor, page) when page > @max_pages, do: {:snooze, 1}
 
   defp pull(source, listing, %{"rechunk" => %{"after" => at}} = cursor, page) do
-    case listing.page.(:created, at) do
-      {:ok, items, next} ->
-        cursor =
-          if next,
-            do: %{cursor | "rechunk" => %{"after" => next}},
-            else: Map.delete(cursor, "rechunk")
+    with {:ok, items, next} <- listing.page.(:created, at),
+         {:ok, rows} <- listing.rows.(items) do
+      cursor =
+        if next,
+          do: %{cursor | "rechunk" => %{"after" => next}},
+          else: Map.delete(cursor, "rechunk")
 
-        rows = Enum.map(items, &Map.put(listing.row.(&1), :force, true))
-        stage!(source, listing, rows, cursor)
-        pull(source, listing, cursor, page + 1)
-
+      stage!(source, listing, Enum.map(rows, &Map.put(&1, :force, true)), cursor)
+      pull(source, listing, cursor, page + 1)
+    else
       stop ->
         stopped(source, listing, %{cursor | "rechunk" => %{"after" => nil}}, stop)
     end
@@ -97,13 +96,13 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   defp pull(source, listing, cursor, page) do
     pass = cursor["pass"] || new_pass(cursor)
 
-    case listing.page.(:updated, pass["after"]) do
-      {:ok, items, next} ->
-        {new, seen} = Enum.split_while(items, &newer?(&1, pass["until"]))
-        cursor = advance(cursor, pass, items, if(seen == [], do: next))
-        stage!(source, listing, Enum.map(new, listing.row), cursor)
-        if cursor["pass"], do: pull(source, listing, cursor, page + 1), else: :ok
-
+    with {:ok, items, next} <- listing.page.(:updated, pass["after"]),
+         {new, seen} = Enum.split_while(items, &newer?(&1, pass["until"])),
+         {:ok, rows} <- listing.rows.(new) do
+      cursor = advance(cursor, pass, items, if(seen == [], do: next))
+      stage!(source, listing, rows, cursor)
+      if cursor["pass"], do: pull(source, listing, cursor, page + 1), else: :ok
+    else
       stop ->
         over = Map.put(cursor, "pass", Map.drop(pass, ["after", "newest"]))
         stopped(source, listing, over, stop)

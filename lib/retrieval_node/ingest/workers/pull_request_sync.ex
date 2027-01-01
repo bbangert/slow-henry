@@ -33,6 +33,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   require Logger
 
   alias RetrievalNode.GitHub
+  alias RetrievalNode.Ingest
   alias RetrievalNode.Ingest.{GitHubDocs, Rechunk}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
@@ -51,16 +52,6 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
       where:
         fragment("? @> ?", s.config, ^%{@key => true}) or
           fragment("jsonb_exists(?, ?)", st.cursor, ^@key)
-  end
-
-  @doc "Whether the source's sync is executing now."
-  @spec running?(binary()) :: boolean()
-  def running?(source_id) do
-    Repo.exists?(
-      from j in Oban.Job,
-        where: j.worker == ^inspect(__MODULE__) and j.state == "executing",
-        where: fragment("?->>'source_id'", j.args) == ^source_id
-    )
   end
 
   @impl Oban.Worker
@@ -99,8 +90,11 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   defp sync(source, repo) do
     listing = %{
       key: @key,
-      page: &RetrievalNode.Ingest.GitHub.merged_pull_requests(repo, &1, &2),
-      row: &row(source, &1)
+      page: &Ingest.GitHub.list_merged(repo, &1, &2),
+      rows: fn listed ->
+        with {:ok, prs} <- Ingest.GitHub.read(repo, listed),
+             do: {:ok, Enum.map(prs, &row(source, &1))}
+      end
     }
 
     case GitHubDocs.pull(source, listing) do

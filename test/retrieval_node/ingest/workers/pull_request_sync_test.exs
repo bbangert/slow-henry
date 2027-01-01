@@ -6,6 +6,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
   import ExUnit.CaptureLog
 
+  alias RetrievalNode.GitHub.Cooldown
   alias RetrievalNode.Ingest.{FileIngest, GitHubDocs, PendingChunks, Rechunk, SyncCursor}
   alias RetrievalNode.Ingest.Workers.{PullRequestSync, RepoSync, SyncScheduler}
   alias RetrievalNode.Inventory
@@ -24,6 +25,8 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
       on_exit(fn -> Application.put_env(:retrieval_node, key, prev) end)
     end
 
+    Cooldown.clear()
+    on_exit(&Cooldown.clear/0)
     %{source: source!("app", @on)}
   end
 
@@ -41,6 +44,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
   defp pr(number, updated, extra \\ %{}) do
     Map.merge(
       %{
+        "id" => "PR_#{number}",
         "number" => number,
         "title" => "Change #{number}",
         "body" => "Why #{number}.",
@@ -55,41 +59,48 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     )
   end
 
+  # Answers a request by its variables: those of a listing, or of a read (`ids`).
+  defp github(fun) do
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      fun.(conn, Jason.decode!(body)["variables"])
+    end)
+  end
+
+  defp list(conn, prs, next) do
+    info = %{"hasNextPage" => next != nil, "endCursor" => next}
+    items = %{"nodes" => Enum.map(prs, &Map.take(&1, ~w(id updatedAt))), "pageInfo" => info}
+    Req.Test.json(conn, %{"data" => %{"repository" => %{"items" => items}}})
+  end
+
+  defp read(conn, prs), do: Req.Test.json(conn, %{"data" => %{"nodes" => prs}})
+
   # A repository that lists `prs` as GitHub does, by update or by creation (their
   # number), with cursors that are positions. Reports each request.
   defp serve(prs, page_size \\ 2) do
     parent = self()
 
-    Req.Test.stub(__MODULE__, fn conn ->
-      {:ok, body, conn} = Plug.Conn.read_body(conn)
-      variables = Jason.decode!(body)["variables"]
-      send(parent, {:request, variables})
+    github(fn
+      conn, %{"ids" => ids} ->
+        send(parent, {:read, ids})
+        read(conn, for(id <- ids, do: Enum.find(prs, &(&1["id"] == id))))
 
-      prs =
-        case variables["order"] do
-          %{"field" => "UPDATED_AT", "direction" => "DESC"} ->
-            Enum.sort_by(prs, & &1["updatedAt"], :desc)
+      conn, variables ->
+        send(parent, {:request, variables})
 
-          %{"field" => "CREATED_AT", "direction" => "ASC"} ->
-            Enum.sort_by(prs, & &1["number"])
-        end
+        prs =
+          case variables["order"] do
+            %{"field" => "UPDATED_AT", "direction" => "DESC"} ->
+              Enum.sort_by(prs, & &1["updatedAt"], :desc)
 
-      from = String.to_integer(variables["after"] || "0")
-      next = from + page_size
+            %{"field" => "CREATED_AT", "direction" => "ASC"} ->
+              Enum.sort_by(prs, & &1["number"])
+          end
 
-      Req.Test.json(conn, %{
-        "data" => %{
-          "repository" => %{
-            "items" => %{
-              "nodes" => Enum.slice(prs, from, page_size),
-              "pageInfo" => %{
-                "hasNextPage" => next < length(prs),
-                "endCursor" => Integer.to_string(next)
-              }
-            }
-          }
-        }
-      })
+        from = String.to_integer(variables["after"] || "0")
+        next = from + page_size
+        next = if next < length(prs), do: Integer.to_string(next)
+        list(conn, Enum.slice(prs, from, page_size), next)
     end)
   end
 
@@ -216,6 +227,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     fail([%{"type" => "RATE_LIMITED", "message" => "rate limit"}])
     assert {:error, :rate_limited} = sync(source)
     assert cursor(source) == before
+    Cooldown.clear()
 
     fail([%{"message" => "`40` does not appear to be a valid cursor."}])
     assert {:error, :invalid_cursor} = sync(source)
@@ -236,9 +248,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     SyncCursor.put!(source.id, %{"pull_requests" => cursor})
 
     # GitHub hands back the cursor it was given.
-    info = %{"hasNextPage" => true, "endCursor" => "2"}
-    answer = %{"repository" => %{"items" => %{"nodes" => [], "pageInfo" => info}}}
-    Req.Test.stub(__MODULE__, &Req.Test.json(&1, %{"data" => answer}))
+    github(fn conn, _variables -> list(conn, [], "2") end)
 
     assert {:error, :invalid_cursor} = sync(source)
     assert cursor(source) == %{cursor | "pass" => begun}
@@ -247,46 +257,47 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
   test "a pass starts a little before the watermark", %{source: source} do
     SyncCursor.put!(source.id, %{"pull_requests" => %{"watermark" => "2026-02-01T00:10:00Z"}})
     times = [{1, "00:04:59"}, {2, "00:05:00"}, {3, "00:10:00"}]
-    serve(for {n, time} <- times, do: pr(n, "2026-02-01T#{time}Z"))
+    serve(for({n, time} <- times, do: pr(n, "2026-02-01T#{time}Z")), 25)
     assert :ok = sync(source)
     assert take_staged(source) == [3, 2]
+    # Only those are read.
+    assert_received {:read, ["PR_3", "PR_2"]}
+    refute_received {:read, _}
   end
 
-  test "a page GitHub gives up on is asked for again, smaller", %{source: source} do
+  test "what GitHub gives up on is asked for again, smaller, and never skipped",
+       %{source: source} do
     parent = self()
+    prs = for n <- 7..1//-1, do: pr(n, "2026-02-0#{n}T00:00:00Z")
 
-    Req.Test.stub(__MODULE__, fn conn ->
-      {:ok, body, conn} = Plug.Conn.read_body(conn)
+    # Number 2 is the slow one.
+    slow = fn slow? ->
+      github(fn
+        conn, %{"ids" => ids} = variables ->
+          send(parent, {:size, length(ids), variables["comments"]})
 
-      case Jason.decode!(body)["variables"] do
-        %{"first" => 25} ->
-          Plug.Conn.send_resp(conn, 502, "")
+          if slow?.(ids),
+            do: Plug.Conn.send_resp(conn, 504, ""),
+            else: read(conn, for(pr <- prs, pr["id"] in ids, do: pr))
 
-        %{"first" => 5} ->
-          info = %{"hasNextPage" => false, "endCursor" => nil}
-          nodes = [pr(1, "2026-02-01T00:00:00Z")]
-          answer = %{"repository" => %{"items" => %{"nodes" => nodes, "pageInfo" => info}}}
-          Req.Test.json(conn, %{"data" => answer})
-      end
-    end)
+        conn, _variables ->
+          list(conn, prs, nil)
+      end)
+    end
 
-    assert :ok = sync(source)
-    assert take_staged(source) == [1]
-
-    Req.Test.stub(__MODULE__, fn conn ->
-      {:ok, body, conn} = Plug.Conn.read_body(conn)
-      variables = Jason.decode!(body)["variables"]
-      send(parent, {:size, variables["first"], variables["comments"]})
-      Plug.Conn.send_resp(conn, 504, "")
-    end)
-
+    slow.(&("PR_2" in &1))
     assert {:error, :too_costly} = sync(source)
-
-    for {first, comments} <- [{25, 100}, {5, 100}, {1, 100}, {1, 10}],
-        do: assert_received({:size, ^first, ^comments})
-
+    for size <- [{7, 100}, {5, 100}, {2, 100}, {1, 100}, {1, 10}], do: assert_size(size)
     refute_received {:size, _, _}
+    assert staged(source) == []
+    assert cursor(source) == nil
+
+    slow.(&("PR_2" in &1 and length(&1) > 1))
+    assert :ok = sync(source)
+    assert take_staged(source) == Enum.to_list(7..1//-1)
   end
+
+  defp assert_size({count, comments}), do: assert_received({:size, ^count, ^comments})
 
   test "renders what people said; leaves out bots, hidden and unsubmitted text", %{source: source} do
     comment = &Map.merge(%{"body" => &1, "author" => user("bob")}, &2)
@@ -492,23 +503,20 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
       }
     end
 
-    Req.Test.stub(__MODULE__, fn conn ->
-      {:ok, body, conn} = Plug.Conn.read_body(conn)
-      v = Jason.decode!(body)["variables"]
-
-      if v["comments"] > 10 do
+    github(fn
+      conn, %{"ids" => _, "comments" => 100} ->
         Plug.Conn.send_resp(conn, 504, "")
-      else
-        node =
-          pr(1, "2026-02-01T00:00:00Z", %{
-            "comments" => part.(comments, v["comments"], v["commentsAfter"]),
-            "reviews" => part.(reviews, v["reviews"], v["reviewsAfter"])
-          })
 
-        info = %{"hasNextPage" => false, "endCursor" => "1"}
-        answer = %{"repository" => %{"items" => %{"nodes" => [node], "pageInfo" => info}}}
-        Req.Test.json(conn, %{"data" => answer})
-      end
+      conn, %{"ids" => ["PR_1"]} = v ->
+        discussion = %{
+          "comments" => part.(comments, v["comments"], v["commentsAfter"]),
+          "reviews" => part.(reviews, v["reviews"], v["reviewsAfter"])
+        }
+
+        read(conn, [pr(1, "2026-02-01T00:00:00Z", discussion)])
+
+      conn, _variables ->
+        list(conn, [pr(1, "2026-02-01T00:00:00Z")], nil)
     end)
 
     assert :ok = sync(source)
