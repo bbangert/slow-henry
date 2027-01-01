@@ -176,8 +176,10 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   # nil without credentials, which the first request reports.
   defp account do
     case Credentials.get() do
-      {:ok, %{base_url: url, email: email}} ->
-        :sha256 |> :crypto.hash([url, 0, email]) |> Base.encode16() |> binary_part(0, 16)
+      # Also where links go: the gateway's address alone doesn't tell.
+      {:ok, %{base_url: url, email: email} = credentials} ->
+        id = [url, 0, email, 0, Credentials.site_url(credentials) || ""]
+        :sha256 |> :crypto.hash(id) |> Base.encode16() |> binary_part(0, 16)
 
       {:error, _reason} ->
         nil

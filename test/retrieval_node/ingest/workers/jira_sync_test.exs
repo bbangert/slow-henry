@@ -78,7 +78,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
 
   # Of the connected account, unless it says otherwise.
   defp cursor!(source, cursor) do
-    account = :sha256 |> :crypto.hash("https://jira.test\0test@example.com") |> Base.encode16()
+    id = "https://jira.test\0test@example.com\0https://jira.test"
+    account = :sha256 |> :crypto.hash(id) |> Base.encode16()
     cursor = Map.merge(%{"account" => binary_part(account, 0, 16)}, cursor)
     Repo.insert!(%SyncState{source_id: source.id, cursor: cursor})
   end
@@ -425,8 +426,8 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
       stub(fn _ -> page([issue("ENG-1")], nil) end)
     end
 
-    defp connect(url, email \\ "one@example.com") do
-      jira = [base_url: url, email: email, api_token: "test-token"]
+    defp connect(url, email \\ "one@example.com", site_url \\ nil) do
+      jira = [base_url: url, email: email, api_token: "test-token", site_url: site_url]
       Application.put_env(:retrieval_node, :jira, jira)
     end
 
@@ -445,6 +446,20 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
         assert [%{"jql" => jql}] = requests()
         assert jql =~ "resolutiondate >=" == incremental?
         refute inspect(cursor(source)) =~ "example.com"
+      end
+    end
+
+    test "issues get their links once the site behind the gateway is known" do
+      source = source!()
+      gateway = "https://api.atlassian.com/ex/jira/cloud"
+
+      for site <- [nil, "https://one.test"] do
+        connect(gateway, "one@example.com", site)
+        Repo.delete_all(PendingChunk)
+        assert :ok = run(source)
+        assert_received {:request, "/ex/jira/cloud/rest/api/3/search/jql", %{"jql" => jql}}
+        refute jql =~ "resolutiondate >="
+        assert Repo.one!(PendingChunk).metadata["url"] == (site && site <> "/browse/ENG-1")
       end
     end
 
