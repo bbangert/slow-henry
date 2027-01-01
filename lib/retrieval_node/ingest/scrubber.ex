@@ -58,7 +58,7 @@ defmodule RetrievalNode.Ingest.Scrubber do
   # No two alternatives match the same text, so a failed match can't backtrack
   # through combinations of them.
   @after_key ~S"(?:[*_`~]|\]\([^)\s]*\))*"
-  @before_value ~S"(?:(?<!`)`{3,}+[\w+-]*\n|\]\([^)\s]*\)|\[[ xX]\]\s|\d+[.)]\s|[\s*_`~>|#+-])*"
+  @before_value ~S"(?:(?<!`)`{3,}+[\w+-]*\n|\]\([^)\s]*\)|\[[ xX]\]\s|\d+[.)]\s|[\s*_`~>|\\#+-])*"
 
   # gitleaks-seeded, high-confidence patterns. {secret_type, rule_id, regex}.
   # Ordered high-confidence first; `generic_secret` is the noisy catch-all.

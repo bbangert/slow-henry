@@ -10,9 +10,9 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
   caption isn't); an unknown node renders its children, so its text is never
   lost.
 
-  Links are the only text mark rendered. Bold, italic, strike and inline code
-  are left as plain text: delimiters inside or against a token hide it from
-  `Ingest.Scrubber`, and add nothing to search. The markup that is rendered is
+  Text marks are not rendered: a delimiter inside or against a secret hides it
+  from `Ingest.Scrubber`, so text that reads as one run stays one run. Link
+  targets are listed at the end instead. The block markup that is rendered is
   what the scrubber reads through between a key and its value.
 
   `:heading_offset` pushes every heading down that many levels (capped at
@@ -27,7 +27,17 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
 
   def to_markdown(%{} = doc, opts) do
     offset = Keyword.get(opts, :heading_offset, 0)
-    doc |> children() |> blocks(offset) |> String.trim()
+    body = doc |> children() |> blocks(offset) |> String.trim()
+
+    case doc |> links() |> Enum.uniq() |> Enum.reject(&String.contains?(body, &1)) do
+      [] -> body
+      links -> String.trim("#{body}\n\nLinks:\n" <> Enum.map_join(links, "\n", &"- #{&1}"))
+    end
+  end
+
+  defp links(node) do
+    own = for %{"type" => "link", "attrs" => %{"href" => href}} <- node["marks"] || [], do: href
+    Enum.filter(own, &is_binary/1) ++ Enum.flat_map(children(node), &links/1)
   end
 
   # --- blocks ----------------------------------------------------------------
@@ -174,6 +184,7 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
 
   defp cell_text(cell) do
     cell
+    |> unfence()
     |> children()
     |> blocks(0)
     |> String.replace(~r/\s*\n\s*/, " ")
@@ -181,12 +192,19 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
     |> String.trim()
   end
 
+  # A fence can't open and close on the single line a cell gets.
+  defp unfence(%{"type" => "codeBlock"} = node), do: %{node | "type" => "paragraph"}
+
+  defp unfence(%{"content" => content} = node) when is_list(content),
+    do: %{node | "content" => Enum.map(content, &unfence/1)}
+
+  defp unfence(node), do: node
+
   # --- inline ----------------------------------------------------------------
 
   defp inline(nodes), do: Enum.map_join(nodes, &inline_node/1)
 
-  defp inline_node(%{"type" => "text", "text" => text} = node),
-    do: marks(text, node["marks"] || [])
+  defp inline_node(%{"type" => "text", "text" => text}), do: text
 
   defp inline_node(%{"type" => "hardBreak"}), do: "\n"
   defp inline_node(%{"type" => "mention"} = node), do: attr(node, "text") || ""
@@ -205,19 +223,6 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
        do: true
 
   defp inline_node?(_node), do: false
-
-  defp marks(text, marks) do
-    case Enum.find(marks, &(&1["type"] == "link")) do
-      %{"attrs" => %{"href" => href}} when is_binary(href) and href != text ->
-        "[#{text}](#{href(href)})"
-
-      _ ->
-        text
-    end
-  end
-
-  # What would end a markdown link early.
-  defp href(href), do: URI.encode(href, &(&1 not in ~c"() \t\r\n"))
 
   # A fence longer than any run of backticks in `code`, so the code can't close it.
   defp fence(code) do

@@ -120,7 +120,7 @@ defmodule RetrievalNode.Ingest.Jira.AdfTest do
     assert Adf.to_markdown(adf) == "| Region | Node |\n| --- | --- |\n| eu | a\\|b |"
   end
 
-  test "links are the only mark rendered; a bare link isn't repeated" do
+  test "marks leave the text as is; link targets not already shown are listed last" do
     link = &%{"type" => "link", "attrs" => %{"href" => &1}}
 
     adf =
@@ -129,12 +129,30 @@ defmodule RetrievalNode.Ingest.Jira.AdfTest do
           text("bold", [%{"type" => "strong"}]),
           text(" "),
           text("docs", [link.("https://x.dev")]),
+          text(" again", [link.("https://x.dev")]),
           text(" "),
           text("https://y.dev", [link.("https://y.dev")])
-        ])
+        ]),
+        p([text("end")])
       ])
 
-    assert Adf.to_markdown(adf) == "bold [docs](https://x.dev) https://y.dev"
+    assert Adf.to_markdown(adf) ==
+             "bold docs again https://y.dev\n\nend\n\nLinks:\n- https://x.dev"
+  end
+
+  # Whatever is marked, and wherever the mark starts or ends, the text is intact.
+  test "no mark splits a run of text" do
+    token = "AKIA1234567890ABCDEF"
+
+    for type <- ~w(link strong em strike code underline textColor subsup), at <- 1..19 do
+      mark = %{"type" => type, "attrs" => %{"href" => "https://x.dev"}}
+      {left, right} = String.split_at(token, at)
+
+      for run <- [[text(left, [mark]), text(right)], [text(left), text(right, [mark])]] do
+        {:ok, result} = doc([p(run)]) |> Adf.to_markdown() |> Scrubber.scrub(:jira_project)
+        assert [%{secret_type: "aws_access_key_id", match: ^token}] = result.findings
+      end
+    end
   end
 
   # The rule: nothing the renderer adds may hide a secret from the scrubber.
@@ -195,6 +213,10 @@ defmodule RetrievalNode.Ingest.Jira.AdfTest do
       "code block with a language" => [hd(two), code.("javascript")],
       "table" => [node.("table", [node.("tableRow", Enum.map(two, &node.("tableCell", [&1])))])]
     }
+
+    # Any of them can also sit in a table cell, flattened to one line.
+    cell = fn content -> [node.("table", [node.("tableRow", [node.("tableCell", content)])])] end
+    docs = Enum.flat_map(docs, fn {n, c} -> [{n, c}, {n <> ", in a cell", cell.(c)}] end)
 
     for {name, content} <- docs do
       {:ok, result} = content |> doc() |> Adf.to_markdown() |> Scrubber.scrub(:jira_project)
