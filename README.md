@@ -15,8 +15,9 @@ exposed to clients as **MCP tools** over HTTP.
   and exported Drive docs are chunked and embedded into a single unified store,
   so one query ranks across all of them.
 - **Hybrid retrieval:** pgvector cosine similarity (HNSW) + Postgres full-text
-  search (GIN), fused with RRF (k=60). Optional `source`/`repo`/`lang` filters
-  are applied *before* ranking so filtered searches stay accurate.
+  search (GIN), fused with RRF (k=60). Optional `source`/`repo`/`lang` filters,
+  and on GitHub documents `author`/`reviewer`/`involves`, are applied *before*
+  ranking so filtered searches stay accurate.
 - **Incremental ingestion:** Oban-driven pipeline (sync → chunk → embed →
   upsert) with idempotent upserts and per-source watermarks — re-runs are no-ops.
 - **Local embeddings:** `nomic-embed-text-v1.5` via Bumblebee/Nx.Serving, with

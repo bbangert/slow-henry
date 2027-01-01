@@ -178,6 +178,9 @@ defmodule RetrievalNode.Search.HybridQueryTest do
     end
 
     test "in-scope chunk survives even when out-of-scope decoys would starve the candidate pool" do
+      # The HNSW index, which the planner may pick on a bloated table, is approximate.
+      Repo.query!("SET LOCAL enable_indexscan = off")
+
       # This is the discriminating test: with :rrf_candidate_pool = 5 (test config)
       # we seed 6 out-of-scope (repo-b) decoys that ALL rank above the single
       # in-scope (repo-a) chunk on cosine, and that ALSO match the FTS text. The
@@ -216,6 +219,150 @@ defmodule RetrievalNode.Search.HybridQueryTest do
 
       assert in_scope.id in returned_ids
       assert Enum.all?(results, &(&1.repo == "repo-a"))
+    end
+  end
+
+  describe "search/1 by people" do
+    defp document(source, metadata, attrs \\ []) do
+      chunk_fixture(
+        source,
+        [metadata: metadata, content: "the login page", embedding: axis(0)] ++ attrs
+      )
+    end
+
+    defp found(opts) do
+      [embedding: axis(0), text_query: "login page"]
+      |> Keyword.merge(opts)
+      |> HybridQuery.search()
+      |> MapSet.new(& &1.chunk_id)
+    end
+
+    setup do
+      source = source_fixture("acme/app")
+      document(source, %{"path" => "lib/alice.ex"})
+
+      %{
+        source: source,
+        pull:
+          document(source, %{"pr" => 1, "author" => "Alice", "reviewers" => ["Bob", "carol"]}),
+        other: document(source, %{"pr" => 2, "author" => "bob", "reviewers" => []}),
+        issue: document(source, %{"issue" => 3, "author" => "alice", "assignees" => ["bob"]})
+      }
+    end
+
+    test "author takes what they wrote, in any case, with or without an @", c do
+      for login <- ["alice", "ALICE", "@Alice", " alice "],
+          do: assert(found(author: login) == MapSet.new([c.pull.id, c.issue.id]), login)
+
+      assert found(author: "ali") == MapSet.new()
+    end
+
+    test "reviewer takes only what they reviewed", c do
+      assert found(reviewer: "bob") == MapSet.new([c.pull.id])
+      assert found(reviewer: "@CAROL") == MapSet.new([c.pull.id])
+      assert found(reviewer: "alice") == MapSet.new()
+      assert found(reviewer: "%") == MapSet.new()
+    end
+
+    test "involves takes either, and filters add up", c do
+      assert found(involves: "Bob") == MapSet.new([c.pull.id, c.other.id])
+      assert found(author: "alice", reviewer: "bob") == MapSet.new([c.pull.id])
+      assert found(author: "bob", reviewer: "carol") == MapSet.new()
+      assert found(author: "alice", repo: "no-such-repo") == MapSet.new()
+    end
+
+    test "nearer chunks of others don't starve either leg", %{source: source} do
+      for i <- 1..6, do: document(source, %{"author" => "dave"}, embedding: graded(0.01 * i))
+
+      far =
+        document(source, %{"author" => "erin", "reviewers" => ["frank"]},
+          content: "zebra",
+          embedding: graded(1.5)
+        )
+
+      for filter <- [author: "erin", reviewer: "frank", involves: "frank"],
+          do: assert(found([filter]) == MapSet.new([far.id]))
+
+      # Only the text leg finds this one, behind the six.
+      wordy = "login a b c zebra giraffe elephant antelope page"
+      people = %{"author" => "gina", "reviewers" => ["hugo"]}
+      unembedded = graph_only_chunk_fixture(source, content: wordy, metadata: people)
+
+      for filter <- [author: "gina", reviewer: "hugo", involves: "hugo"],
+          do: assert(found([filter]) == MapSet.new([unembedded.id]))
+    end
+
+    test "the graph leg is filtered too, and its terms still bind", c do
+      people = %{"author" => "erin", "reviewers" => ["frank"]}
+      mine = graph_only_chunk_fixture(c.source, content: "x", metadata: people)
+      other = graph_only_chunk_fixture(c.source, content: "x", metadata: %{"author" => "dave"})
+      entity = entity_fixture(c.source, qualified_name: "Payment.process_refund")
+      for chunk <- [mine, other], do: mention_fixture(entity, chunk, :definition)
+
+      search = &found([text_query: "process_refund", graph: true] ++ &1)
+      assert mine.id in search.([]) and other.id in search.([])
+
+      for filter <- [author: "erin", reviewer: "frank", involves: "erin"],
+          do: assert(search.([filter]) == MapSet.new([mine.id]))
+    end
+
+    # An index whose expression is not the query's is as good as none, and nothing but
+    # fewer results on a large corpus would tell.
+    test "each filter can use its index" do
+      for {filter, indexes} <- [
+            {[author: "alice"], ["chunks_author_idx"]},
+            {[reviewer: "bob"], ["chunks_reviewers_idx"]},
+            {[involves: "bob"], ["chunks_author_idx", "chunks_reviewers_idx"]}
+          ] do
+        {sql, params} = executed(fn -> found(filter) end)
+        Repo.query!("SET LOCAL enable_seqscan = off")
+        Repo.query!("SET LOCAL enable_indexscan = off")
+        %{rows: plan} = Repo.query!("EXPLAIN " <> sql, params)
+
+        # A partial index could also be read whole, and filtered after.
+        for index <- indexes do
+          assert Enum.join(plan, "\n") =~
+                   ~r/Bitmap Index Scan on #{index} [^\n]*\n\s*Index Cond: /
+        end
+      end
+    end
+
+    test "the vector leg never goes by the HNSW index, which loses most of a few", c do
+      mention_fixture(entity_fixture(c.source, qualified_name: "login_page"), c.pull, :definition)
+      Repo.query!("SET LOCAL enable_seqscan = off")
+      Repo.query!("SET LOCAL enable_bitmapscan = off")
+      Repo.query!("SET LOCAL enable_sort = off")
+
+      plan = fn opts ->
+        {sql, params} = executed(fn -> found(opts) end)
+        Enum.join(Repo.query!("EXPLAIN " <> sql, params).rows, "\n")
+      end
+
+      assert plan.([]) =~ "chunks_embedding_hnsw_idx"
+
+      for filter <- [author: "alice", reviewer: "bob", involves: "bob"],
+          graph <- [false, true],
+          do: refute(plan.([filter, graph: graph]) =~ "chunks_embedding_hnsw_idx")
+    end
+
+    # The hybrid query that `fun` runs, as it is sent.
+    defp executed(fun) do
+      handler = "executed-#{System.unique_integer([:positive])}"
+      test = self()
+
+      :telemetry.attach(
+        handler,
+        [:retrieval_node, :repo, :query],
+        fn _event, _times, %{query: sql, params: params}, _config ->
+          if self() == test and sql =~ "vector_search", do: send(test, {:sent, sql, params})
+        end,
+        nil
+      )
+
+      fun.()
+      :telemetry.detach(handler)
+      assert_received {:sent, sql, params}
+      {sql, params}
     end
   end
 
