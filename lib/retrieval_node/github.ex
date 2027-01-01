@@ -31,4 +31,15 @@ defmodule RetrievalNode.GitHub do
         false
     end
   end
+
+  @repo_url ~r{\A(?:(?:https?|ssh|git)://(?:[^/@?#\\\s]*@)?github\.com(?::\d+)?/|git@github\.com:)([\w.-]+)/([\w.-]+?)(?:\.git)?/?\z}i
+
+  @doc "The `{owner, name}` of a github.com clone URL, or nil for any other."
+  @spec repo(String.t()) :: {String.t(), String.t()} | nil
+  def repo(url) do
+    case Regex.run(@repo_url, url) do
+      [_, owner, name] -> {owner, name}
+      _ -> nil
+    end
+  end
 end

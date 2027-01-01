@@ -16,11 +16,12 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   the owner applies it (a never-indexed binary file then reconciles zero
   rows — harmless).
 
-  Staging the rows and advancing the watermark happen in ONE `Repo.transaction`
-  — a plain write (`SyncState.changeset`), not a compare-and-set: this job's
-  lifetime `unique` (`period: :infinity`, active states) makes it the sole
-  ACTIVE sync for its source, so nothing else could have changed the cursor
-  out from under a stale read while this job runs, however long it runs. After
+  Staging the rows and advancing the watermark happen in ONE `Repo.transaction`,
+  a plain write, not a compare-and-set. This job's lifetime `unique` (`period:
+  :infinity`, active states) makes it the only active `RepoSync` of its source, so
+  its own cursor keys can't change while it runs, however long it runs. Other keys
+  can: `PullRequestSync` of the same source may run beside it. That is safe because
+  each worker owns its keys, and `SyncCursor` merges only the ones being written. After
   commit, `Ingest.SourceOwner.notify/1` wakes (or starts) the owner that
   actually applies the batch. Even when `HEAD` is unchanged (`new_sha ==
   last_sha`), `notify/1` still fires — cheap, and it's what lets a previously
@@ -89,7 +90,8 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   require Logger
 
   alias RetrievalNode.Chunking
-  alias RetrievalNode.Ingest.{GitMirror, PathFilter, PendingChunks, SourceOwner}
+  alias RetrievalNode.Ingest.{GitHubDocs, GitMirror, PathFilter, PendingChunks}
+  alias RetrievalNode.Ingest.{SourceOwner, SyncCursor}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source, SyncState}
 
@@ -154,7 +156,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   end
 
   defp sync(%Source{id: source_id} = source, full?) do
-    sync_state = get_or_create_sync_state(source_id)
+    sync_state = SyncCursor.state!(source_id)
     slug = repo_slug(source)
     cursor = sync_state.cursor || %{}
     last_sha = unless full?, do: cursor["last_sha"]
@@ -172,7 +174,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
         SourceOwner.notify(source.id)
         :ok
       else
-        cursor = Map.merge(cursor, %{"last_sha" => new_sha, "exclude" => exclude})
+        cursor = %{"last_sha" => new_sha, "exclude" => exclude}
         excludes = {indexed_exclude, exclude}
         sync_changes(source, slug, {last_sha, new_sha}, excludes, {sync_state, cursor}, full?)
       end
@@ -194,6 +196,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
     with {:ok, changed} <- GitMirror.changed_entries(slug, last_sha, new_sha),
          {:ok, moved} <- refiltered_entries(slug, last_sha, new_sha, excludes),
          entries = changed |> drop_excluded(elem(excludes, 1)) |> add_moved(moved),
+         entries = Enum.reject(entries, fn {_status, path} -> GitHubDocs.virtual?(path) end),
          {:ok, rows} <- diff_rows(source, slug, entries, new_sha, full?) do
       stage_and_advance(
         source,
@@ -289,7 +292,8 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
         fn ->
           rows = if reconcile, do: reconcile.() ++ rows, else: rows
           if rows != [], do: {:ok, _ids} = PendingChunks.insert_raw_all(rows)
-          save_cursor!(sync_state, cursor)
+          SyncCursor.put!(source.id, cursor)
+          mark_synced!(sync_state)
           :ok
         end,
         timeout: PendingChunks.insert_timeout()
@@ -310,6 +314,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   # Paths present at HEAD are never touched here: skip rules (binary,
   # lockfile, oversized) already stage their own deletion in raw_row/5, so the
   # index follows the current rules; unreadable-but-present files stay as-is.
+  # Virtual paths (`GitHubDocs`) belong to another worker.
   defp stale_deletion_rows(source, slug, head_entries) do
     at_head = MapSet.new(head_entries, &elem(&1, 1))
 
@@ -325,23 +330,15 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
 
     from(u in subquery(union(chunk_paths, ^pending_paths)), select: u.path)
     |> Repo.all()
-    |> Enum.reject(&(is_nil(&1) or MapSet.member?(at_head, &1)))
+    |> Enum.reject(&(is_nil(&1) or GitHubDocs.virtual?(&1) or MapSet.member?(at_head, &1)))
     |> Enum.map(&deletion_row(source, slug, &1))
   end
 
+  # Writes no cursor: `sync_state` was read before this sync, and other workers
+  # may have saved theirs since (`SyncCursor`).
   defp mark_synced!(sync_state) do
     sync_state
     |> SyncState.changeset(%{status: :idle, last_synced_at: DateTime.utc_now()})
-    |> Repo.update!()
-  end
-
-  defp save_cursor!(sync_state, cursor) do
-    sync_state
-    |> SyncState.changeset(%{
-      cursor: cursor,
-      status: :idle,
-      last_synced_at: DateTime.utc_now()
-    })
     |> Repo.update!()
   end
 
@@ -419,13 +416,6 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
 
       {:error, reason} ->
         {:error, reason}
-    end
-  end
-
-  defp get_or_create_sync_state(source_id) do
-    case Repo.get_by(SyncState, source_id: source_id) do
-      nil -> Repo.insert!(%SyncState{source_id: source_id, cursor: %{}, status: :idle})
-      state -> state
     end
   end
 

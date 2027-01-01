@@ -143,9 +143,6 @@ defmodule RetrievalNode.Ingest do
   end
 
   @waiting_states ~w(available scheduled retryable)
-  # Oban's `replace:` keys, as literals: String.to_existing_atom/1 is load-order
-  # dependent and raised on "scheduled" in `mix rn.graph.backfill`'s lean boot.
-  @waiting_state_atoms [:available, :scheduled, :retryable]
 
   defp resync_sources(sources), do: enqueue_resync(sources, RepoSync, %{"full" => true})
 
@@ -157,30 +154,32 @@ defmodule RetrievalNode.Ingest do
   @spec enqueue_resync([Source.t()], module(), map()) ::
           {:ok, resync_summary()} | {:error, term()}
   def enqueue_resync(sources, worker, args) do
-    # `replace: [args: ...]` for the waiting states only: a conflicting job that
-    # is still queued is upgraded in place (Oban returns it with `conflict?`),
-    # while one already executing keeps its args and is reported busy.
     Enum.reduce_while(sources, {:ok, %{enqueued: 0, upgraded: 0, busy: []}}, fn source,
                                                                                 {:ok, acc} ->
-      job =
-        args
-        |> Map.put("source_id", source.id)
-        |> worker.new(replace: Enum.map(@waiting_state_atoms, &{&1, [:args]}))
-
-      case Oban.insert(job) do
-        {:ok, %Oban.Job{conflict?: false}} ->
-          {:cont, {:ok, Map.update!(acc, :enqueued, &(&1 + 1))}}
-
-        {:ok, %Oban.Job{state: state}} when state in @waiting_states ->
-          {:cont, {:ok, Map.update!(acc, :upgraded, &(&1 + 1))}}
-
-        {:ok, %Oban.Job{}} ->
-          {:cont, {:ok, Map.update!(acc, :busy, &(&1 ++ [source]))}}
-
-        {:error, reason} ->
-          {:halt, {:error, reason}}
+      case resync(worker, Map.put(args, "source_id", source.id)) do
+        {:ok, :busy} -> {:cont, {:ok, %{acc | busy: acc.busy ++ [source]}}}
+        {:ok, count} -> {:cont, {:ok, Map.update!(acc, count, &(&1 + 1))}}
+        error -> {:halt, error}
       end
     end)
+  end
+
+  defp resync(worker, args) do
+    with {:ok, job} <- Oban.insert(worker.new(args)) do
+      cond do
+        not job.conflict? -> {:ok, :enqueued}
+        upgraded?(job.id, args) -> {:ok, :upgraded}
+        true -> {:ok, :busy}
+      end
+    end
+  end
+
+  # Gives a job that is still waiting the new args. Not Oban's `replace:`, which
+  # doesn't notice when the job starts, with the old ones, just before the update.
+  # No id: another insert for the source is under way, of a job with unknown args.
+  defp upgraded?(id, args) do
+    waiting = from(j in Oban.Job, where: j.id in ^List.wrap(id) and j.state in @waiting_states)
+    Repo.update_all(waiting, set: [args: args]) == {1, nil}
   end
 
   @doc """

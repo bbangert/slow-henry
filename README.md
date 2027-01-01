@@ -10,7 +10,8 @@ exposed to clients as **MCP tools** over HTTP.
 
 ## What it does
 
-- **Three sources, one index:** git repos (bare mirrors), resolved Jira issues,
+- **Three sources, one index:** git repos (bare mirrors, and on request the merged
+  pull requests of a GitHub one), resolved Jira issues,
   and exported Drive docs are chunked and embedded into a single unified store,
   so one query ranks across all of them.
 - **Hybrid retrieval:** pgvector cosine similarity (HNSW) + Postgres full-text
