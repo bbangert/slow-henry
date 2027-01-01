@@ -114,6 +114,16 @@ defmodule RetrievalNode.MCP.ListReleasesTest do
     index(source, 4, "v4", "2026-04-01T00:00:00Z", link.("acme/myxapp/pull/30"))
     index(source, 5, "v5", "2026-05-01T00:00:00Z", link.("acme/my.app/issues/30"))
 
+    # Of another site.
+    for {url, n} <-
+          Enum.with_index([
+            "https://notgithub.com/acme/my.app/pull/30",
+            "https://my.github.com/acme/my.app/pull/30",
+            "https://githubxcom/acme/my.app/pull/30",
+            "https://example.test/github.com/acme/my.app/pull/30"
+          ]),
+        do: index(source, 10 + n, "other-#{n}", "2026-06-01T00:00:00Z", "* Fix in #{url}")
+
     assert tags(%{repo: "acme/my.app", pr: 30}) == ["v2", "v1"]
   end
 

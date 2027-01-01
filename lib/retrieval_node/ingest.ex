@@ -198,8 +198,8 @@ defmodule RetrievalNode.Ingest do
     pattern =
       case GitHub.repo(source.identifier) do
         {owner, name} ->
-          path = Regex.escape("github.com/#{owner}/#{name}/pull/#{pr}")
-          "(?in)(#{line}|#{path}([^0-9]|$))"
+          link = "https?://(www\\.)?github\\.com/#{Regex.escape("#{owner}/#{name}")}/pull/#{pr}"
+          "(?in)(#{line}|#{link}([^0-9]|$))"
 
         nil ->
           "(?in)#{line}"
