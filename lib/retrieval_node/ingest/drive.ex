@@ -12,7 +12,7 @@ defmodule RetrievalNode.Ingest.Drive do
   `{:error, reason}`.
 
   Auth: an access token refreshed by `Google.OAuth` when its client and refresh
-  token are all configured (retried once after a 401), else the static
+  token are there (retried once after a 401), else the static
   `config :retrieval_node, :drive, access_token:` (`DRIVE_ACCESS_TOKEN`), else
   `{:error, {:not_configured, vars}}` without any request. Req options are built
   from `req_options/0`, which tests override (via `Req.Test`) to avoid real HTTP.
@@ -303,7 +303,8 @@ defmodule RetrievalNode.Ingest.Drive do
 
   @doc "Whether there are credentials to send: OAuth's, or the static access token."
   @spec configured?() :: boolean()
-  def configured?, do: OAuth.missing_vars() == [] or config()[:access_token] not in [nil, ""]
+  def configured?,
+    do: match?({:ok, _source}, OAuth.status()) or config()[:access_token] not in [nil, ""]
 
   @doc """
   Whether a request failed for good because of the object it asked for (gone,
@@ -320,6 +321,7 @@ defmodule RetrievalNode.Ingest.Drive do
   """
   @spec unauthorized?(term()) :: boolean()
   def unauthorized?({:not_configured, _vars}), do: true
+  def unauthorized?({:secrets, _reason}), do: true
   def unauthorized?({:google_oauth, _status, _code}), do: true
   def unauthorized?({:drive_http, 401, _body}), do: true
   def unauthorized?({:drive_forbidden, _reason}), do: true
@@ -445,12 +447,12 @@ defmodule RetrievalNode.Ingest.Drive do
   end
 
   defp auth do
-    case {OAuth.missing_vars(), config()[:access_token]} do
-      {[], _} ->
+    case {OAuth.status(), config()[:access_token]} do
+      {{:ok, _source}, _} ->
         with {:ok, token} <- OAuth.access_token(), do: {:ok, :oauth, token}
 
-      {vars, static} when static in [nil, ""] ->
-        {:error, {:not_configured, vars}}
+      {error, static} when static in [nil, ""] ->
+        error
 
       {_, static} ->
         {:ok, :static, static}

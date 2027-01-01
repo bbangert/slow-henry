@@ -56,8 +56,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   already holds again, one batch per run (`Ingest.Rechunk.checkpoint/2`), then
   syncs as usual, so it can replace a waiting plain sync without losing it. A
   document that fails to export there keeps its old chunks and is logged; a
-  batch in which nothing could be exported is not moved past, and fails the job
-  (or snoozes it) to be retried. With label filters, each document is looked up
+  batch in which nothing could be exported, or whose credentials were refused, is
+  not moved past, and fails the job (or snoozes it) to be retried. With label filters, each document is looked up
   first, and dropped instead of exported if it no longer passes.
   """
   use Oban.Worker,
@@ -160,14 +160,17 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
     failures = export_failures(exports)
 
-    unconfigured = Enum.find_value(failures, &unconfigured_vars/1)
+    blocked =
+      Enum.find_value(failures, fn {_id, reason} ->
+        if Drive.unauthorized?(reason), do: {:error, reason}
+      end)
 
     outage? =
       rows == [] and Enum.any?(failures, fn {_id, reason} -> not Drive.refused?(reason) end)
 
     cond do
-      unconfigured ->
-        {not_configured(source, unconfigured), from}
+      blocked ->
+        {stopped(blocked, source), from}
 
       # Nothing came through: an outage, not one bad document. Stay here.
       outage? ->
@@ -187,9 +190,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
         do: failure
   end
 
-  defp unconfigured_vars({_doc_id, {:not_configured, vars}}), do: vars
-  defp unconfigured_vars(_failure), do: nil
-
   defp log_skipped(source, {doc_id, reason}) do
     Logger.warning(
       "source=#{source.name} rechunk: doc=#{doc_id} keeps its old chunks, " <>
@@ -197,7 +197,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     )
   end
 
-  # Exports in order up to the first rate limit or the deadline, or twice the
+  # Exports in order up to the first rate limit, the first error every other export
+  # would fail with too, or the deadline, or twice the
   # time while nothing came through, so that a few slow documents don't pass for
   # an outage: {results, nil | snooze}.
   defp export_all(source, scope, docs, deadline) do
@@ -205,12 +206,17 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       Enum.reduce_while(docs, {[], nil}, fn doc, {results, nil} ->
         case export_held(source, scope, doc) do
           {:snooze, _} = snooze -> {:halt, {results, snooze}}
-          {:error, reason} -> next({[{:error, {doc.doc_id, reason}} | results], nil}, deadline)
+          {:error, reason} -> failed(reason, doc, results, deadline)
           result -> next({[result | results], nil}, deadline)
         end
       end)
 
     {Enum.reverse(results), snooze}
+  end
+
+  defp failed(reason, doc, results, deadline) do
+    acc = {[{:error, {doc.doc_id, reason}} | results], nil}
+    if Drive.unauthorized?(reason), do: {:halt, acc}, else: next(acc, deadline)
   end
 
   # Whether a held document is in scope is left to the sync that follows, but its
@@ -602,12 +608,13 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
   defp go_on(run, step), do: if(expired?(run.deadline), do: {:more, run}, else: step.(run))
 
-  # Retrying can't help until the server restarts with credentials. Cancelling
+  # Retrying can't help until someone provides credentials. Cancelling
   # records the reason on the job and leaves `last_synced_at` alone; the next
   # cron tick tries again.
   defp not_configured(source, vars) do
     Logger.warning(
-      "source=#{source.name} not synced: credentials missing, set #{Enum.join(vars, ", ")} (or DRIVE_ACCESS_TOKEN)"
+      "source=#{source.name} not synced: credentials missing, set #{Enum.join(vars, ", ")} " <>
+        "(the refresh token can come from the settings page) or DRIVE_ACCESS_TOKEN"
     )
 
     {:cancel, {:not_configured, vars}}

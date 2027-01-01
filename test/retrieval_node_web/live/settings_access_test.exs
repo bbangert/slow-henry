@@ -21,7 +21,8 @@ defmodule RetrievalNodeWeb.SettingsAccessTest do
     RetrievalNodeWeb.SearchLive => ["search"],
     RetrievalNodeWeb.MemoriesLive => ["filter", "more"]
   }
-  @other_routes [{:get, "/healthz"}]
+  # The callback: google_consent_test.exs.
+  @other_routes [{:get, "/google/callback"}, {:get, "/healthz"}]
 
   defp pages do
     for %{metadata: %{phoenix_live_view: {view, _action, _opts, _session}}, path: path} <-

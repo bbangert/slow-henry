@@ -39,6 +39,7 @@ defmodule RetrievalNodeWeb.Router do
     live "/search", SearchLive, :index
     live "/memories", MemoriesLive, :index
     live "/settings", SettingsLive, :index
+    get "/google/callback", GoogleController, :callback
   end
 
   # Readiness probe — top-level (not under /api), no auth: a LAN-only slice

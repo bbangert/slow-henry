@@ -196,6 +196,18 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       assert cursor(ctx.drive) == "tok-0"
     end
 
+    test "credentials refused halfway keep the batch, whatever came through", ctx do
+      drive_stub(%{"d1" => {200, "# One"}, "gone" => {401, "expired"}})
+
+      # Not exported: the stub would raise.
+      chunk(ctx.drive, %{"doc_id" => "last", "name" => "Last"})
+
+      assert {{:error, {:drive_http, 401, _}}, args} = run_job(DriveSync, ctx.args)
+
+      assert args == Map.put(ctx.args, "rechunk_from", "")
+      assert cursor(ctx.drive) == "tok-0"
+    end
+
     test "a rate-limited export stops there, and the re-run resumes there", ctx do
       %{drive: drive} = ctx
       chunk(drive, %{"doc_id" => "a", "name" => "A"})
