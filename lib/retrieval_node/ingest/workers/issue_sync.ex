@@ -8,7 +8,8 @@ defmodule RetrievalNode.Ingest.Workers.IssueSync do
   leaves out what was closed or, if open, last updated before.
 
   An issue that is deleted on GitHub, moved to another repository or made a discussion
-  is just no longer listed, so it stays indexed until the option is turned off.
+  is just no longer listed, so it stays indexed until the option is turned off or it is
+  too old for `max_age`.
   """
   use Oban.Worker,
     queue: :sync,

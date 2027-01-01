@@ -272,9 +272,10 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
 
   # The documents that `match` takes, each as its newest version says: the staged one,
   # if any, since a pull request staged as merged may still be indexed as open. `dated`
-  # is what its age counts from. One statement, so the owner moving a row from staged to
-  # indexed can't hide it. One with a deletion staged counts as long as it is indexed,
-  # and so does one whose staged version the owner gave up on, which has no content.
+  # is what its age counts from, "" if GitHub gave no date, as the workers have it. One
+  # statement, so the owner moving a row from staged to indexed can't hide it. One with
+  # a deletion staged counts as long as it is indexed, and so does one whose staged
+  # version the owner gave up on, which has no content.
   defp docs(source, match) do
     of_source = &(&1 |> where(source_id: ^source.id) |> where(^match))
     newest = PendingChunk |> of_source.() |> distinct([p], p.natural_key)
@@ -299,7 +300,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
           bot: fragment("jsonb_exists(?, 'bot')", d.metadata),
           dated:
             fragment(
-              "coalesce(?->>'updated_at', ?->>'merged_at', ?->>'closed_at')",
+              "coalesce(?->>'updated_at', ?->>'merged_at', ?->>'closed_at', '')",
               d.metadata,
               d.metadata,
               d.metadata

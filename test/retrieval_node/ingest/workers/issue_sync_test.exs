@@ -1,7 +1,7 @@
 defmodule RetrievalNode.Ingest.Workers.IssueSyncTest do
   # async: false — application env (token, Req.Test plug), and owner processes
   # that share the SQL sandbox. What it shares with `PullRequestSync` (the cursor,
-  # costly discussions, rate limits) is tested there.
+  # rate limits, what is left out of a discussion) is tested there.
   use RetrievalNode.DataCase, async: false
   use Oban.Testing, repo: RetrievalNode.Repo
 
@@ -73,22 +73,39 @@ defmodule RetrievalNode.Ingest.Workers.IssueSyncTest do
     open(number, updated, Map.merge(ended, extra))
   end
 
-  # A repository that answers the queries for issues as GitHub does, two per page.
-  defp serve(issues) do
+  # A repository that answers the queries for issues as GitHub does: two per page, only
+  # with the fields asked for, and never more than `most` comments at once.
+  defp serve(issues, most \\ 100) do
     Req.Test.stub(__MODULE__, fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       %{"query" => query, "variables" => variables} = Jason.decode!(body)
-      Req.Test.json(conn, %{"data" => answer(query, variables, issues)})
+
+      if (variables["comments"] || 0) > most,
+        do: Plug.Conn.send_resp(conn, 504, ""),
+        else: Req.Test.json(conn, %{"data" => answer(query, variables, issues)})
     end)
   end
 
-  defp answer(query, %{"ids" => ids}, issues) do
-    assert query =~ "issueState: state"
+  defp answer(query, %{"ids" => ids} = variables, issues) do
+    [_, fields] = String.split(query, "... on Issue {")
+    [_, comment_fields] = String.split(fields, "comments(")
+    assert fields =~ "issueState: state "
+    from = String.to_integer(variables["commentsAfter"] || "0")
 
     nodes =
       for id <- ids do
         {state, issue} = issues |> Enum.find(&(&1["id"] == id)) |> Map.pop!("state")
-        Map.put(issue, "issueState", state)
+        comments = issue["comments"]["nodes"]
+        to = from + variables["comments"]
+        info = %{"hasNextPage" => to < length(comments), "endCursor" => "#{to}"}
+
+        page =
+          asked(
+            %{"nodes" => Enum.slice(comments, from..(to - 1)//1), "pageInfo" => info},
+            comment_fields
+          )
+
+        issue |> Map.merge(%{"issueState" => state, "comments" => page}) |> asked(fields)
       end
 
     %{"nodes" => nodes}
@@ -112,6 +129,8 @@ defmodule RetrievalNode.Ingest.Workers.IssueSyncTest do
     nodes = sorted |> Enum.slice(from, 2) |> Enum.map(&Map.take(&1, fields))
     %{"repository" => %{"items" => %{"nodes" => nodes, "pageInfo" => info}}}
   end
+
+  defp asked(node, fields), do: Map.filter(node, fn {key, _} -> fields =~ ~r/\b#{key}\b/ end)
 
   defp sync(source), do: perform_job(IssueSync, %{"source_id" => source.id})
 
@@ -203,6 +222,18 @@ defmodule RetrievalNode.Ingest.Workers.IssueSyncTest do
     assert SyncCursor.get(source.id, "issues") == %{"watermark" => "2026-02-03T00:00:00Z"}
   end
 
+  test "a discussion too costly to fetch at once is fetched in parts", %{source: source} do
+    comments = for n <- 1..25, do: %{"body" => "comment #{n}.", "author" => user("bob")}
+    labels = %{"nodes" => [%{"name" => "bug"}]}
+    issue = %{"comments" => %{"nodes" => comments}, "labels" => labels}
+    serve([open(1, "2026-02-01T00:00:00Z", issue)], 10)
+    assert :ok = sync(source)
+    assert [%{raw_content: text}] = staged(source)
+    found = Regex.scan(~r/comment (\d+)\./, text, capture: :all_but_first)
+    assert List.flatten(found) == Enum.map(1..25, &Integer.to_string/1)
+    assert text =~ "Labels: bug\n"
+  end
+
   test "follows an issue that is closed and reopened", %{source: source} do
     serve([open(1, "2026-02-01T00:00:00Z")])
     assert :ok = sync(source)
@@ -240,13 +271,15 @@ defmodule RetrievalNode.Ingest.Workers.IssueSyncTest do
       closed(2, ago(2), ago(400)),
       closed(3, ago(3), ago(20)),
       open(4, ago(40)),
-      closed(5, ago(50), ago(50))
+      closed(5, ago(50), ago(50)),
+      # GitHub gives no date: too old for any `max_age`.
+      closed(6, ago(60), nil)
     ])
 
     steps = [
-      {@on, for(n <- 1..5, do: {"#{n}", "raw"})},
+      {@on, for(n <- 1..6, do: {"#{n}", "raw"})},
       # 1 is as old as the watermark: it is read again.
-      {Map.put(@on, "max_age", "30d"), for(n <- [2, 4, 5], do: {"#{n}", "deleted"})},
+      {Map.put(@on, "max_age", "30d"), for(n <- [2, 4, 5, 6], do: {"#{n}", "deleted"})},
       {Map.put(@on, "max_age", "45d"), [{"3", "same"}, {"4", "raw"}]}
     ]
 
