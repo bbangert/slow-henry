@@ -141,8 +141,9 @@ defmodule RetrievalNode.Ingest.GitMirrorTest do
     assert {:ok, "MIT\n"} = GitMirror.show("acme/app", "LICENSE")
   end
 
-  test "show of a missing file returns a git error tuple" do
-    assert {:error, {:git, _code, _}} = GitMirror.show("acme/app", "nope.txt")
+  test "show of a missing file returns a git error tuple, without what git printed" do
+    assert {:error, {:git, _code, message}} = GitMirror.show("acme/app", "nope.txt")
+    assert message =~ ~r/^git [a-z-]+ failed \(output withheld\)$/
   end
 
   test "grep returns {repo, path, line, text} matches, not truncated" do

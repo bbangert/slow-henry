@@ -377,9 +377,12 @@ defmodule RetrievalNode.Ingest.GitHub do
         do: "**#{who.(item)}:** #{body}"
   end
 
-  # The entries in order, without those there is no room `left` for, each with the
-  # blank line before it.
-  defp fit(entries, left) do
+  @doc """
+  The entries in order, without those there is no room `left` for, each with the blank
+  line before it, and the room left then.
+  """
+  @spec fit([String.t()], integer()) :: {[String.t()], integer()}
+  def fit(entries, left) do
     Enum.flat_map_reduce(entries, left, fn entry, left ->
       size = byte_size(entry) + 2
       if size <= left, do: {[entry], left - size}, else: {[], left}
@@ -407,14 +410,18 @@ defmodule RetrievalNode.Ingest.GitHub do
 
   defp bot?(_deleted_account), do: false
 
-  # GitHub shows a deleted account as "ghost".
-  defp login(%{"login" => login}), do: login
-  defp login(_), do: "ghost"
+  @doc "The login of an account. GitHub shows a deleted one as \"ghost\"."
+  @spec login(map() | nil) :: String.t()
+  def login(%{"login" => login}), do: login
+  def login(_), do: "ghost"
 
-  # Text typed on github.com has Windows line endings. A NUL would make the document
-  # count as binary.
-  defp text(nil), do: ""
-  defp text(body), do: body |> String.replace(["\r\n", "\0"], &newline/1) |> String.trim()
+  @doc """
+  Text typed on github.com, which has Windows line endings, trimmed, "" for nil. A NUL
+  would make the document count as binary.
+  """
+  @spec text(String.t() | nil) :: String.t()
+  def text(nil), do: ""
+  def text(body), do: body |> String.replace(["\r\n", "\0"], &newline/1) |> String.trim()
 
   defp newline("\r\n"), do: "\n"
   defp newline(_nul), do: ""

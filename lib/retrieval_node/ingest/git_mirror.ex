@@ -43,8 +43,10 @@ defmodule RetrievalNode.Ingest.GitMirror do
           | :invalid_url
           | :file_too_large
           | :git_timeout
+          | :output_too_large
           | :git_supervisor_down
           | :empty_repo
+          | :no_mirror
           | :unresolved_ref
           | {:github_access, String.t()}
           | {:git, integer(), String.t()}
@@ -424,6 +426,121 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp entry_statuses({<<"C", _::binary>>, _old_path, new_path}), do: [{:added, new_path}]
   defp entry_statuses({_status, _old_path, new_path}), do: [{:modified, new_path}]
 
+  # A message can have any size, and any byte but NUL. Of a long subject the middle goes:
+  # a squash merge has its number at the end. git counts columns, and a line break has
+  # none, hence a limit in bytes as well.
+  @log_max_bytes 20_000_000
+  @log_format "--format=%<(1000,mtrunc)%s%x00%<(500,trunc)%b%x00"
+
+  @doc """
+  The first-parent commits that `commit` has and none of `others`, latest first, at most
+  `max`, each with its subject and the beginning of its body. A merged branch is its
+  merge commit, not the commits it brought in. `:output_too_large` beyond 20 MB.
+  """
+  @spec log(repo, String.t(), [String.t()], pos_integer()) ::
+          {:ok, [%{subject: String.t(), body: String.t()}]} | {:error, reason}
+  def log(slug, commit, others, max) do
+    args = ["log", "--first-parent", "--max-count=#{max}", @log_format]
+
+    with [] <- Enum.reject([commit | others], &match?({:ok, _}, safe_ref(&1))),
+         {:ok, path} <- mirror_path(slug),
+         revisions = [commit | Enum.map(others, &"^#{&1}")],
+         {:ok, out} <-
+           git(
+             ["--git-dir", path | args] ++ ["--end-of-options" | revisions],
+             [0],
+             history_timeout(),
+             @log_max_bytes
+           ) do
+      # It can be in any encoding too.
+      fields = out |> String.replace_invalid() |> String.split("\0") |> Enum.map(&String.trim/1)
+
+      {:ok,
+       for([subject, body] <- Enum.chunk_every(fields, 2), do: %{subject: subject, body: body})}
+    else
+      {:error, _} = error -> error
+      _unsafe -> {:error, :invalid_ref}
+    end
+  end
+
+  @doc "Whether there is a mirror, also one without a branch, where `head_sha/2` fails."
+  @spec mirrored(repo) :: :ok | {:error, reason}
+  def mirrored(slug) do
+    with {:ok, path} <- mirror_path(slug),
+         {:ok, _} <- git(["--git-dir", path, "rev-parse", "--git-dir"]) do
+      :ok
+    else
+      {:error, {:git, _, _}} -> {:error, :no_mirror}
+      error -> error
+    end
+  end
+
+  @doc "Whether the mirror has the object `sha`."
+  @spec has_object?(repo, String.t()) :: {:ok, boolean()} | {:error, reason}
+  def has_object?(slug, sha), do: yes_or_no(slug, ["cat-file", "-e"], [sha])
+
+  # Git says no with exit status 1.
+  defp yes_or_no(slug, args, shas) do
+    with {:ok, path} <- mirror_path(slug),
+         true <- Enum.all?(shas, &match?({:ok, _}, safe_ref(&1))) do
+      case git(["--git-dir", path | args] ++ shas, [0], history_timeout()) do
+        {:ok, _} -> {:ok, true}
+        {:error, {:git, 1, _}} -> {:ok, false}
+        error -> error
+      end
+    else
+      false -> {:error, :invalid_ref}
+      error -> error
+    end
+  end
+
+  @doc """
+  Those of `commits` that `commit`, which the mirror has, contains. One command finds
+  those that have a tag. One can be without, as a tag may be made after its commit was
+  fetched: these, normally few, are looked at one by one.
+  """
+  @spec contained(repo, String.t(), [String.t()]) ::
+          {:ok, MapSet.t(String.t())} | {:error, reason}
+  def contained(slug, commit, commits) do
+    with {:ok, commit} <- safe_ref(commit),
+         {:ok, path} <- mirror_path(slug),
+         {:ok, before} <- tagged(path, []),
+         {:ok, contained} <- tagged(path, ["--merged=#{commit}"]),
+         {:ok, later} <- tagged(path, []) do
+      # A fetch that runs meanwhile, one at most, can remove or move a tag. What had one
+      # before and after had it in between, so that not being in `contained` is a no.
+      tagged = MapSet.intersection(before, later)
+      untagged = commits |> Enum.uniq() |> Enum.reject(&MapSet.member?(tagged, &1))
+      add_ancestors(slug, commit, untagged, contained)
+    end
+  end
+
+  defp add_ancestors(_slug, _commit, [], contained), do: {:ok, contained}
+
+  defp add_ancestors(slug, commit, [other | others], contained) do
+    case ancestor?(slug, other, commit) do
+      {:ok, true} -> add_ancestors(slug, commit, others, MapSet.put(contained, other))
+      {:ok, false} -> add_ancestors(slug, commit, others, contained)
+      error -> error
+    end
+  end
+
+  # No if the mirror doesn't have it: it has all that `commit` contains.
+  defp ancestor?(slug, other, commit) do
+    with {:ok, true} <- has_object?(slug, other),
+         do: yes_or_no(slug, ["merge-base", "--is-ancestor"], [other, commit])
+  end
+
+  # An annotated tag is an object of its own, `*` is what it points to.
+  defp tagged(path, options) do
+    args = ["for-each-ref", "--format=%(objectname) %(*objectname)" | options]
+
+    command = ["--git-dir", path | args] ++ ["refs/tags"]
+
+    with {:ok, out} <- git(command, [0], history_timeout()),
+         do: {:ok, MapSet.new(String.split(out))}
+  end
+
   @doc "Return a file's exact bytes at `ref` (default HEAD). The sole full-content path."
   @spec show(repo, String.t(), String.t()) :: {:ok, String.t()} | {:error, reason}
   def show(slug, path, ref \\ "HEAD") do
@@ -514,8 +631,14 @@ defmodule RetrievalNode.Ingest.GitMirror do
     do:
       Application.get_env(:retrieval_node, :git_network_timeout_ms, @default_git_network_timeout)
 
-  defp git(args, ok_codes \\ [0], timeout \\ default_timeout()) do
-    with {:ok, git} <- find_git(), do: run_git(git, args, ok_codes, timeout)
+  # For a walk through the history of a big repository, which a sync job makes for many
+  # releases: if each took longer, the job would be killed before it saved any.
+  defp history_timeout, do: min(network_timeout(), :timer.minutes(1))
+
+  # `max_bytes` bounds the output, which is held in memory. Any number is less than
+  # `:infinity`.
+  defp git(args, ok_codes \\ [0], timeout \\ default_timeout(), max_bytes \\ :infinity) do
+    with {:ok, git} <- find_git(), do: run_git(git, args, ok_codes, timeout, max_bytes)
   end
 
   defp find_git do
@@ -525,7 +648,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
     end
   end
 
-  # Shared by run_git/4 (buffered) and run_grep/2 (streaming): opens git as a raw
+  # Shared by run_git/5 (buffered) and run_grep/2 (streaming): opens git as a raw
   # Port and captures its OS pid so an early-termination path (grep budget, or a
   # git_timeout on either) can SIGKILL the process directly — see the module doc
   # / @default_git_timeout comment for why Port.close/1 alone isn't enough.
@@ -643,19 +766,31 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # is validated by safe_ref/1 or safe_url/1 before reaching git/4 — see
   # reviews/p6a-security.md and reviews/p7-security.md.
   # sobelow_skip ["CI.System"]
-  defp run_git(git, args, ok_codes, timeout) do
+  defp run_git(git, args, ok_codes, timeout, max_bytes) do
     case run_git_task(git, args, timeout, fn port, os_pid, guard ->
-           collect_git(port, os_pid, guard, [])
+           collect_git(port, os_pid, guard, [], max_bytes)
          end) do
+      {:ok, :too_large} ->
+        {:error, :output_too_large}
+
       {:ok, {out, code}} ->
-        if code in ok_codes, do: {:ok, out}, else: {:error, {:git, code, String.trim(out)}}
+        if code in ok_codes, do: {:ok, out}, else: {:error, {:git, code, message(args, out)}}
 
       {:error, _} = error ->
         error
     end
   end
 
-  # `grep`'s streaming counterpart to `run_git/4`. Same task wrapper, but the
+  # What a failed command says, which callers log and Oban keeps. One that reads the
+  # mirror may have printed files, commit messages or names before it failed, secrets
+  # included, so only its name is told. One that contacts the remote prints none of it.
+  defp message({:remote, _args, _credential}, out), do: String.trim(out)
+  defp message(["--git-dir", _path, command | _], _out), do: withheld(command)
+  defp message([command | _], _out), do: withheld(command)
+
+  defp withheld(command), do: "git #{command} failed (output withheld)"
+
+  # `grep`'s streaming counterpart to `run_git/5`. Same task wrapper, but the
   # task body reads the Port itself (via grep_receive/6) instead of buffering to
   # completion, so it can also stop early — and SIGKILL — on a byte/match budget.
   defp run_grep(git, args) do
@@ -677,7 +812,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
   #     process — closing the port alone doesn't terminate git promptly enough
   #     (see grep/3 doc and @default_git_timeout above);
   #   * task side: the task monitors the caller and enforces the same deadline
-  #     itself (collect_git/4, grep_receive/6), so if the caller dies mid-call
+  #     itself (collect_git/5, grep_receive/6), so if the caller dies mid-call
   #     — where nobody is left to run the caller-side cleanup — the task still
   #     closes the port, SIGKILLs git and exits, keeping git bounded by timeout.
   defp run_git_task(git, args, timeout, reader) do
@@ -725,9 +860,16 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # is waiting for a result, so release the port, SIGKILL git, and exit :normal
   # (a :temporary task exiting normally logs nothing).
   defp abandon_git(port, os_pid) do
-    Port.close(port)
+    close_port(port)
     kill_os_pid(os_pid)
     exit(:normal)
+  end
+
+  # It is closed already if git has just ended, with its last output still unread.
+  defp close_port(port) do
+    Port.close(port)
+  rescue
+    ArgumentError -> true
   end
 
   defp remaining_ms(%{deadline: deadline}),
@@ -735,10 +877,16 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
   # Buffers git's output to completion (the non-streaming counterpart to
   # grep_receive/6), bailing out via abandon_git/2 on caller death or deadline.
-  defp collect_git(port, os_pid, %{caller_mref: mref} = guard, chunks) do
+  defp collect_git(port, os_pid, %{caller_mref: mref} = guard, chunks, left) do
     receive do
+      {^port, {:data, chunk}} when byte_size(chunk) > left ->
+        close_port(port)
+        kill_os_pid(os_pid)
+        :too_large
+
       {^port, {:data, chunk}} ->
-        collect_git(port, os_pid, guard, [chunk | chunks])
+        left = if left == :infinity, do: left, else: left - byte_size(chunk)
+        collect_git(port, os_pid, guard, [chunk | chunks], left)
 
       {^port, {:exit_status, status}} ->
         {raw_output(chunks), status}
@@ -772,7 +920,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
           # arbitrarily), so SIGKILL the OS process directly too. Killing right
           # here, at the moment we decide to stop, means os_pid still names the
           # git process we're abandoning — pid reuse is not a practical race.
-          Port.close(port)
+          close_port(port)
           kill_os_pid(os_pid)
           {:ok, complete_records(chunks), true}
         else
@@ -783,7 +931,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
         if status in @grep_ok_codes do
           {:ok, complete_records(chunks), false}
         else
-          {:error, {:git, status, chunks |> raw_output() |> String.trim()}}
+          {:error, {:git, status, withheld("grep")}}
         end
 
       {:DOWN, ^mref, :process, _, _} ->

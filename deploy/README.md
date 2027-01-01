@@ -237,7 +237,7 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira Cloud (`https://you.atlassian.net`), instead of the settings page; all three are needed. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; the last one can come from the settings page. See [below](#connecting-a-google-account). |
 | `DRIVE_ACCESS_TOKEN` | unset | Static Drive token instead of the three above; expires after about an hour. |
-| `GITHUB_TOKEN` | unset | Token for private GitHub repositories and for pull requests and issues; see [below](#private-repositories). |
+| `GITHUB_TOKEN` | unset | Token for private GitHub repositories and for pull requests, issues and releases; see [below](#private-repositories). |
 | `GITHUB_CLIENT_ID` | unset | Client id of a GitHub App to connect on the settings page instead; see [below](#private-repositories). |
 | `POOL_SIZE`, `ECTO_IPV6` | `20`, unset | Database connection settings. |
 | `GIT_MIRROR_ROOT` | `/data/git-mirrors` | Bare git mirrors. |
@@ -466,12 +466,21 @@ GraphQL API. The first sync reads the whole history: 8 pull requests or issues a
 time, 480 per run, then the job continues where it stopped. A rate limit makes it
 wait. Of each, the first 100 comments, 50 reviews, 20 labels and 10 assignees are
 indexed, but not the comments on lines of the diff. After the option is turned off,
-the next sync removes them from the index. (Remove a `max_age` too if neither option
-is left: alone it is an error.)
+the next sync removes them from the index. (Remove a `max_age` too if none of these
+options, `releases` included, is left: alone it is an error.)
 
 An issue deleted on GitHub, moved to another repository or turned into a discussion
 stays in the index, unless it gets too old for `max_age`. To drop such issues, turn
 `issues` off, let the sync run, and turn it on again.
+
+To index the published releases, pre-releases included, set `releases = true`. That
+needs the token or the App too, with nothing more than **Contents**. Each is indexed with its
+notes and, from the git history since the releases before it, the titles of its pull
+requests and other commits, up to 300 (for the first release, of the whole history).
+They are synced hourly: all are listed, up to 3,000, and only those that changed are
+read again. One edited or deleted on GitHub is
+changed in or removed from the index, and all are removed when the option is turned
+off.
 
 More options:
 
@@ -479,7 +488,7 @@ More options:
 | --- | --- |
 | `open_pull_requests = true` | Also indexes the open pull requests, drafts included, named `PR #12 [open]`. Once merged, one is replaced by its merged version; closed without a merge, it is removed. Needs `pull_requests`. |
 | `bot_pull_requests = true` | Also the open ones that bots opened (Dependabot, Renovate). Needs `open_pull_requests`. Merged ones are indexed either way. |
-| `max_age = "2y"` | Only pull requests merged and issues closed in the last 2 years, or if open last updated in them. A number from 1 to 999 and `d`, `w`, `m` or `y`. What gets older is removed by the hourly sync. The code is not limited. |
+| `max_age = "2y"` | Only pull requests merged, issues closed and releases published in the last 2 years, and open pull requests and issues updated in them. A number from 1 to 999 and `d`, `w`, `m` or `y`. What gets older is removed by the hourly sync. The code is not limited. |
 
 Letting in more (an option turned on, a longer `max_age` or none) makes the next
 sync read the history again, back to `max_age`; what is indexed already is not
@@ -488,8 +497,8 @@ unfinished starts over.
 
 `GITHUB_TOKEN` is read at startup, so restart the server to change it. A repository
 the token can't read fails its syncs with a warning that names the repository; the
-error is also on the `RepoSync`, `PullRequestSync` or `IssueSync` job. Fine-grained tokens can
-expire: note the date.
+error is also on the `RepoSync`, `PullRequestSync`, `IssueSync` or `ReleaseSync` job.
+Fine-grained tokens can expire: note the date.
 
 **A GitHub App**, which needs no token to renew by hand:
 
