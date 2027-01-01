@@ -44,6 +44,14 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
 
   `unique` on `source_id` collapses overlapping cron/webhook triggers for one repo.
 
+  ## `exclude`
+
+  Paths matching the source's `exclude` patterns (`Ingest.PathFilter`) are never
+  staged. The cursor records the patterns the index was built with (`exclude`);
+  when the source's differ, the sync also compares both lists over every path at
+  `HEAD` and stages those that changed sides: a deletion entry for a path that is
+  now excluded, its content for one that no longer is. Nothing else is read again.
+
   ## `args["full"]` — graph backfill
 
   `"full" => true` (enqueued by `Ingest.force_full_resync_git_sources/0,1`)
@@ -81,7 +89,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   require Logger
 
   alias RetrievalNode.Chunking
-  alias RetrievalNode.Ingest.{GitMirror, PendingChunks, SourceOwner}
+  alias RetrievalNode.Ingest.{GitMirror, PathFilter, PendingChunks, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source, SyncState}
 
@@ -148,12 +156,15 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   defp sync(%Source{id: source_id} = source, full?) do
     sync_state = get_or_create_sync_state(source_id)
     slug = repo_slug(source)
-    last_sha = unless full?, do: Map.get(sync_state.cursor || %{}, "last_sha")
+    cursor = sync_state.cursor || %{}
+    last_sha = unless full?, do: cursor["last_sha"]
+    exclude = Map.get(source.config || %{}, "exclude", [])
+    indexed_exclude = Map.get(cursor, "exclude", [])
 
     with {:ok, _path} <- GitMirror.ensure_mirror(slug, source.identifier),
          {:ok, new_sha} <- GitMirror.head_sha(slug) do
-      if new_sha == last_sha do
-        # No new commits, but the sync ran successfully — refresh last_synced_at
+      if new_sha == last_sha and exclude == indexed_exclude do
+        # Nothing new, but the sync ran successfully — refresh last_synced_at
         # (cursor unchanged) so operational status doesn't read stale/never for a
         # quiet repo. Still notify: the owner may have staged work from a prior
         # run to drain.
@@ -161,7 +172,9 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
         SourceOwner.notify(source.id)
         :ok
       else
-        sync_changes(source, slug, last_sha, new_sha, sync_state, full?)
+        cursor = Map.merge(cursor, %{"last_sha" => new_sha, "exclude" => exclude})
+        excludes = {indexed_exclude, exclude}
+        sync_changes(source, slug, {last_sha, new_sha}, excludes, {sync_state, cursor}, full?)
       end
     else
       {:error, :empty_repo} ->
@@ -177,16 +190,54 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
     end
   end
 
-  defp sync_changes(source, slug, last_sha, new_sha, sync_state, full?) do
-    with {:ok, entries} <- GitMirror.changed_entries(slug, last_sha, new_sha),
+  defp sync_changes(source, slug, {last_sha, new_sha}, excludes, {sync_state, cursor}, full?) do
+    with {:ok, changed} <- GitMirror.changed_entries(slug, last_sha, new_sha),
+         {:ok, moved} <- refiltered_entries(slug, last_sha, new_sha, excludes),
+         entries = changed |> drop_excluded(elem(excludes, 1)) |> add_moved(moved),
          {:ok, rows} <- diff_rows(source, slug, entries, new_sha, full?) do
       stage_and_advance(
         source,
         sync_state,
-        new_sha,
+        cursor,
         rows,
         reconciler(full?, source, slug, entries)
       )
+    end
+  end
+
+  # Deletions stay, whatever the patterns: the file may have been indexed before
+  # they excluded it.
+  defp drop_excluded(entries, exclude) do
+    filter = PathFilter.compile(exclude)
+
+    Enum.reject(entries, fn {status, path} ->
+      status != :deleted and PathFilter.excluded?(filter, path)
+    end)
+  end
+
+  # A re-included file may have changed too: read and stage it once.
+  defp add_moved(entries, moved) do
+    present = for {status, path} <- entries, status != :deleted, into: MapSet.new(), do: path
+    entries ++ Enum.reject(moved, fn {_status, path} -> MapSet.member?(present, path) end)
+  end
+
+  # The paths at HEAD that a change of `exclude` moved in or out of the index.
+  # A sync from nothing lists every path already (and a full one reconciles).
+  defp refiltered_entries(_slug, nil, _new_sha, _excludes), do: {:ok, []}
+  defp refiltered_entries(_slug, _last_sha, _new_sha, {same, same}), do: {:ok, []}
+
+  defp refiltered_entries(slug, _last_sha, new_sha, {before, now}) do
+    {before, now} = {PathFilter.compile(before), PathFilter.compile(now)}
+
+    with {:ok, paths} <- GitMirror.changed_files(slug, nil, new_sha) do
+      {:ok,
+       Enum.flat_map(paths, fn path ->
+         case {PathFilter.excluded?(before, path), PathFilter.excluded?(now, path)} do
+           {true, false} -> [{:added, path}]
+           {false, true} -> [{:deleted, path}]
+           _ -> []
+         end
+       end)}
     end
   end
 
@@ -220,7 +271,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
     }
   end
 
-  # Stages this batch's rows AND advances the watermark to new_sha in ONE
+  # Stages this batch's rows AND saves the cursor, at new_sha, in ONE
   # transaction — insert_raw_all/1's own transaction nests inside (joins)
   # this one. The `{:ok, _} =` match makes the atomicity explicit: insert_raw_all
   # returns `{:ok, ids}` or raises (a raise already rolls the outer transaction
@@ -232,13 +283,13 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   #
   # `reconcile`, when given, is called inside the transaction and returns extra
   # deletion rows (full mode: see stale_deletion_rows/3).
-  defp stage_and_advance(source, sync_state, new_sha, rows, reconcile) do
+  defp stage_and_advance(source, sync_state, cursor, rows, reconcile) do
     {:ok, :ok} =
       Repo.transaction(
         fn ->
           rows = if reconcile, do: reconcile.() ++ rows, else: rows
           if rows != [], do: {:ok, _ids} = PendingChunks.insert_raw_all(rows)
-          advance_watermark!(sync_state, new_sha)
+          save_cursor!(sync_state, cursor)
           :ok
         end,
         timeout: PendingChunks.insert_timeout()
@@ -253,8 +304,9 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   # later incremental diff. Instead, stage a deletion entry for every path the
   # source has indexed (applied `chunks`) or staged-but-unapplied (live raw
   # mailbox rows, which a deletion entry supersedes per natural_key) that is
-  # absent from HEAD. Both sets come from ONE statement (one snapshot) so the
-  # owner moving a row from mailbox to chunks mid-read can't hide a path.
+  # absent from HEAD, or excluded (`head_entries` holds neither). Both sets come
+  # from ONE statement (one snapshot) so the owner moving a row from mailbox to
+  # chunks mid-read can't hide a path.
   # Paths present at HEAD are never touched here: skip rules (binary,
   # lockfile, oversized) already stage their own deletion in raw_row/5, so the
   # index follows the current rules; unreadable-but-present files stay as-is.
@@ -283,10 +335,10 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
     |> Repo.update!()
   end
 
-  defp advance_watermark!(sync_state, new_sha) do
+  defp save_cursor!(sync_state, cursor) do
     sync_state
     |> SyncState.changeset(%{
-      cursor: Map.put(sync_state.cursor || %{}, "last_sha", new_sha),
+      cursor: cursor,
       status: :idle,
       last_synced_at: DateTime.utc_now()
     })

@@ -8,6 +8,7 @@ defmodule RetrievalNode.SourcesFile do
       name = "adr"                                  # display name; sets the mirror slug at creation
       url = "https://github.com/my-org/adr.git"     # clone URL (the source identity)
       # active = false                              # keep indexed chunks, stop syncing
+      # exclude = ["docs/*", "!docs/adr"]           # paths not to index (Ingest.PathFilter)
 
       [[jira]]
       project = "ENG"                               # project key (the source identity)
@@ -38,16 +39,18 @@ defmodule RetrievalNode.SourcesFile do
   MCP `list_repos`) when the source is created. Renaming a source later only
   changes its display name: the original slug is pinned in
   `config["mirror_slug"]`. A new entry may not reuse any existing git source's
-  slug (a changed url is a new source, so it needs a new name). Of `config`, the
-  file manages the Drive scope and a Jira project's optional fields
-  (`Ingest.Jira.optional_fields/0`).
+  slug (a changed url is a new source, so it needs a new name). The only parts
+  of `config` managed from the file are a git source's options (`exclude`), a
+  Jira project's optional fields (`Ingest.Jira.optional_fields/0`) and the Drive
+  scope.
 
   `apply/1` aligns the `sources` table with the file:
 
     * an entry with no matching source is **added** and gets its first sync;
-    * a known one whose name, `active` flag, Drive scope or optional Jira fields
-      differ is **updated**; re-activation, or a new scope or change of fields,
-      triggers a sync;
+    * a known one whose name, `active` flag, git options, optional Jira fields or
+      Drive scope differ is **updated**; re-activation, or a change of options,
+      fields or scope, triggers a sync (which finds out what changed by itself,
+      so one that was already running loses nothing: the next one does);
     * a source of a **managed type** that is in the database but no longer in
       the file is **deactivated** — never deleted, so its chunks stay
       searchable and putting it back resumes from its cursor.
@@ -61,10 +64,13 @@ defmodule RetrievalNode.SourcesFile do
 
   import Ecto.Query
 
-  alias RetrievalNode.Ingest.Jira
+  alias RetrievalNode.Ingest.{Jira, PathFilter}
   alias RetrievalNode.Inventory
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.Source
+
+  # The `[[git]]` options kept in `config`. One left at its default has no key.
+  @git_options ~w(exclude)
 
   @default_path "sources.toml"
   @always_managed [:git_repo]
@@ -80,14 +86,14 @@ defmodule RetrievalNode.SourcesFile do
   # Section => what its identifier is called, for error messages.
   @sections [{"git", "url"}, {"jira", "project"}]
 
-  @typedoc "A source as the file wants it."
+  @typedoc "A source as the file wants it: git has `options`, Jira `fields`, Drive a `config`."
   @type entry :: %{
           required(:source_type) => :git_repo | :jira_project | :drive_folder,
           required(:identifier) => String.t(),
           required(:name) => String.t(),
           required(:active) => boolean(),
-          # The whole config of a Drive source; the optional fields of a Jira one.
           optional(:config) => map(),
+          optional(:options) => map(),
           optional(:fields) => [String.t()]
         }
   @type change ::
@@ -170,13 +176,15 @@ defmodule RetrievalNode.SourcesFile do
 
   defp same?(s, e) do
     s.identifier == e.identifier and s.name == e.name and s.active == e.active and
-      not new_scope?(s, e) and not fields_changed?(s, e)
+      not config_changed?(s, e)
   end
 
-  defp new_scope?(s, e), do: is_map_key(e, :config) and e.config != s.config
+  defp config_changed?(s, %{fields: fields}), do: Jira.enabled_fields(s.config) != fields
+  defp config_changed?(s, %{options: options}), do: git_options(s) != options
+  defp config_changed?(s, %{config: scope}), do: s.config != scope
+  defp config_changed?(_source, _entry), do: false
 
-  defp fields_changed?(s, %{fields: fields}), do: Jira.enabled_fields(s.config) != fields
-  defp fields_changed?(_source, _entry), do: false
+  defp git_options(source), do: Map.take(source.config || %{}, @git_options)
 
   defp check_slugs(planned, existing) do
     by_slug =
@@ -252,19 +260,22 @@ defmodule RetrievalNode.SourcesFile do
 
   defp write({:unchanged, s}), do: {:ok, s}
 
-  # The config keys the file owns: all of a Drive source's, or the Jira fields.
+  # Sets the config keys the file owns, which for Drive are all of them.
   defp put_config(_config, %{config: scope}), do: scope
 
   defp put_config(config, %{fields: fields}) do
     config |> Map.drop(Jira.optional_fields()) |> Map.merge(Map.from_keys(fields, true))
   end
 
+  defp put_config(config, %{options: options}),
+    do: config |> Map.drop(@git_options) |> Map.merge(options)
+
   defp put_config(config, _entry), do: config
 
   defp needs_sync?({:add, e}), do: e.active
 
   defp needs_sync?({:update, s, e}),
-    do: e.active and (not s.active or new_scope?(s, e) or fields_changed?(s, e))
+    do: e.active and (not s.active or config_changed?(s, e))
 
   defp needs_sync?(_), do: false
 
@@ -288,10 +299,7 @@ defmodule RetrievalNode.SourcesFile do
           "converted from #{s.identifier}, keeping the chunks of Docs in scope",
         s.name != e.name && rename(s, e),
         s.active != e.active && "active #{s.active} -> #{e.active}",
-        new_scope?(s, e) && "new scope",
-        fields_changed?(s, e) &&
-          "fields #{inspect(Jira.enabled_fields(s.config))} -> " <>
-            inspect(e.fields),
+        config_changed?(s, e) && config_diff(s, e),
         needs_sync?(change) && sync_note(s)
       ]
       |> Enum.filter(& &1)
@@ -308,6 +316,25 @@ defmodule RetrievalNode.SourcesFile do
     do: "- #{s.name}: not in file, deactivated (chunks kept)"
 
   def describe_change({:unchanged, s}), do: "= #{s.name}"
+
+  defp config_diff(_source, %{config: _scope}), do: "new scope"
+
+  defp config_diff(s, %{fields: fields}),
+    do: "fields #{inspect(Jira.enabled_fields(s.config))} -> #{inspect(fields)}"
+
+  defp config_diff(s, %{options: options}) do
+    current = git_options(s)
+
+    for(
+      key <- @git_options,
+      current[key] != options[key],
+      do: "#{key} #{option(current[key])} -> #{option(options[key])}"
+    )
+    |> Enum.join(", ")
+  end
+
+  defp option(nil), do: "unset"
+  defp option(value), do: inspect(value)
 
   defp sync_note(%{policy: :allow}), do: "sync"
   defp sync_note(%{policy: policy}), do: "not synced (policy #{policy})"
@@ -409,8 +436,14 @@ defmodule RetrievalNode.SourcesFile do
       not Enum.any?(@url_schemes, &String.starts_with?(url, &1)) ->
         {:error, "invalid url #{inspect(url)}"}
 
+      not PathFilter.valid?(Map.get(item, "exclude", [])) ->
+        {:error, "`exclude` must be a list of path patterns"}
+
       true ->
-        build(item, ~w(name url), :git_repo, url, name)
+        options = item |> Map.take(@git_options) |> Map.reject(&match?({_key, []}, &1))
+
+        with {:ok, entry} <- build(item, ~w(name url) ++ @git_options, :git_repo, url, name),
+             do: {:ok, Map.put(entry, :options, options)}
     end
   end
 
