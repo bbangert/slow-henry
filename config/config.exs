@@ -172,6 +172,9 @@ config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",
   metadata: [:request_id]
 
+# Kept out of logged parameters (any name containing one of these).
+config :phoenix, :filter_parameters, ["password", "token", "secret"]
+
 # Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason
 

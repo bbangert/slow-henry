@@ -33,7 +33,7 @@ defmodule RetrievalNodeWeb.Layouts do
 
   attr :active, :atom,
     default: nil,
-    doc: "the nav entry to highlight (:sources | :search | :memories)"
+    doc: "the nav entry to highlight (:sources | :search | :memories | :settings)"
 
   slot :inner_block, required: true
 
@@ -69,6 +69,14 @@ defmodule RetrievalNodeWeb.Layouts do
               class={["btn btn-ghost btn-sm", @active == :memories && "btn-active"]}
             >
               Memories
+            </.link>
+          </li>
+          <li>
+            <.link
+              navigate={~p"/settings"}
+              class={["btn btn-ghost btn-sm", @active == :settings && "btn-active"]}
+            >
+              Settings
             </.link>
           </li>
           <li>

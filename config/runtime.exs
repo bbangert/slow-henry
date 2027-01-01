@@ -68,6 +68,11 @@ if config_env() != :test do
 
   if token = env.("GITHUB_TOKEN"), do: config(:retrieval_node, :github, token: token)
 
+  # Whether credentials and sources can be changed in the UI, which has no login.
+  # Only `true` allows it (RetrievalNodeWeb.SettingsAccess).
+  writable = (env.("SETTINGS_WRITABLE") || "") |> String.trim() |> String.downcase()
+  if writable == "true", do: config(:retrieval_node, :settings_writable, true)
+
   # What the app writes itself (RetrievalNode.Secrets). The container image
   # sets it to the /data volume.
   data_dir = env.("DATA_DIR") || if(config_env() == :prod, do: "/var/lib/retrieval_node")
