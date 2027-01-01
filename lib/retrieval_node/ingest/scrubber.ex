@@ -56,6 +56,36 @@ defmodule RetrievalNode.Ingest.Scrubber do
   # regex runtime. Upstream (2MB chunker cap, source clients) normally bounds this.
   @max_scan_bytes 5_000_000
 
+  # Markdown that can stand between a key and its `:` (the end of emphasis, a code
+  # span or a link), and between that and the value (the same, then a fence, a
+  # quote, list or heading marker, a checkbox, a table cell). Without it,
+  # `**Password:** x` or `[password](url): x` keeps its value.
+  #
+  # Any text matches these in one way only. PCRE gives up on a scan that backtracks
+  # too much and reports no match, which would leave every later secret in place.
+
+  # A link destination: no whitespace, parentheses balanced (three levels deep).
+  @dest0 ~S"(?:[^()\s\\]|\\\S)*+"
+  @dest1 ~S"(?:[^()\s\\]|\\\S|\(" <> @dest0 <> ~S"\))*+"
+  @dest2 ~S"(?:[^()\s\\]|\\\S|\(" <> @dest1 <> ~S"\))*+"
+  @dest3 ~S"(?:[^()\s\\]|\\\S|\(" <> @dest2 <> ~S"\))*+"
+  @title ~S"""
+         (?:"(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|\((?:[^()\\]|\\.)*+\))
+         """
+         |> String.trim()
+  # How a link ends: `](url "title")`, `](<url>)`, `][ref]` or just `]`.
+  @link_end ~S"\](?:\(\s*+(?:<[^<>\n]*+>|(?!<)" <>
+              @dest3 <> ~S")(?:\s++" <> @title <> ~S")?+\s*+\)|\[[^\[\]]*+\])?+"
+  # A fence's own line, whatever its info string, up to the newline that ends it.
+  @fence ~S"\n(?:[ \t>*+-]|\d++[.)][ \t])*+(?:`{3,}+[^`\n]*+|~{3,}+[^\n]*+)(?=\n)"
+
+  @after_key "(?:[*_`~]|" <> @link_end <> ")*"
+  @gap "(?:" <>
+         @link_end <>
+         ~S"|\[[ xX]\]\s|\d+[.)]\s|(?!" <> @fence <> ~S")[\s*_`~>|\\#+-])*"
+  # Capped, since an info string can hold a key that starts the same walk again.
+  @before_value @gap <> "(?:" <> @fence <> @gap <> "){0,4}"
+
   # gitleaks-seeded, high-confidence patterns. {secret_type, rule_id, regex}.
   # Ordered high-confidence first; `generic_secret` is the noisy catch-all.
   @patterns [
@@ -69,7 +99,7 @@ defmodule RetrievalNode.Ingest.Scrubber do
     {"connection_string", "connection-string",
      ~r{(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^\s:@/]+:[^\s@/]+@}},
     {"generic_secret", "generic-secret",
-     ~r/(?i)(?:password|passwd|api[_-]?key|secret|token)\s*[:=]\s*["']?([^\s"']{8,})["']?/}
+     ~r/(?i)(?:password|passwd|api[_-]?key|secret|token)#{@after_key}\s*[:=]#{@before_value}["']?([^\s"']{8,})["']?/}
   ]
 
   # Regex secret_types that must not survive redaction. The generic catch-all is

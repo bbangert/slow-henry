@@ -1,7 +1,7 @@
 defmodule RetrievalNode.Chunking.MarkdownImpl do
   @moduledoc """
   Pure-Elixir chunker for text that isn't code: markdown prose (repo docs,
-  Drive docs) and verbatim text (config files, plain text, Jira issues).
+  Drive docs, Jira issues) and verbatim text (config files, plain text).
 
   **Markdown** (`"markdown"`) is read as blocks — runs of lines separated by
   blank lines, ATX headings (`#` … `######`), and fenced code blocks

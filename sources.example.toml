@@ -25,6 +25,9 @@ active = false
 # JIRA_API_TOKEN in the server's environment.
 # [[jira]]
 # project = "ENG"
+# assignee = true   # also index the assignee, reporter and parent (epic);
+# reporter = true   # each is off by default, and changing one re-fetches
+# parent = true     # the project's issues
 
 # Google Docs. Needs GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and
 # GOOGLE_REFRESH_TOKEN. The folder id does NOT restrict what is synced: every

@@ -239,6 +239,16 @@ Declare them in `sources.toml` next to the git repos (see
 are missing does not stop the boot: its syncs are cancelled with a warning that
 names the variables.
 
+A Jira source indexes the project's issues in the Done status category, as
+markdown with their type, status and resolution. `assignee`, `reporter` and
+`parent` add those to a project; changing one fetches its issues again. A sync
+run reads at most 50 pages (up to 5,000 issues) and the next one continues, so
+a large project fills in over several hours. Only issues with a resolution date
+are picked up after the first pass.
+
+Syncs never remove an issue. One that is reopened, moved or deleted in Jira
+keeps what was indexed, names included, even after a field is turned off.
+
 The file deactivates Jira (or Drive) sources it does not list only while it has
 at least one `[[jira]]` (or `[[drive]]`) table. Sources registered earlier by
 `mix rn.seed` are otherwise left alone; to stop the last one, keep its table
