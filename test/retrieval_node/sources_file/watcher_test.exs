@@ -170,18 +170,24 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
   end
 
   test "no password of a url gets into the log or the status", %{path: path} do
-    File.write!(path, toml(["a"], "me:s3cret@"))
+    # Where Ecto logs the values of its queries.
+    Logger.configure(level: :debug)
+    File.write!(path, toml(["a", "b"], "me:s3cret@"))
 
     log =
       capture_log(fn ->
         pid = start(path)
         refute check(pid).error
+        # "a" is updated and "b" deactivated.
+        File.write!(path, toml(["a"], "me:s3cret@") <> "pull_requests = true\n")
+        refute check(pid, 2).error
         File.write!(path, toml(["a", "a"], "me:s3cret@") <> "url = \"https://me:s3cret@")
         refute inspect(check(pid, 2)) =~ "s3cret"
         refute inspect(:sys.get_state(pid)) =~ "s3cret"
       end)
 
     assert log =~ "+ a"
+    assert log =~ ~s(UPDATE "sources")
     refute log =~ "s3cret"
   end
 
