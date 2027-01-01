@@ -133,7 +133,8 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
 
   describe "config/runtime.exs" do
     @vars ~w(JIRA_BASE_URL JIRA_EMAIL JIRA_API_TOKEN GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET
-             GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN GITHUB_TOKEN DATA_DIR)
+             GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN GITHUB_TOKEN DATA_DIR
+             SETTINGS_WRITABLE)
 
     setup do
       previous = Map.new(@vars, &{&1, System.get_env(&1)})
@@ -154,7 +155,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
       "config/runtime.exs"
       |> Config.Reader.read!(env: :dev)
       |> Keyword.get(:retrieval_node, [])
-      |> Keyword.take([:jira, :google, :drive, :github, :data_dir])
+      |> Keyword.take([:jira, :google, :drive, :github, :data_dir, :settings_writable])
     end
 
     test "blank variables behave like unset ones" do
@@ -181,6 +182,17 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
       assert config[:drive] == [access_token: "DRIVE_ACCESS_TOKEN"]
       assert config[:github] == [token: "GITHUB_TOKEN"]
       assert config[:data_dir] == "DATA_DIR"
+    end
+
+    test "the settings can only be changed after `true`" do
+      for {values, writable} <- [
+            {["true", "TRUE", " true "], true},
+            {[nil, "", "  ", "false", "0", "1", "no", "yes?", "enabled"], nil}
+          ],
+          value <- values do
+        config = runtime_config(&if(&1 == "SETTINGS_WRITABLE", do: value))
+        assert config[:settings_writable] == writable, "for #{inspect(value)}"
+      end
     end
 
     test "a release keeps its data in /var/lib/retrieval_node unless told otherwise" do

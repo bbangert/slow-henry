@@ -29,7 +29,8 @@ defmodule RetrievalNodeWeb.Router do
     pipe_through :api
   end
 
-  # Index inspection UI — LAN-only, no auth, like the MCP endpoint.
+  # Index inspection and settings UI — LAN-only, no auth, like the MCP endpoint
+  # (see RetrievalNodeWeb.SettingsAccess for the settings).
   scope "/", RetrievalNodeWeb do
     pipe_through :browser
 
@@ -37,6 +38,7 @@ defmodule RetrievalNodeWeb.Router do
     live "/sources/:id", SourceLive, :show
     live "/search", SearchLive, :index
     live "/memories", MemoriesLive, :index
+    live "/settings", SettingsLive, :index
   end
 
   # Readiness probe — top-level (not under /api), no auth: a LAN-only slice

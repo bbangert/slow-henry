@@ -141,7 +141,7 @@ defmodule RetrievalNode.Ingest.JiraConnectTest do
     assert connect() == {:error, {:jira_http, 404}}
 
     stub(%{{"you.atlassian.net", @myself} => {200, %{"other" => 1}}})
-    assert connect() == {:error, {:jira_http, 200}}
+    assert connect() == {:error, :invalid_response}
   end
 
   test "a redirect isn't followed" do

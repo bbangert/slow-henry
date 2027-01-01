@@ -38,6 +38,9 @@ services:
       PHX_HOST: ${PHX_HOST:-localhost}
       # Embed through an external llama-server instead of in-process:
       # EMBEDDING_ENDPOINT: http://llama-server:8089
+      # Let anyone who can open the web UI change credentials on its settings page
+      # (/settings), which is otherwise read-only. See README.md, "Settings page":
+      # SETTINGS_WRITABLE: "true"
       # Jira and Drive sources (see sources.toml and README.md):
       # JIRA_BASE_URL: https://you.atlassian.net
       # JIRA_EMAIL: you@example.com

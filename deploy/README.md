@@ -233,7 +233,8 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `SOURCES_FILE` | `/config/sources.toml` | Applied on every start; skipped if absent. |
 | `SKIP_MIGRATIONS` | unset | `true` or `1` to not migrate on start. |
 | `EMBEDDING_ENDPOINT` | unset | External llama-server for embeddings. |
-| `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira Cloud (`https://you.atlassian.net`); all three are needed. |
+| `SETTINGS_WRITABLE` | unset (read-only) | `true` to allow changes on the [settings page](#settings-page), to anyone who can open it. |
+| `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira Cloud (`https://you.atlassian.net`), instead of the settings page; all three are needed. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; see below. |
 | `DRIVE_ACCESS_TOKEN` | unset | Static Drive token instead of the three above; expires after about an hour. |
 | `GITHUB_TOKEN` | unset | Token for private GitHub repositories; see [below](#private-repositories). |
@@ -243,10 +244,33 @@ healthcheck (`/healthz`) has a 20 minute start period.
 
 A blank variable counts as unset.
 
+### Settings page
+
+`/settings` shows which services are connected, whether the embedding backend
+answers, and how much of the index uses the current embedding profile. It is
+**read-only** unless `SETTINGS_WRITABLE=true` is set.
+
+When it is, Jira can be connected there: enter the site, your Atlassian account's
+email and an
+[API token](https://id.atlassian.com/manage-profile/security/api-tokens), with or
+without scopes (`read:jira-user` and `read:jira-work`). They are checked with
+Jira, then kept in `/data/secrets.toml` and used from the next sync on, without a
+restart, also once the variable is removed again. Variables in the environment
+win, and can't be changed there.
+
+**There is no login**, so setting it lets anyone who can reach the port replace or
+remove the credentials stored there: Jira sources then index another site, or stop
+syncing. Nobody can read them back. The page is plain HTTP though, so a token typed
+there can be seen by whoever can watch the network on the way: connect from the
+same machine, through an SSH tunnel or a TLS proxy, or use the variables. Unless
+only people you trust can reach the port, remove the variable and restart once
+everything is connected.
+
 ### Jira and Drive
 
 Declare them in `sources.toml` next to the git repos (see
-`sources.example.toml`) and set the variables above. An entry whose credentials
+`sources.example.toml`), and connect Jira on the [settings page](#settings-page)
+or set the variables above. An entry whose credentials
 are missing does not stop the boot: its syncs are cancelled with a warning that
 names the variables.
 

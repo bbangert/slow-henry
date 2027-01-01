@@ -74,11 +74,14 @@ defmodule RetrievalNode.Retrieval.Chunk do
 
   @doc "Narrows `query` to chunks that need re-embedding to be in `profile`'s space."
   @spec stale(Ecto.Queryable.t(), String.t()) :: Ecto.Query.t()
-  def stale(query, profile) do
+  def stale(query, profile), do: where(query, ^stale?(profile))
+
+  @doc "The condition of `stale/2`, for a query's first binding."
+  @spec stale?(String.t()) :: Ecto.Query.dynamic_expr()
+  def stale?(profile) do
     baseline = Embedding.baseline_profile()
 
-    where(
-      query,
+    dynamic(
       [c],
       is_nil(c.embedding) or coalesce(c.embedding_profile, ^baseline) != ^profile
     )
