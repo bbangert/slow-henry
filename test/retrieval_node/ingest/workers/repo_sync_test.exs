@@ -614,8 +614,8 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
       head = git!(ctx.src, ["commit-tree", String.trim(forged), "-m", "x"]) |> String.trim()
       git!(ctx.src, ["update-ref", "HEAD", head])
 
-      sync_and_drain(ctx, %{"full" => true})
-      assert indexed_paths(ctx) == []
+      assert :ok = perform_job(RepoSync, %{"source_id" => ctx.source.id, "full" => true})
+      assert Repo.all(PendingChunk) == []
     end
 
     test "a rename removes the old path and indexes the new one on a full sync", ctx do
