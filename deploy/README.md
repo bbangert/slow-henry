@@ -226,6 +226,7 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira Cloud (`https://you.atlassian.net`); all three are needed. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; see below. |
 | `DRIVE_ACCESS_TOKEN` | unset | Static Drive token instead of the three above; expires after about an hour. |
+| `GITHUB_TOKEN` | unset | Token for private GitHub repositories; see [below](#private-repositories). |
 | `POOL_SIZE`, `ECTO_IPV6` | `20`, unset | Database connection settings. |
 | `GIT_MIRROR_ROOT` | `/data/git-mirrors` | Bare git mirrors. |
 | `BUMBLEBEE_CACHE_DIR` | `/data/bumblebee` | Downloaded models. |
@@ -353,8 +354,29 @@ is fixed.
 
 ### Private repositories
 
-The app has no credential handling of its own; `git` uses whatever you give it.
-For HTTPS, mount a git config and a credential file:
+#### GitHub
+
+Set `GITHUB_TOKEN` and use `https://github.com/...` URLs in `sources.toml`. A
+fine-grained personal access token needs read-only **Contents** on the
+repositories (for an organization's, choose the organization as the resource
+owner); a classic one needs the `repo` scope. Public repositories are still
+fetched without it.
+
+`git` gets the token through its environment: it is not written to the mirrors,
+passed on a command line or logged. Only `github.com` is covered, not GitHub
+Enterprise Server. When set, it replaces any credential helper `git` itself has
+for github.com. A password written in a source's URL, a `.netrc` entry or a
+configured `http.extraHeader` still wins over it.
+
+The token is read at startup, so restart the server to change it. A repository
+it can't read fails its syncs with a warning that names the repository; the
+error is also on the `RepoSync` job. Fine-grained tokens can expire: note the
+date.
+
+#### Other hosts
+
+`git` uses whatever you give it. For HTTPS, mount a git config and a credential
+file:
 
 ```
 # gitconfig
@@ -368,5 +390,5 @@ For HTTPS, mount a git config and a credential file:
 - ./git-credentials:/config/git-credentials:ro
 ```
 
-`git-credentials` holds lines like `https://USER:TOKEN@github.com` and must be
+`git-credentials` holds lines like `https://USER:TOKEN@git.example.com` and must be
 readable by uid 10001. `ssh://` URLs do not work: the image has no ssh client.

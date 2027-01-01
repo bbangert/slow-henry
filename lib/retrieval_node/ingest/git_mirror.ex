@@ -18,8 +18,21 @@ defmodule RetrievalNode.Ingest.GitMirror do
     * **Transport allowlist** on the clone `url` (blocks `ext::sh -c …` RCE).
     * **Bounded output** — `show` refuses files over `#{5_000_000}` bytes.
 
+  ## GitHub credentials
+
+  With a `GITHUB_TOKEN` (`RetrievalNode.GitHub`), every command that contacts
+  `https://github.com` gets a git credential helper that answers with it. Git
+  asks a helper only once the server has refused an anonymous request, and only
+  for the host it is set for, so public repositories never see the token and
+  neither does a host GitHub might redirect to. The helper is set with `-c`
+  (nothing is written to the mirror's config) and reads the token from the git
+  process's environment, where it is put at the moment the process is opened:
+  it is never in an argument, a URL, or a closure or message of this app.
+
   Errors surface as `{:error, reason}` tuples so callers need no bare rescue.
   """
+
+  alias RetrievalNode.GitHub
 
   @type repo :: String.t()
   @type reason ::
@@ -33,6 +46,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
           | :git_supervisor_down
           | :empty_repo
           | :unresolved_ref
+          | {:github_access, String.t()}
           | {:git, integer(), String.t()}
 
   # A ref/sha that cannot be mistaken for a git option: alphanumeric start, then
@@ -76,12 +90,15 @@ defmodule RetrievalNode.Ingest.GitMirror do
   default-branch switch is followed). A remote that advertises no default branch
   (empty repo, detached HEAD) leaves `HEAD` unchanged and still succeeds; a failed
   fetch or HEAD update returns the error.
+
+  A GitHub repository that `GITHUB_TOKEN` can't read, or that needs one when none
+  is set, is `{:error, {:github_access, message}}`, which says what to check.
   """
   @spec ensure_mirror(repo, String.t()) :: {:ok, String.t()} | {:error, reason}
   def ensure_mirror(slug, url) do
     with {:ok, path} <- mirror_path(slug),
          {:ok, safe_url} <- safe_url(url),
-         {:ok, _out} <- clone_or_fetch(path, safe_url) do
+         {:ok, _out} <- path |> clone_or_fetch(safe_url) |> explain_refusal(safe_url) do
       {:ok, path}
     end
   end
@@ -95,15 +112,63 @@ defmodule RetrievalNode.Ingest.GitMirror do
     # use the longer network_timeout rather than the short MCP-facing default.
     if File.dir?(path) do
       with {:ok, out} <-
-             git(["--git-dir", path, "fetch", "--prune", "origin"], [0], network_timeout()),
-           :ok <- follow_remote_head(path) do
+             remote_git(["--git-dir", path, "fetch", "--prune", "origin"], url),
+           :ok <- follow_remote_head(path, url) do
         {:ok, out}
       end
     else
       File.mkdir_p!(mirror_root())
-      git(["clone", "--mirror", "--end-of-options", url, path], [0], network_timeout())
+      remote_git(["clone", "--mirror", "--end-of-options", url, path], url)
     end
   end
+
+  # Runs a command that contacts the remote at `url`.
+  defp remote_git(args, url), do: git({:remote, args, url}, [0], network_timeout())
+
+  # GitHub's own wording misleads: a token without read access is told "Write
+  # access to repository not granted", and a private repository "not found".
+  @token_refused ~r/returned error: 40[13]|Repository not found|not granted|Authentication failed|could not read (Username|Password)/
+  @login_needed ~r/could not read (Username|Password)/
+
+  defp explain_refusal({:error, {:git, _code, msg}} = error, url) do
+    cond do
+      not GitHub.https_url?(url) ->
+        error
+
+      # Git uses a password in the URL and never asks for the token.
+      url_password?(url) ->
+        if msg =~ @token_refused,
+          do:
+            {:error,
+             {:github_access,
+              "GitHub refused the password in the source's URL for #{repo_path(url)}: " <>
+                "fix it, or remove it and set GITHUB_TOKEN (git: #{msg})"}},
+          else: error
+
+      GitHub.token() && msg =~ @token_refused ->
+        {:error,
+         {:github_access,
+          "GitHub refused GITHUB_TOKEN for #{repo_path(url)}: check that the repository " <>
+            "exists, and that the token is valid, covers it and has Contents read access " <>
+            "(git: #{msg})"}}
+
+      is_nil(GitHub.token()) and msg =~ @login_needed ->
+        {:error,
+         {:github_access,
+          "#{repo_path(url)} is private or does not exist: set GITHUB_TOKEN to a token " <>
+            "with Contents read access to it (git: #{msg})"}}
+
+      true ->
+        error
+    end
+  end
+
+  defp explain_refusal(result, _url), do: result
+
+  defp url_password?(url), do: (URI.parse(url).userinfo || "") =~ ":"
+
+  # Without any user:password@ the URL holds.
+  defp repo_path(url), do: "github.com#{URI.parse(url).path}"
 
   # A mirror fetch updates and prunes branches but never the mirror's own HEAD
   # symref, so a renamed/switched upstream default branch would leave HEAD on a
@@ -115,8 +180,10 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # branch" is a success that leaves HEAD alone; a git call that could not run
   # (timeout, supervisor down) fails the sync so it retries, rather than
   # reporting success over a stale HEAD.
-  defp follow_remote_head(path) do
-    with {:ok, out} <- sync_git(path, ["ls-remote", "--symref", "origin", "HEAD"]),
+  defp follow_remote_head(path, url) do
+    ls_remote = ["--git-dir", path, "ls-remote", "--symref", "origin", "HEAD"]
+
+    with {:ok, out} <- remote_git(ls_remote, url),
          {:ok, target} <- remote_head_target(out),
          {:ok, current} <- current_head_target(path) do
       point_head(path, target, current)
@@ -432,16 +499,25 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # Port and captures its OS pid so an early-termination path (grep budget, or a
   # git_timeout on either) can SIGKILL the process directly — see the module doc
   # / @default_git_timeout comment for why Port.close/1 alone isn't enough.
-  defp open_git_port(git, args) do
+  defp open_git_port(git, command) do
+    {args, env} = command_args_env(command)
+
     port =
-      Port.open({:spawn_executable, git}, [
-        :binary,
-        :exit_status,
-        :use_stdio,
-        :hide,
-        :stderr_to_stdout,
-        args: args
-      ])
+      try do
+        Port.open({:spawn_executable, git}, [
+          :binary,
+          :exit_status,
+          :use_stdio,
+          :hide,
+          :stderr_to_stdout,
+          args: args,
+          env: env
+        ])
+      rescue
+        # Its stacktrace holds these options, token included, and would be logged
+        # with the task's crash report.
+        error -> exit({:git_not_started, Exception.message(error)})
+      end
 
     os_pid =
       case Port.info(port, :os_pid) do
@@ -451,6 +527,46 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
     {port, os_pid}
   end
+
+  # A command that contacts a remote must fail instead of prompting, which would
+  # hang on a terminal until the timeout, and must fail in English, which
+  # explain_refusal/2 reads. github.com also gets the token (see the moduledoc).
+  # An empty GIT_ASKPASS also turns off core.askPass dialogs. ssh asks for itself
+  # (key passphrase, password, unknown host): send all of its prompts to a program
+  # that refuses. GIT_SSH_COMMAND could too, but would replace the operator's own.
+  @remote_env [
+    {~c"GIT_TERMINAL_PROMPT", ~c"0"},
+    {~c"GIT_ASKPASS", ~c""},
+    {~c"SSH_ASKPASS", ~c"false"},
+    {~c"SSH_ASKPASS_REQUIRE", ~c"force"},
+    {~c"LC_ALL", ~c"C"}
+  ]
+
+  # The empty helper drops the ones configured elsewhere for github.com, which
+  # git would ask first.
+  @credential_key "credential.https://github.com.helper"
+  @credential_helper ~S"""
+  !f() { if test "$1" = get; then printf 'username=x-access-token\npassword=%s\n' "$RN_GITHUB_TOKEN"; fi; }; f
+  """
+  @credential_args [
+    "-c",
+    "#{@credential_key}=",
+    "-c",
+    "#{@credential_key}=#{String.trim(@credential_helper)}"
+  ]
+
+  defp command_args_env({:remote, args, url}) do
+    case GitHub.https_url?(url) && GitHub.token() do
+      token when is_binary(token) ->
+        env = [{~c"RN_GITHUB_TOKEN", String.to_charlist(token)} | @remote_env]
+        {@credential_args ++ args, env}
+
+      _ ->
+        {args, @remote_env}
+    end
+  end
+
+  defp command_args_env(args), do: {args, []}
 
   # git_task/6 sends `{:git_os_pid, ref, os_pid}` to the caller right after
   # opening its port — before doing any further work — so it's
