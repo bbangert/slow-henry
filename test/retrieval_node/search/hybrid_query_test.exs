@@ -178,6 +178,9 @@ defmodule RetrievalNode.Search.HybridQueryTest do
     end
 
     test "in-scope chunk survives even when out-of-scope decoys would starve the candidate pool" do
+      # The HNSW index, which the planner may pick on a bloated table, is approximate.
+      Repo.query!("SET LOCAL enable_indexscan = off")
+
       # This is the discriminating test: with :rrf_candidate_pool = 5 (test config)
       # we seed 6 out-of-scope (repo-b) decoys that ALL rank above the single
       # in-scope (repo-a) chunk on cosine, and that ALSO match the FTS text. The
@@ -279,17 +282,28 @@ defmodule RetrievalNode.Search.HybridQueryTest do
 
       for filter <- [author: "erin", reviewer: "frank", involves: "frank"],
           do: assert(found([filter]) == MapSet.new([far.id]))
+
+      # Only the text leg finds this one, behind the six.
+      wordy = "login a b c zebra giraffe elephant antelope page"
+      people = %{"author" => "gina", "reviewers" => ["hugo"]}
+      unembedded = graph_only_chunk_fixture(source, content: wordy, metadata: people)
+
+      for filter <- [author: "gina", reviewer: "hugo", involves: "hugo"],
+          do: assert(found([filter]) == MapSet.new([unembedded.id]))
     end
 
     test "the graph leg is filtered too, and its terms still bind", c do
-      mine = graph_only_chunk_fixture(c.source, content: "x", metadata: %{"author" => "erin"})
+      people = %{"author" => "erin", "reviewers" => ["frank"]}
+      mine = graph_only_chunk_fixture(c.source, content: "x", metadata: people)
       other = graph_only_chunk_fixture(c.source, content: "x", metadata: %{"author" => "dave"})
       entity = entity_fixture(c.source, qualified_name: "Payment.process_refund")
       for chunk <- [mine, other], do: mention_fixture(entity, chunk, :definition)
 
       search = &found([text_query: "process_refund", graph: true] ++ &1)
       assert mine.id in search.([]) and other.id in search.([])
-      assert search.(involves: "erin") == MapSet.new([mine.id])
+
+      for filter <- [author: "erin", reviewer: "frank", involves: "erin"],
+          do: assert(search.([filter]) == MapSet.new([mine.id]))
     end
 
     # An index whose expression is not the query's is as good as none, and nothing but
@@ -304,8 +318,31 @@ defmodule RetrievalNode.Search.HybridQueryTest do
         Repo.query!("SET LOCAL enable_seqscan = off")
         Repo.query!("SET LOCAL enable_indexscan = off")
         %{rows: plan} = Repo.query!("EXPLAIN " <> sql, params)
-        for index <- indexes, do: assert(Enum.join(plan, "\n") =~ index)
+
+        # A partial index could also be read whole, and filtered after.
+        for index <- indexes do
+          assert Enum.join(plan, "\n") =~
+                   ~r/Bitmap Index Scan on #{index} [^\n]*\n\s*Index Cond: /
+        end
       end
+    end
+
+    test "the vector leg never goes by the HNSW index, which loses most of a few", c do
+      mention_fixture(entity_fixture(c.source, qualified_name: "login_page"), c.pull, :definition)
+      Repo.query!("SET LOCAL enable_seqscan = off")
+      Repo.query!("SET LOCAL enable_bitmapscan = off")
+      Repo.query!("SET LOCAL enable_sort = off")
+
+      plan = fn opts ->
+        {sql, params} = executed(fn -> found(opts) end)
+        Enum.join(Repo.query!("EXPLAIN " <> sql, params).rows, "\n")
+      end
+
+      assert plan.([]) =~ "chunks_embedding_hnsw_idx"
+
+      for filter <- [author: "alice", reviewer: "bob", involves: "bob"],
+          graph <- [false, true],
+          do: refute(plan.([filter, graph: graph]) =~ "chunks_embedding_hnsw_idx")
     end
 
     # The hybrid query that `fun` runs, as it is sent.

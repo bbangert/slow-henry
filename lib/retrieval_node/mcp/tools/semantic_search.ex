@@ -11,7 +11,9 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
   `author`, `reviewer` and `involves` take a GitHub login and narrow the results to what
   that person wrote or reviewed: `reviewer` finds pull requests, `author` issues and
   releases too, `involves` what either would. Files, Jira issues and Drive docs never
-  match them. The hits have the `author` and the `reviewers` in their metadata.
+  match them. The hits have the `author` and the `reviewers` in their metadata. Bots and
+  AI reviewers are not recorded as reviewers, nor is who only came after the first 50
+  reviews of a pull request.
 
   Optional `rerank: true` reranks the top RRF candidates with a cross-encoder
   (experimental; adds latency and is off by default). When active, each result
@@ -98,8 +100,16 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
 
   defp logins(params) do
     Enum.find_value([:author, :reviewer, :involves], :ok, fn name ->
-      with :ok <- Args.optional_text(name, Map.get(params, name)), do: nil
+      with :ok <- login(name, Map.get(params, name)), do: nil
     end)
+  end
+
+  defp login(_name, nil), do: :ok
+
+  # Without the `@` that `HybridQuery` ignores too.
+  defp login(name, value) do
+    with :ok <- Args.text(name, value),
+         do: Args.text(name, value |> String.trim() |> String.trim_leading("@"))
   end
 
   # Reject an unknown `source` rather than silently returning zero results.

@@ -384,8 +384,15 @@ defmodule RetrievalNode.MCP.ToolsTest do
 
       for name <- [:author, :reviewer, :involves] do
         assert err(SemanticSearch, %{:query => "x", name => " "}) =~ "#{name} must not be blank"
+        assert err(SemanticSearch, %{:query => "x", name => " @ "}) =~ "#{name} must not be blank"
         assert err(SemanticSearch, %{:query => "x", name => "a\0"}) =~ "invalid #{name}"
       end
+    end
+
+    # The schema drops an argument it doesn't know, and the search would not be narrowed.
+    test "the schema takes the filters on people" do
+      args = %{"query" => "q", "author" => "a", "reviewer" => "b", "involves" => "c"}
+      assert {:ok, %{author: "a", reviewer: "b", involves: "c"}} = SemanticSearch.mcp_schema(args)
     end
 
     test "an unknown source is rejected" do

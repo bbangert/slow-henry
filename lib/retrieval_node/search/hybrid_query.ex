@@ -8,9 +8,9 @@ defmodule RetrievalNode.Search.HybridQuery do
   at the edge of what the macro DSL expresses cleanly, and the load-bearing
   correctness property is far easier to read (and `EXPLAIN ANALYZE`) in plain
   SQL. That property: the optional `source_id`/`repo`/`lang`/`source_type`
-  filters, and those on people, are applied **inside each leg's own `WHERE`** — so the `row_number()`
-  window ranks only the already-filtered set. A filter applied after fusion
-  could let an out-of-scope chunk consume a rank-1 slot and starve an in-scope
+  filters, and those on people, are applied **inside each leg's own `WHERE`** —
+  so the `row_number()` window ranks only the already-filtered set. A filter
+  applied after fusion could let an out-of-scope chunk consume a rank-1 slot and starve an in-scope
   chunk, silently degrading filtered recall.
 
   The legs query `chunks` directly and do **not** share a `candidates` CTE. An
@@ -58,6 +58,14 @@ defmodule RetrievalNode.Search.HybridQuery do
   filtered rows are found while preserving exact distance order
   (`relaxed_order` was measured to reorder results). The settings are
   transaction-local.
+
+  That scan gives up after `hnsw.max_scan_tuples` (20,000) rows, so of a filter
+  that few chunks match it finds only those near the query. One person's
+  documents are such a few, hence with a filter on people the leg is exact: it
+  reads all that match, by the indexes on people, and sorts them by distance.
+  The planner can't be left to choose. It takes a fixed share of the table to
+  match, and so picks the HNSW index once the table is large: of 300 chunks
+  among 700,000, `involves` then found 15.
 
   Returns back-link projection maps (no `content`) ordered by fused score desc;
   full content is fetched separately (`get_file` / targeted `Repo.get`) only when
@@ -173,16 +181,22 @@ defmodule RetrievalNode.Search.HybridQuery do
   @filters_bare filters.("")
   @filters_c filters.("c.")
 
-  @vector_leg_sql """
-  vector_search AS (
-    SELECT id, row_number() OVER (ORDER BY embedding <=> $1::vector) AS rank
-    FROM chunks
-    WHERE embedding IS NOT NULL
-      #{@filters_bare}
-    ORDER BY embedding <=> $1::vector
-    LIMIT #{@candidate_pool}
-  )\
-  """
+  vector_leg = fn distance ->
+    """
+    vector_search AS (
+      SELECT id, row_number() OVER (ORDER BY #{distance}) AS rank
+      FROM chunks
+      WHERE embedding IS NOT NULL
+        #{@filters_bare}
+      ORDER BY #{distance}
+      LIMIT #{@candidate_pool}
+    )\
+    """
+  end
+
+  @vector_leg_sql vector_leg.("embedding <=> $1::vector")
+  # No index serves an expression, so this is exact (see "Vector leg depth").
+  @exact_vector_leg_sql vector_leg.("(embedding <=> $1::vector) + 0")
 
   @fts_leg_sql """
   fts_search AS (
@@ -292,12 +306,17 @@ defmodule RetrievalNode.Search.HybridQuery do
   LIMIT $4\
   """
 
-  @sql """
-  WITH #{@vector_leg_sql},
-  #{@fts_leg_sql},
-  #{@fused_two_leg_sql}
-  #{@select_sql}
-  """
+  two_leg = fn vector_leg ->
+    """
+    WITH #{vector_leg},
+    #{@fts_leg_sql},
+    #{@fused_two_leg_sql}
+    #{@select_sql}
+    """
+  end
+
+  @sql two_leg.(@vector_leg_sql)
+  @people_sql two_leg.(@exact_vector_leg_sql)
 
   # One sub-select per significant term, text-built per call (the term count
   # varies, 1..8): each term's pattern is a bind parameter at its own position,
@@ -340,9 +359,12 @@ defmodule RetrievalNode.Search.HybridQuery do
     """
   end
 
-  defp graph_sql(term_count) do
+  defp plain_sql(true = _people?), do: @people_sql
+  defp plain_sql(false), do: @sql
+
+  defp graph_sql(people?, term_count) do
     """
-    WITH #{@vector_leg_sql},
+    WITH #{if people?, do: @exact_vector_leg_sql, else: @vector_leg_sql},
     #{@fts_leg_sql},
     #{entity_matches_sql(term_count)},
     #{@entity_leg_sql},
@@ -370,7 +392,7 @@ defmodule RetrievalNode.Search.HybridQuery do
   the plain two-leg query runs instead.
   """
   @spec search(opts) :: [result]
-  # sobelow: the SQL is one compile-time attribute (@sql) or graph_sql/1,
+  # sobelow: the SQL is a compile-time attribute (plain_sql/1) or graph_sql/2,
   # whose only interpolation is compile-time constants and positional
   # placeholders; every runtime value — including the terms — travels as a
   # bind parameter.
@@ -401,14 +423,20 @@ defmodule RetrievalNode.Search.HybridQuery do
       login(opts[:involves])
     ]
 
-    plain = fn -> with_vector_scan_settings(fn -> Repo.query!(@sql, base_params) end) end
+    people? = Enum.any?([:author, :reviewer, :involves], &opts[&1])
+    sql = plain_sql(people?)
+    plain = fn -> with_vector_scan_settings(fn -> Repo.query!(sql, base_params) end) end
 
     result =
       if graph? do
         graph_params =
           base_params ++ [graph_leg_weight() | Enum.flat_map(terms, &[&1, like_pattern(&1)])]
 
-        case run_graph_query(graph_sql(length(terms)), graph_params, graph_leg_timeout_ms()) do
+        case run_graph_query(
+               graph_sql(people?, length(terms)),
+               graph_params,
+               graph_leg_timeout_ms()
+             ) do
           {:ok, result} ->
             result
 
