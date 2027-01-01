@@ -49,14 +49,16 @@ defmodule RetrievalNode.Retrieval.Source do
 
   # What may stand between `://` (and a hidden user) and the path: a name or an address,
   # and a port. Anything else may be a password whose host was forgotten, as in
-  # `https://me:password`. (`https://me:123` can't be told from a port.)
-  @host "(?:…@)?(?:[[][0-9A-Fa-f:.]*[]]|[A-Za-z0-9._-]*)(?::[0-9]{0,5})?"
-  @url_with_host Regex.compile!("\\A[a-z]+://#{@host}(?:/|\\z)")
+  # `https://me:password`. (`https://me:123` can't be told from a port.) Only a url of
+  # this machine, `file:///path`, has nothing there.
+  @host "(?:…@)?(?:[[][0-9A-Fa-f:.]+[]]|[A-Za-z0-9][A-Za-z0-9._-]*)(?::[0-9]{0,5})?"
+  @after_scheme "(?:(?<=file://)/|#{@host}(?:/|\\z))"
+  @url_with_host Regex.compile!("\\A[a-z]+://#{@after_scheme}")
   # In a message, where no quote or space is taken for the end of a url without a path: a
   # password can hold either, and a text cut short is the smaller harm.
-  @url_without_host Regex.compile!("://(?!#{@host}(?:/|\\z)).*", "s")
+  @url_without_host Regex.compile!("://(?!#{@after_scheme}).*", "s")
 
-  @doc "Whether a clone url names its host, or has none for a path."
+  @doc "Whether a clone url names its host, or is a `file:///path`."
   @spec host?(String.t()) :: boolean()
   def host?(url), do: url |> hide_userinfo() |> String.match?(@url_with_host)
 

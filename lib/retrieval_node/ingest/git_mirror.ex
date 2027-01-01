@@ -788,7 +788,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # but git leaves some passwords in the urls it prints: one with a slash in it, or a
   # token given as the user name.
   defp message({:remote, _args, _credential}, out),
-    do: out |> String.trim() |> String.split("\n") |> Enum.map_join("\n", &Source.hide_password/1)
+    do: out |> String.trim() |> Source.hide_password()
 
   defp message(["--git-dir", _path, command | _], _out), do: withheld(command)
   defp message([command | _], _out), do: withheld(command)
@@ -987,9 +987,12 @@ defmodule RetrievalNode.Ingest.GitMirror do
     cond do
       String.starts_with?(url, "-") -> {:error, :invalid_url}
       String.contains?(url, "::") -> {:error, :invalid_url}
+      String.match?(url, ~r/[[:cntrl:]]/) -> {:error, :invalid_url}
       scp_like?(url) -> {:ok, url}
-      Enum.any?(@allowed_url_schemes, &String.starts_with?(url, &1)) -> {:ok, url}
-      true -> {:error, :invalid_url}
+      not Enum.any?(@allowed_url_schemes, &String.starts_with?(url, &1)) -> {:error, :invalid_url}
+      # Git would name the url in its error.
+      not Source.host?(url) -> {:error, :invalid_url}
+      true -> {:ok, url}
     end
   end
 

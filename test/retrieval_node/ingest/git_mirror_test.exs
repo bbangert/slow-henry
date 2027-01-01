@@ -429,6 +429,15 @@ defmodule RetrievalNode.Ingest.GitMirrorTest do
     test "ensure_mirror rejects a non-allowlisted transport (ext:: RCE vector)" do
       assert {:error, :invalid_url} = GitMirror.ensure_mirror("evil", "ext::sh -c whoami")
       assert {:error, :invalid_url} = GitMirror.ensure_mirror("evil", "-oProxyCommand=x")
+
+      # Accepted in a source once.
+      for url <- [
+            "https://me:s3cret",
+            "https://me n:s3cret/a",
+            "https://me:a\nb@h/a",
+            "https:///a"
+          ],
+          do: assert({:error, :invalid_url} = GitMirror.ensure_mirror("evil", url))
     end
   end
 

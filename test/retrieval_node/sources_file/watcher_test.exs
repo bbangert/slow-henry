@@ -286,6 +286,9 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
         ],
         do: assert(Source.hide_password(text) == text)
 
+    assert Source.hide_password("'https://me:a\ns3cret@h/a': no\nmore") ==
+             "'https://…@h/a': no\nmore"
+
     for {text, shown} <- [
           {"https://me:s3cret", "https://…"},
           {"https://me:1s3cret/h/a", "https://…"},
