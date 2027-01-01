@@ -5,7 +5,13 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
   `{source_type, repo, breadcrumb, metadata, score}` — **not** full content; expand a
   hit on a file with `get_file`, any other with `get_document`. A hit with `pr` (a pull
   request), `issue` (a GitHub issue) or `release` (its tag) in its metadata is not a
-  file: its `url` is there, and the `state` of a pull request ("merged" or "open") or an issue ("open" or "closed").
+  file: its `url` is there, and the `state` of a pull request ("merged" or "open") or an
+  issue ("open" or "closed").
+
+  `author`, `reviewer` and `involves` take a GitHub login and narrow the results to what
+  that person wrote or reviewed: `reviewer` finds pull requests, `author` issues and
+  releases too, `involves` what either would. Files, Jira issues and Drive docs never
+  match them. The hits have the `author` and the `reviewers` in their metadata.
 
   Optional `rerank: true` reranks the top RRF candidates with a cross-encoder
   (experimental; adds latency and is off by default). When active, each result
@@ -23,6 +29,7 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
 
   alias Anubis.Server.Response
   alias RetrievalNode.Embedding.Unavailable
+  alias RetrievalNode.MCP.Args
   alias RetrievalNode.Search
 
   # Friendly shorthands the caller may pass for `source`, mapped to the DB enum.
@@ -33,6 +40,16 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
     field(:source, :string, description: "Filter by source kind: git | jira | drive")
     field(:repo, :string, description: "Filter by repo slug (see list_repos)")
     field(:lang, :string, description: "Filter by language, e.g. python, elixir")
+
+    field(:author, :string,
+      description: "GitHub login: only the pull requests, issues and releases they wrote"
+    )
+
+    field(:reviewer, :string, description: "GitHub login: only the pull requests they reviewed")
+
+    field(:involves, :string,
+      description: "GitHub login: what they wrote, and the pull requests they reviewed"
+    )
 
     field(:rerank, :boolean,
       description:
@@ -47,33 +64,42 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
 
   @impl true
   def execute(%{query: query} = params, frame) do
-    case normalize_source(Map.get(params, :source)) do
-      {:ok, source_type} ->
-        opts =
-          [
-            source_type: source_type,
-            repo: Map.get(params, :repo),
-            lang: Map.get(params, :lang),
-            rerank: Map.get(params, :rerank),
-            graph: Map.get(params, :graph)
-          ]
-          |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+    with {:ok, source_type} <- normalize_source(Map.get(params, :source)),
+         :ok <- logins(params) do
+      opts =
+        [
+          source_type: source_type,
+          repo: Map.get(params, :repo),
+          lang: Map.get(params, :lang),
+          author: Map.get(params, :author),
+          reviewer: Map.get(params, :reviewer),
+          involves: Map.get(params, :involves),
+          rerank: Map.get(params, :rerank),
+          graph: Map.get(params, :graph)
+        ]
+        |> Enum.reject(fn {_k, v} -> is_nil(v) end)
 
-        try do
-          results = query |> Search.hybrid_search(opts) |> Enum.map(&result/1)
-          {:reply, Response.json(Response.tool(), %{results: results}), frame}
-        rescue
-          e in Unavailable ->
-            {:reply,
-             Response.error(
-               Response.tool(),
-               "search is unavailable: the embedding server is not responding (#{Exception.message(e)})"
-             ), frame}
-        end
-
+      try do
+        results = query |> Search.hybrid_search(opts) |> Enum.map(&result/1)
+        {:reply, Response.json(Response.tool(), %{results: results}), frame}
+      rescue
+        e in Unavailable ->
+          {:reply,
+           Response.error(
+             Response.tool(),
+             "search is unavailable: the embedding server is not responding (#{Exception.message(e)})"
+           ), frame}
+      end
+    else
       {:error, msg} ->
         {:reply, Response.error(Response.tool(), msg), frame}
     end
+  end
+
+  defp logins(params) do
+    Enum.find_value([:author, :reviewer, :involves], :ok, fn name ->
+      with :ok <- Args.optional_text(name, Map.get(params, name)), do: nil
+    end)
   end
 
   # Reject an unknown `source` rather than silently returning zero results.

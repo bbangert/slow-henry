@@ -366,6 +366,28 @@ defmodule RetrievalNode.MCP.ToolsTest do
       assert err(SemanticSearch, %{query: "x"}) =~ "embedding server is not responding"
     end
 
+    test "author, reviewer and involves narrow the results to a person's documents" do
+      source = Repo.insert!(%Source{source_type: :git_repo, name: "g", identifier: "file:///g"})
+      insert_chunk(source, :git_repo, "widgetalpha in a file")
+
+      pull =
+        source
+        |> insert_chunk(:git_repo, "widgetalpha in a pull request")
+        |> Ecto.Changeset.change(metadata: %{"author" => "alice", "reviewers" => ["bob"]})
+        |> Repo.update!()
+
+      for args <- [%{author: "Alice"}, %{reviewer: "bob"}, %{involves: "@bob"}] do
+        assert %{"results" => [hit]} = ok(SemanticSearch, Map.put(args, :query, "widgetalpha"))
+        assert hit["chunk_id"] == pull.id
+        assert %{"author" => "alice", "reviewers" => ["bob"]} = hit["metadata"]
+      end
+
+      for name <- [:author, :reviewer, :involves] do
+        assert err(SemanticSearch, %{:query => "x", name => " "}) =~ "#{name} must not be blank"
+        assert err(SemanticSearch, %{:query => "x", name => "a\0"}) =~ "invalid #{name}"
+      end
+    end
+
     test "an unknown source is rejected" do
       assert err(SemanticSearch, %{query: "x", source: "bogus"}) =~ "unknown source"
     end

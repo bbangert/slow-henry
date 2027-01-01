@@ -219,6 +219,116 @@ defmodule RetrievalNode.Search.HybridQueryTest do
     end
   end
 
+  describe "search/1 by people" do
+    defp document(source, metadata, attrs \\ []) do
+      chunk_fixture(
+        source,
+        [metadata: metadata, content: "the login page", embedding: axis(0)] ++ attrs
+      )
+    end
+
+    defp found(opts) do
+      [embedding: axis(0), text_query: "login page"]
+      |> Keyword.merge(opts)
+      |> HybridQuery.search()
+      |> MapSet.new(& &1.chunk_id)
+    end
+
+    setup do
+      source = source_fixture("acme/app")
+      document(source, %{"path" => "lib/alice.ex"})
+
+      %{
+        source: source,
+        pull:
+          document(source, %{"pr" => 1, "author" => "Alice", "reviewers" => ["Bob", "carol"]}),
+        other: document(source, %{"pr" => 2, "author" => "bob", "reviewers" => []}),
+        issue: document(source, %{"issue" => 3, "author" => "alice", "assignees" => ["bob"]})
+      }
+    end
+
+    test "author takes what they wrote, in any case, with or without an @", c do
+      for login <- ["alice", "ALICE", "@Alice", " alice "],
+          do: assert(found(author: login) == MapSet.new([c.pull.id, c.issue.id]), login)
+
+      assert found(author: "ali") == MapSet.new()
+    end
+
+    test "reviewer takes only what they reviewed", c do
+      assert found(reviewer: "bob") == MapSet.new([c.pull.id])
+      assert found(reviewer: "@CAROL") == MapSet.new([c.pull.id])
+      assert found(reviewer: "alice") == MapSet.new()
+      assert found(reviewer: "%") == MapSet.new()
+    end
+
+    test "involves takes either, and filters add up", c do
+      assert found(involves: "Bob") == MapSet.new([c.pull.id, c.other.id])
+      assert found(author: "alice", reviewer: "bob") == MapSet.new([c.pull.id])
+      assert found(author: "bob", reviewer: "carol") == MapSet.new()
+      assert found(author: "alice", repo: "no-such-repo") == MapSet.new()
+    end
+
+    test "nearer chunks of others don't starve either leg", %{source: source} do
+      for i <- 1..6, do: document(source, %{"author" => "dave"}, embedding: graded(0.01 * i))
+
+      far =
+        document(source, %{"author" => "erin", "reviewers" => ["frank"]},
+          content: "zebra",
+          embedding: graded(1.5)
+        )
+
+      for filter <- [author: "erin", reviewer: "frank", involves: "frank"],
+          do: assert(found([filter]) == MapSet.new([far.id]))
+    end
+
+    test "the graph leg is filtered too, and its terms still bind", c do
+      mine = graph_only_chunk_fixture(c.source, content: "x", metadata: %{"author" => "erin"})
+      other = graph_only_chunk_fixture(c.source, content: "x", metadata: %{"author" => "dave"})
+      entity = entity_fixture(c.source, qualified_name: "Payment.process_refund")
+      for chunk <- [mine, other], do: mention_fixture(entity, chunk, :definition)
+
+      search = &found([text_query: "process_refund", graph: true] ++ &1)
+      assert mine.id in search.([]) and other.id in search.([])
+      assert search.(involves: "erin") == MapSet.new([mine.id])
+    end
+
+    # An index whose expression is not the query's is as good as none, and nothing but
+    # fewer results on a large corpus would tell.
+    test "each filter can use its index" do
+      for {filter, indexes} <- [
+            {[author: "alice"], ["chunks_author_idx"]},
+            {[reviewer: "bob"], ["chunks_reviewers_idx"]},
+            {[involves: "bob"], ["chunks_author_idx", "chunks_reviewers_idx"]}
+          ] do
+        {sql, params} = executed(fn -> found(filter) end)
+        Repo.query!("SET LOCAL enable_seqscan = off")
+        Repo.query!("SET LOCAL enable_indexscan = off")
+        %{rows: plan} = Repo.query!("EXPLAIN " <> sql, params)
+        for index <- indexes, do: assert(Enum.join(plan, "\n") =~ index)
+      end
+    end
+
+    # The hybrid query that `fun` runs, as it is sent.
+    defp executed(fun) do
+      handler = "executed-#{System.unique_integer([:positive])}"
+      test = self()
+
+      :telemetry.attach(
+        handler,
+        [:retrieval_node, :repo, :query],
+        fn _event, _times, %{query: sql, params: params}, _config ->
+          if self() == test and sql =~ "vector_search", do: send(test, {:sent, sql, params})
+        end,
+        nil
+      )
+
+      fun.()
+      :telemetry.detach(handler)
+      assert_received {:sent, sql, params}
+      {sql, params}
+    end
+  end
+
   describe "Search.hybrid_search/2 public API" do
     test "assembles back-link hits with score and no content field" do
       source = source_fixture("repo-a")
