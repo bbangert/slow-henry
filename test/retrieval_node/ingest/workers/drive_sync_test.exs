@@ -557,6 +557,16 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     end
   end
 
+  test "folders looked up aren't kept for the next run because a Doc was passed over", ctx do
+    source = scope!(ctx.source, %{"my_drive" => true, "include" => ["top"]})
+    passed!(source)
+    changes = feed([theirs("x", %{"parents" => ["f"]}), doc("a")])
+    drive([folder("f", %{"parents" => ["gone"]})], changes: changes, exports: %{"a" => limited()})
+
+    assert {{:snooze, 60}, args} = run(source)
+    refute is_map_key(args, "parents")
+  end
+
   test "what was tried of one page says nothing about another", %{source: source} do
     passed!(source)
     drive([], changes: feed([doc("a"), doc("b")]), exports: %{"b" => limited()})

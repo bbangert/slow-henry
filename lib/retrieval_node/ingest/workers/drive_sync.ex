@@ -438,8 +438,11 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
         {:ok, %{run | parents: parents}}
 
       # Whether it is in scope can't be told: leave it as it is.
+      {:stop, {:error, _reason} = error, parents} ->
+        pass_over(error, %{run | parents: parents}, id)
+
       {:stop, stop, parents} ->
-        pass_over(stop, %{run | parents: parents, walked: parents}, id)
+        {stop, %{run | parents: parents, walked: parents}}
     end
   end
 
