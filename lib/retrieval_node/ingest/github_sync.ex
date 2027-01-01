@@ -90,9 +90,15 @@ defmodule RetrievalNode.Ingest.GitHubSync do
     end
   end
 
-  # Retrying can't help until the server restarts with a token.
+  # Retrying can't help until someone connects an App or sets a token.
   defp report({:error, {:not_configured, vars} = reason}, source, key) do
-    warn(source, key, "credentials missing, set #{Enum.join(vars, ", ")}")
+    warn(
+      source,
+      key,
+      "credentials missing, connect a GitHub App on the settings page or " <>
+        "set #{Enum.join(vars, ", ")}"
+    )
+
     {:cancel, reason}
   end
 

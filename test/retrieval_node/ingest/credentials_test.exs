@@ -176,7 +176,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
 
   describe "config/runtime.exs" do
     @vars ~w(JIRA_BASE_URL JIRA_EMAIL JIRA_API_TOKEN GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET
-             GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN GITHUB_TOKEN DATA_DIR
+             GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN GITHUB_TOKEN GITHUB_CLIENT_ID DATA_DIR
              SETTINGS_WRITABLE)
 
     setup do
@@ -223,7 +223,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
              ]
 
       assert config[:drive] == [access_token: "DRIVE_ACCESS_TOKEN"]
-      assert config[:github] == [token: "GITHUB_TOKEN"]
+      assert config[:github] == [token: "GITHUB_TOKEN", client_id: "GITHUB_CLIENT_ID"]
       assert config[:data_dir] == "DATA_DIR"
     end
 

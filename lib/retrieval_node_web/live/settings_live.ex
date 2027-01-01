@@ -1,6 +1,7 @@
 defmodule RetrievalNodeWeb.SettingsLive do
   @moduledoc """
-  Which services the sources can use, and the way to connect Jira and Google Drive.
+  Which services the sources can use, and the way to connect Jira, Google Drive
+  and GitHub.
 
   A stored secret is never sent to the browser: a service is "connected", with the
   Jira site at most. What was typed is checked with Jira (`Ingest.Jira.connect/3`)
@@ -16,8 +17,11 @@ defmodule RetrievalNodeWeb.SettingsLive do
   """
   use RetrievalNodeWeb, :live_view
 
+  import RetrievalNodeWeb.SettingsComponents
+
   alias RetrievalNode.{Embedding, GitHub}
   alias RetrievalNode.Embedding.{Health, Reembed}
+  alias RetrievalNode.GitHub.App
   alias RetrievalNode.Google.OAuth
   alias RetrievalNode.Ingest.{Drive, Jira}
   alias RetrievalNode.Jira.Credentials
@@ -25,8 +29,13 @@ defmodule RetrievalNodeWeb.SettingsLive do
 
   on_mount SettingsAccess
 
+  @unknown_app %{connected: nil, code: nil, refused: nil, error: nil}
+  @github_slow "GitHub takes too long to answer. Reload this page in a minute."
+
   @impl true
   def mount(_params, session, socket) do
+    if connected?(socket), do: App.subscribe()
+
     {:ok,
      socket
      |> assign(
@@ -37,12 +46,16 @@ defmodule RetrievalNodeWeb.SettingsLive do
        browser: GoogleConsent.browser(session),
        google_url: nil,
        google_error: nil,
-       github_configured: GitHub.token() != nil,
+       github_client: App.client?(),
+       github_env_token: GitHub.env_token?(),
+       github_error: nil,
        profile: Embedding.profile()
      )
      |> assign_jira()
      |> assign_jira_form("", "")
      |> assign_google()
+     |> assign(:github_app, @unknown_app)
+     |> assign_github()
      |> assign_async(:backend, fn -> {:ok, %{backend: Health.status()}} end)
      |> assign_async(:coverage, fn -> {:ok, %{coverage: Reembed.coverage()}} end)}
   end
@@ -65,6 +78,11 @@ defmodule RetrievalNodeWeb.SettingsLive do
     |> assign(google: OAuth.status(), drive_configured: Drive.configured?())
     |> assign_async(:google_refusal, fn -> {:ok, %{google_refusal: OAuth.last_error()}} end)
   end
+
+  # Asked in a task, as the tokens' owner may be waiting for GitHub. It also tells
+  # when anything changes, here or in another tab.
+  defp assign_github(socket),
+    do: if(connected?(socket), do: start_async(socket, :github_app, &App.status/0), else: socket)
 
   # Only the host: a URL from the environment could hold a password.
   defp site(credentials),
@@ -124,6 +142,12 @@ defmodule RetrievalNodeWeb.SettingsLive do
   def handle_event("disconnect_google", _params, socket),
     do: {:noreply, ask_google(socket, fn _browser -> GoogleConsent.disconnect() end)}
 
+  def handle_event("connect_github", _params, socket),
+    do: {:noreply, ask_github(socket, &App.connect/0)}
+
+  def handle_event("disconnect_github", _params, socket),
+    do: {:noreply, ask_github(socket, &App.disconnect/0)}
+
   def handle_event("finish_google", params, socket) do
     answer = params |> text("google_code") |> GoogleConsent.params()
 
@@ -143,6 +167,13 @@ defmodule RetrievalNodeWeb.SettingsLive do
     |> clear_flash()
     |> assign(busy: :google, google_error: nil)
     |> start_async(:google, fn -> ask.(browser) end)
+  end
+
+  defp ask_github(socket, ask) do
+    socket
+    |> clear_flash()
+    |> assign(busy: :github, github_error: nil)
+    |> start_async(:github, ask)
   end
 
   defp text(%{} = params, name) do
@@ -195,6 +226,37 @@ defmodule RetrievalNodeWeb.SettingsLive do
       {:exit, _reason} -> {:noreply, assign(socket, :google_error, "That failed. Try again.")}
     end
   end
+
+  def handle_async(:github, result, socket) do
+    socket = assign(socket, :busy, nil)
+
+    case result do
+      {:ok, {:ok, _code}} ->
+        {:noreply, socket}
+
+      {:ok, :ok} ->
+        {:noreply, put_flash(socket, :info, "GitHub's tokens removed.")}
+
+      {:ok, {:error, reason}} ->
+        {:noreply, assign(socket, :github_error, describe_github(reason))}
+
+      {:exit, _reason} ->
+        {:noreply, assign(socket, :github_error, @github_slow)}
+    end
+  end
+
+  def handle_async(:github_app, {:ok, app}, socket) do
+    error = socket.assigns.github_error
+
+    {:noreply,
+     assign(socket, github_app: app, github_error: if(error != @github_slow, do: error))}
+  end
+
+  def handle_async(:github_app, {:exit, _reason}, socket),
+    do: {:noreply, assign(socket, :github_error, @github_slow)}
+
+  @impl true
+  def handle_info({:github_app, :changed}, socket), do: {:noreply, assign_github(socket)}
 
   defp describe(:invalid_site),
     do: "That isn't a Jira Cloud site. Enter its address, like you.atlassian.net."
@@ -294,15 +356,14 @@ defmodule RetrievalNodeWeb.SettingsLive do
         </div>
       </.service>
 
-      <.service
-        id="github"
-        title="GitHub"
-        status={if @github_configured, do: {:ok, "token set"}, else: {:off, "public repositories only"}}
-      >
-        <p class="opacity-70">
-          Private repositories need GITHUB_TOKEN in the server's environment.
-        </p>
-      </.service>
+      <.github
+        app={@github_app}
+        client={@github_client}
+        env_token={@github_env_token}
+        error={@github_error}
+        busy={@busy}
+        read_only={@read_only}
+      />
 
       <section id="index" class="space-y-2 rounded-box border border-base-300 p-4 text-sm">
         <h2 class="text-base font-semibold">Index</h2>
@@ -326,25 +387,6 @@ defmodule RetrievalNodeWeb.SettingsLive do
         </.async_result>
       </section>
     </Layouts.app>
-    """
-  end
-
-  attr :id, :string, required: true
-  attr :title, :string, required: true
-  attr :status, :any, required: true, doc: "`{:ok | :off | :error, label}`"
-  slot :inner_block, required: true
-
-  defp service(assigns) do
-    ~H"""
-    <section id={@id} class="space-y-3 rounded-box border border-base-300 p-4 text-sm">
-      <h2 class="flex items-center gap-2 text-base font-semibold">
-        {@title}
-        <span id={"#{@id}-status"} class={["badge badge-sm", badge(elem(@status, 0))]}>
-          {elem(@status, 1)}
-        </span>
-      </h2>
-      {render_slot(@inner_block)}
-    </section>
     """
   end
 
@@ -479,10 +521,6 @@ defmodule RetrievalNodeWeb.SettingsLive do
 
   defp can_connect_google?({:error, reason}),
     do: reason == {:not_configured, ["GOOGLE_REFRESH_TOKEN"]}
-
-  defp badge(:ok), do: "badge-success"
-  defp badge(:off), do: "badge-ghost"
-  defp badge(:error), do: "badge-error"
 
   defp backend_label(:ok), do: "ready"
   defp backend_label(:skipped), do: "not run by this server"

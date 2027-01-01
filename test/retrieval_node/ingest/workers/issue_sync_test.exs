@@ -353,6 +353,6 @@ defmodule RetrievalNode.Ingest.Workers.IssueSyncTest do
 
     Application.put_env(:retrieval_node, :github, [])
     log = capture_log(fn -> assert {:cancel, {:not_configured, _}} = sync(source) end)
-    assert log =~ "source=app issues not synced: credentials missing, set GITHUB_TOKEN"
+    assert log =~ "source=app issues not synced: credentials missing, connect a GitHub App"
   end
 end

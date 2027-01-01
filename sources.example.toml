@@ -11,7 +11,8 @@
 # a later rename only changes the display name (the original slug is kept).
 # Format and rules: RetrievalNode.SourcesFile.
 
-# A private GitHub repo needs an https:// url and GITHUB_TOKEN in the server's
+# A private GitHub repo needs an https:// url, and a GitHub App connected on the
+# settings page or GITHUB_TOKEN in the server's
 # environment.
 [[git]]
 name = "my-repo"                                  # display name (slug at creation)
@@ -33,8 +34,8 @@ exclude = ["homeassistant/components/*", "!homeassistant/components/cloud"]
 
 # Also index the merged pull requests of a github.com repo: title, description,
 # comments and reviews, with the author and reviewers; or its issues, open and
-# closed, with labels, assignees and comments. Needs GITHUB_TOKEN, also for a public
-# repo. Turned off, the next sync removes them from the index.
+# closed, with labels, assignees and comments. Needs a GitHub App or GITHUB_TOKEN,
+# also for a public repo. Turned off, the next sync removes them from the index.
 [[git]]
 name = "app"
 url = "https://github.com/my-org/app.git"
