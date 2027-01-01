@@ -531,10 +531,14 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # A command that contacts a remote must fail instead of prompting, which would
   # hang on a terminal until the timeout, and must fail in English, which
   # explain_refusal/2 reads. github.com also gets the token (see the moduledoc).
-  # An empty GIT_ASKPASS also turns off core.askPass and SSH_ASKPASS dialogs.
+  # An empty GIT_ASKPASS also turns off core.askPass dialogs. ssh asks for itself
+  # (key passphrase, password, unknown host): send all of its prompts to a program
+  # that refuses. GIT_SSH_COMMAND could too, but would replace the operator's own.
   @remote_env [
     {~c"GIT_TERMINAL_PROMPT", ~c"0"},
     {~c"GIT_ASKPASS", ~c""},
+    {~c"SSH_ASKPASS", ~c"false"},
+    {~c"SSH_ASKPASS_REQUIRE", ~c"force"},
     {~c"LC_ALL", ~c"C"}
   ]
 

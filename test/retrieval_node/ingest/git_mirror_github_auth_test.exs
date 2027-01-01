@@ -25,7 +25,7 @@ defmodule RetrievalNode.Ingest.GitMirrorGitHubAuthTest do
     File.write!(Path.join(bin, "git"), """
     #!/bin/sh
     echo "$*" >> "#{dir}/args"
-    echo "prompt=$GIT_TERMINAL_PROMPT askpass=$GIT_ASKPASS locale=$LC_ALL" >> "#{dir}/env"
+    echo "prompt=$GIT_TERMINAL_PROMPT askpass=$GIT_ASKPASS ssh=$SSH_ASKPASS_REQUIRE,$SSH_ASKPASS locale=$LC_ALL" >> "#{dir}/env"
     if test "$1" = "-c"; then
       for host in github.com evil.example; do
         printf 'protocol=https\\nhost=%s\\n\\n' "$host" |
@@ -112,8 +112,8 @@ defmodule RetrievalNode.Ingest.GitMirrorGitHubAuthTest do
 
   test "a remote command never prompts, and answers in English, token or not", %{tmp_dir: dir} do
     Application.delete_env(:retrieval_node, :github)
-    assert {:ok, _} = GitMirror.ensure_mirror("acme/app", @github)
-    assert read(dir, "env") == "prompt=0 askpass= locale=C\n"
+    assert {:ok, _} = GitMirror.ensure_mirror("acme/app", "git@github.com:acme/app.git")
+    assert read(dir, "env") == "prompt=0 askpass= ssh=force,false locale=C\n"
   end
 
   test "a refused token is explained, without showing it", %{tmp_dir: dir} do
