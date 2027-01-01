@@ -324,7 +324,7 @@ defmodule RetrievalNode.Google.OAuth do
           form: form,
           retry: false,
           redirect: false,
-          finch: RetrievalNode.Finch,
+          finch: [name: RetrievalNode.Finch],
           request_timeout: @request_timeout
         ],
         Keyword.get_lazy(opts, :req_options, &app_req_options/0)

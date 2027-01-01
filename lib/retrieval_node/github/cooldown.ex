@@ -1,8 +1,9 @@
 defmodule RetrievalNode.GitHub.Cooldown do
   @moduledoc """
   Until when no request may be sent to GitHub, because of a rate limit. Limits count
-  per token, so they hold for every source. Lost on a restart, which costs one
-  request.
+  per user or token, so they hold for every source. The wait is kept when the
+  credential changes (the App's and `GITHUB_TOKEN` can be the same user's), and lost
+  on a restart, which costs one request.
 
   When GitHub names no time, the wait is a minute, then twice as long each time (at
   most an hour) until a request succeeds, whichever jobs sent them.

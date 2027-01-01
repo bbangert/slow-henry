@@ -23,6 +23,8 @@ defmodule RetrievalNode.Application do
         RetrievalNode.GitHub.Cooldown,
         # Owns the Drive source's cached Google access token.
         RetrievalNode.Google.OAuth,
+        # The only one that refreshes, stores and forgets the GitHub App's tokens.
+        RetrievalNode.GitHub.App,
         # Runs tree-sitter parses (see Chunking.TreeSitterImpl) isolated from
         # their callers via async_nolink + yield/shutdown.
         {Task.Supervisor, name: RetrievalNode.ChunkTaskSupervisor},

@@ -238,6 +238,7 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; the last one can come from the settings page. See [below](#connecting-a-google-account). |
 | `DRIVE_ACCESS_TOKEN` | unset | Static Drive token instead of the three above; expires after about an hour. |
 | `GITHUB_TOKEN` | unset | Token for private GitHub repositories and for pull requests and issues; see [below](#private-repositories). |
+| `GITHUB_CLIENT_ID` | unset | Client id of a GitHub App to connect on the settings page instead; see [below](#private-repositories). |
 | `POOL_SIZE`, `ECTO_IPV6` | `20`, unset | Database connection settings. |
 | `GIT_MIRROR_ROOT` | `/data/git-mirrors` | Bare git mirrors. |
 | `BUMBLEBEE_CACHE_DIR` | `/data/bumblebee` | Downloaded models. |
@@ -256,14 +257,15 @@ email and an
 without scopes (`read:jira-user` and `read:jira-work`). They are checked with
 Jira, then kept in `/data/secrets.toml` and used from the next sync on, without a
 restart, also once the variable is removed again. Variables in the environment
-win, and can't be changed there.
+win (except for GitHub, see below), and can't be changed there.
 
-Google Drive is connected there too, once its OAuth client is set: see
-[below](#connecting-a-google-account).
+Google Drive and GitHub are connected there too, once their client is set: see
+[Google](#connecting-a-google-account) and [GitHub](#github).
 
 **There is no login**, so setting it lets anyone who can reach the port replace or
 remove the credentials stored there: Jira and Drive sources then index another site
-or account, or stop syncing. Nobody can read them back. The page is plain HTTP though, so a token typed
+or account, private GitHub repositories are read with another account, or they stop
+syncing. Nobody can read them back. The page is plain HTTP though, so a token typed
 there can be seen by whoever can watch the network on the way: connect from the
 same machine, through an SSH tunnel or a TLS proxy, or use the variables. Unless
 only people you trust can reach the port, remove the variable and restart once
@@ -441,7 +443,10 @@ that can't be resolved is cancelled: run it again once the cause is fixed.
 
 #### GitHub
 
-Set `GITHUB_TOKEN` and use `https://github.com/...` URLs in `sources.toml`. A
+Use `https://github.com/...` URLs in `sources.toml`, and give the server either a
+token or a GitHub App.
+
+**A token.** Set `GITHUB_TOKEN`. A
 fine-grained personal access token needs read-only **Contents** on the
 repositories (for an organization's, choose the organization as the resource
 owner); a classic one needs the `repo` scope. Public repositories are still
@@ -454,9 +459,9 @@ for github.com. A password written in a source's URL, a `.netrc` entry or a
 configured `http.extraHeader` still wins over it.
 
 To index merged pull requests, set `pull_requests = true` on the `[[git]]` table;
-to index issues, open and closed, set `issues = true`. Either needs the token even
-for a public repository, and a fine-grained one also needs read-only **Pull
-requests** or **Issues** on a private one. Each is synced hourly, through GitHub's
+to index issues, open and closed, set `issues = true`. Either needs the token (or
+the App below) even for a public repository, and a fine-grained token, or the App,
+also needs read-only **Pull requests** or **Issues** on a private one. Each is synced hourly, through GitHub's
 GraphQL API. The first sync reads the whole history: 8 pull requests or issues at a
 time, 480 per run, then the job continues where it stopped. A rate limit makes it
 wait. Of each, the first 100 comments, 50 reviews, 20 labels and 10 assignees are
@@ -481,10 +486,34 @@ sync read the history again, back to `max_age`; what is indexed already is not
 embedded again. Letting in less removes documents; only a first read that is still
 unfinished starts over.
 
-The token is read at startup, so restart the server to change it. A repository
-it can't read fails its syncs with a warning that names the repository; the
-error is also on the `RepoSync`, `PullRequestSync` or `IssueSync` job. Fine-grained tokens can expire: note the
-date.
+`GITHUB_TOKEN` is read at startup, so restart the server to change it. A repository
+the token can't read fails its syncs with a warning that names the repository; the
+error is also on the `RepoSync`, `PullRequestSync` or `IssueSync` job. Fine-grained tokens can
+expire: note the date.
+
+**A GitHub App**, which needs no token to renew by hand:
+
+1. [Register an App](https://github.com/settings/apps/new) (or one of your
+   organization). Turn its webhook off, **enable the device flow**, and give it
+   read-only **Contents** on repositories, and **Pull requests** and **Issues** to
+   index those. No client secret or private key is needed.
+2. Install it on the repositories to index.
+3. Set `GITHUB_CLIENT_ID` to the App's client id (and `SETTINGS_WRITABLE=true`, see
+   [Settings page](#settings-page)) and start the server.
+4. On `/settings`, press **Connect** under GitHub and enter the code shown there on
+   <https://github.com/login/device>. Never enter a code that somebody
+   sent you: it would connect your account to their server.
+
+The server can then read what both the App and your account can. It wins over
+`GITHUB_TOKEN`, which is only used while the App has no valid token: they expired and
+can't be renewed, or `/data/secrets.toml` can't be read. If you revoke the App on GitHub, press **Disconnect** too: the server
+goes on with the token it has for up to 8 hours, and doesn't use `GITHUB_TOKEN`
+meanwhile. GitHub replaces the App's tokens every 8 hours and the old ones stop
+working, so don't share `/data/secrets.toml` between two servers, or restore an old
+copy of it: connect again instead. Give the container time to stop too, in case it is
+storing new ones (`stop_grace_period: 1m` in `compose.yaml`). Unused for 6 months, they expire. **Disconnect** removes them from the
+server; to also revoke them, use your
+[authorized GitHub Apps](https://github.com/settings/apps/authorizations).
 
 #### Other hosts
 

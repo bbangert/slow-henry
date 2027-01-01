@@ -66,7 +66,8 @@ if config_env() != :test do
   if token = env.("DRIVE_ACCESS_TOKEN"),
     do: config(:retrieval_node, :drive, access_token: token)
 
-  if token = env.("GITHUB_TOKEN"), do: config(:retrieval_node, :github, token: token)
+  github = present.(token: "GITHUB_TOKEN", client_id: "GITHUB_CLIENT_ID")
+  if github != [], do: config(:retrieval_node, :github, github)
 
   # Whether credentials and sources can be changed in the UI, which has no login.
   # Only `true` allows it (RetrievalNodeWeb.SettingsAccess).

@@ -375,7 +375,7 @@ defmodule RetrievalNode.Ingest.Jira do
       # Real requests share the app-wide Finch pool started in the supervision
       # tree. Listed before the req_options() merge so a test override (a
       # Req.Test plug) wins — Req.Test doesn't use Finch at all.
-      finch: RetrievalNode.Finch
+      finch: [name: RetrievalNode.Finch]
     ]
     |> Keyword.merge(req_options())
     |> Req.new()
