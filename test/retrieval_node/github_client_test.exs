@@ -59,11 +59,17 @@ defmodule RetrievalNode.GitHubClientTest do
     assert seconds in 590..601
     assert {:snooze, seconds} = answer(403, %{}, exhausted)
     assert seconds in 590..601
-    assert answer(200, limited, [{"retry-after", "30"} | exhausted]) == {:snooze, 30}
-    assert answer(403, secondary) == {:snooze, 60}
-    assert answer(429, %{}) == {:snooze, 60}
-    assert answer(429, %{}, [{"retry-after", "999999"}]) == {:snooze, 3600}
-    assert answer(429, %{}, [{"retry-after", "Fri, 01 Jan 2027"}]) == {:snooze, 60}
+    # The later of the two.
+    assert {:snooze, seconds} = answer(200, limited, [{"retry-after", "30"} | exhausted])
+    assert seconds in 590..601
+    assert answer(403, %{}, [{"retry-after", "7200"} | exhausted]) == {:snooze, 7200}
+    assert answer(403, secondary, [{"retry-after", "30"}]) == {:snooze, 30}
+
+    # No time given: the job's own growing, finite, retries.
+    assert answer(403, secondary) == {:error, :rate_limited}
+    assert answer(200, limited) == {:error, :rate_limited}
+    assert answer(429, %{}) == {:error, :rate_limited}
+    assert answer(429, %{}, [{"retry-after", "Fri, 01 Jan 2027"}]) == {:error, :rate_limited}
   end
 
   test "the last request the limit allows is an answer like any other" do
@@ -91,6 +97,11 @@ defmodule RetrievalNode.GitHubClientTest do
   test "partial data with an error is a failure" do
     body = Map.put(errors("FORBIDDEN", "No"), "data", %{"repository" => %{}})
     assert {:error, {:github_access, "No"}} = answer(200, body)
+  end
+
+  test "an answer too big to hold is not read to its end" do
+    body = %{"data" => %{"a" => String.duplicate("x", 33 * 1024 * 1024)}}
+    assert answer(200, body) == {:error, :too_costly}
   end
 
   test "no error holds the token or a whole body" do
@@ -138,6 +149,9 @@ defmodule RetrievalNode.GitHubClientTest do
           "https://evil.test/github.com/acme/app",
           "https://evil.test/@github.com/acme/app",
           "https://github.com/acme",
+          "https://evil.test?@github.com/acme/app",
+          "https://evil.test#@github.com/acme/app",
+          "https://evil.test\\@github.com/acme/app",
           "file:///srv/app.git"
         ],
         do: assert(GitHub.repo(url) == nil)

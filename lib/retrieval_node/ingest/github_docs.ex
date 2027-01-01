@@ -7,7 +7,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   check out a path under `.git`, and `RepoSync` ignores one in a repository, so no
   file can take the place of a document. `exclude` doesn't apply to them.
 
-  `pull/3` walks a GitHub listing and stages its rows; like every sync it never
+  `pull/2` walks a GitHub listing and stages its rows; like every sync it never
   touches `chunks`, which only `SourceOwner` writes.
 
   ## The cursor
@@ -16,13 +16,18 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
 
     * `watermark`: the latest update seen by the last complete pass.
     * `pass`, while one is unfinished: the cursor of the next page (`after`), the
-      update it stops at (`until`, nil for everything), the latest update it saw
-      (`newest`), and `force` when it re-chunks.
+      update it stops at (`until`, nil for everything), and the latest update it saw
+      (`newest`).
+    * `rechunk`, while everything is staged again with `force: true`: the cursor of
+      the next page (`after`). It reads the items in the order they were created, and
+      comes before the pass.
 
-  A listing is read from the latest update back to `until`, and the watermark moves
+  In a pass a listing is read from the latest update back to `until`, and the watermark moves
   only when a pass is complete. An item updated while a pass is running moves to
   the front, where the next pass finds it, so none is missed however many there
-  are or how many share a time.
+  are or how many share a time. A re-chunk can't rely on that: if the update left the
+  text as it was, the owner would skip the item. Hence the other order, in which no
+  update moves anything.
   """
 
   import Ecto.Query
@@ -41,7 +46,8 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   @type item :: %{required(:updated_at) => String.t(), optional(atom()) => term()}
   @type listing :: %{
           key: String.t(),
-          page: (String.t() | nil -> {:ok, [item()], String.t() | nil} | term()),
+          page: (:updated | :created, String.t() | nil ->
+                   {:ok, [item()], String.t() | nil} | term()),
           row: (item() -> map())
         }
 
@@ -53,26 +59,64 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   @spec virtual?(String.t() | nil) :: boolean()
   def virtual?(path), do: is_binary(path) and String.starts_with?(path, @root)
 
-  @doc """
-  Makes the next pass read everything again and stage it with `force: true`, in
-  place of an unfinished one.
-  """
-  @spec restart!(Source.t(), String.t()) :: :ok
-  def restart!(source, key) do
+  @doc "Has `pull/2` stage everything again with `force: true`, from the beginning."
+  @spec rechunk!(Source.t(), String.t()) :: :ok
+  def rechunk!(source, key) do
     cursor = SyncCursor.get(source.id, key) || %{}
-    SyncCursor.put!(source.id, %{key => Map.put(cursor, "pass", %{"force" => true})})
+    SyncCursor.put!(source.id, %{key => Map.put(cursor, "rechunk", %{"after" => nil})})
   end
 
   @doc """
-  Continues the pass over a listing, or starts one. Stages a page's rows and saves
-  the cursor in one transaction. `{:snooze, seconds}` after #{@max_pages} pages when
-  more remain, or whatever stopped `listing.page`.
+  Continues where the cursor says, a re-chunk first, then a pass. Stages a page's
+  rows and saves the cursor in one transaction. `{:snooze, seconds}` after
+  #{@max_pages} pages when more remain, or whatever stopped `listing.page`.
   """
   @spec pull(Source.t(), listing()) :: :ok | {:snooze, pos_integer()} | {:error, term()}
-  def pull(source, listing) do
-    cursor = SyncCursor.get(source.id, listing.key) || %{}
-    pull(source, listing, Map.put_new(cursor, "pass", new_pass(cursor)), 1)
+  def pull(source, listing),
+    do: pull(source, listing, SyncCursor.get(source.id, listing.key) || %{}, 1)
+
+  defp pull(_source, _listing, _cursor, page) when page > @max_pages, do: {:snooze, 1}
+
+  defp pull(source, listing, %{"rechunk" => %{"after" => at}} = cursor, page) do
+    case listing.page.(:created, at) do
+      {:ok, items, next} ->
+        cursor =
+          if next,
+            do: %{cursor | "rechunk" => %{"after" => next}},
+            else: Map.delete(cursor, "rechunk")
+
+        rows = Enum.map(items, &Map.put(listing.row.(&1), :force, true))
+        stage!(source, listing, rows, cursor)
+        pull(source, listing, cursor, page + 1)
+
+      stop ->
+        stopped(source, listing, %{cursor | "rechunk" => %{"after" => nil}}, stop)
+    end
   end
+
+  defp pull(source, listing, cursor, page) do
+    pass = cursor["pass"] || new_pass(cursor)
+
+    case listing.page.(:updated, pass["after"]) do
+      {:ok, items, next} ->
+        {new, seen} = Enum.split_while(items, &newer?(&1, pass["until"]))
+        cursor = advance(cursor, pass, items, if(seen == [], do: next))
+        stage!(source, listing, Enum.map(new, listing.row), cursor)
+        if cursor["pass"], do: pull(source, listing, cursor, page + 1), else: :ok
+
+      stop ->
+        over = Map.put(cursor, "pass", Map.drop(pass, ["after", "newest"]))
+        stopped(source, listing, over, stop)
+    end
+  end
+
+  # After a dead cursor, `start_over` is saved, or every retry would fail on it.
+  defp stopped(source, listing, start_over, {:error, :invalid_cursor} = error) do
+    SyncCursor.put!(source.id, %{listing.key => start_over})
+    error
+  end
+
+  defp stopped(_source, _listing, _start_over, stop), do: stop
 
   defp new_pass(%{"watermark" => watermark}) when is_binary(watermark) do
     {:ok, at, _offset} = DateTime.from_iso8601(watermark)
@@ -81,40 +125,15 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
 
   defp new_pass(_cursor), do: %{}
 
-  defp pull(source, listing, %{"pass" => pass} = cursor, page) do
-    case listing.page.(pass["after"]) do
-      {:ok, items, next} ->
-        {new, seen} = Enum.split_while(items, &newer?(&1, pass["until"]))
-        cursor = advance(cursor, items, if(seen == [], do: next))
-        force? = pass["force"] == true
-        stage!(source, listing, Enum.map(new, &Map.put(listing.row.(&1), :force, force?)), cursor)
-
-        cond do
-          not is_map_key(cursor, "pass") -> :ok
-          page >= @max_pages -> {:snooze, 1}
-          true -> pull(source, listing, cursor, page + 1)
-        end
-
-      # The pass starts over, or every retry would fail on the same cursor.
-      {:error, :invalid_cursor} = error ->
-        pass = Map.drop(pass, ["after", "newest"])
-        SyncCursor.put!(source.id, %{listing.key => %{cursor | "pass" => pass}})
-        error
-
-      stop ->
-        stop
-    end
-  end
-
   defp newer?(_item, nil), do: true
   # ISO 8601 in UTC, to the second: they sort as text.
   defp newer?(item, until), do: item.updated_at >= until
 
-  defp advance(%{"pass" => pass} = cursor, items, next) do
+  defp advance(cursor, pass, items, next) do
     newest = pass["newest"] || items |> List.first(%{}) |> Map.get(:updated_at)
 
     if next,
-      do: %{cursor | "pass" => Map.merge(pass, %{"after" => next, "newest" => newest})},
+      do: Map.put(cursor, "pass", Map.merge(pass, %{"after" => next, "newest" => newest})),
       else: %{"watermark" => newest || cursor["watermark"]}
   end
 

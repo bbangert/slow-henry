@@ -6,13 +6,15 @@ defmodule RetrievalNode.GitHub.Client do
   GitHub reports most failures, an exhausted rate limit included, with status 200
   and an `errors` list, so both are read here:
 
-    * `{:snooze, seconds}`: a rate limit. Wait for `retry-after`, else for the
-      reset of an exhausted primary limit, else a minute, as GitHub's docs ask.
+    * `{:snooze, seconds}`: a rate limit, and GitHub said how long to wait: by
+      `retry-after`, by the reset of an exhausted primary limit, or the later of both.
+    * `{:error, :rate_limited}`: a secondary rate limit without a time. GitHub's docs
+      ask for at least a minute, longer each time, and to give up in the end.
     * `{:error, {:not_configured, vars}}`: no token, and no request was made.
     * `{:error, {:github_access, message}}`: the token was refused, or can't see
       the repository or the field asked for.
     * `{:error, :too_costly}`: GitHub gave up on the query (it stops one after 10
-      seconds); a smaller page may pass.
+      seconds), or the answer is too big to hold; a smaller page may pass.
     * `{:error, :invalid_cursor}`: the `after` cursor is no longer accepted.
 
   Oban stores a job's error, so no term holds the token or a whole response body.
@@ -23,9 +25,10 @@ defmodule RetrievalNode.GitHub.Client do
   alias RetrievalNode.GitHub
 
   @url "https://api.github.com/graphql"
-  # The primary limit resets every hour.
-  @max_wait 3600
-  @default_wait 60
+  # No limit of GitHub's lasts longer: a bigger value would be a mistake, and the
+  # source would not sync again until then.
+  @max_wait 24 * 3600
+  @max_bytes 32 * 1024 * 1024
 
   @type failure :: {:snooze, pos_integer()} | {:error, term()}
 
@@ -38,7 +41,7 @@ defmodule RetrievalNode.GitHub.Client do
   end
 
   defp request(payload) do
-    case Req.post(req(), json: payload) do
+    case req() |> Req.post(json: payload, into: &collect/2) |> decode() do
       {:ok, %{status: 200, body: %{"errors" => [_ | _] = errors}} = resp} ->
         failed(resp, errors)
 
@@ -48,10 +51,39 @@ defmodule RetrievalNode.GitHub.Client do
       {:ok, resp} ->
         refused(resp)
 
+      {:error, :too_costly} ->
+        {:error, :too_costly}
+
       {:error, exception} ->
         {:error, {:github_request, reason(exception)}}
     end
   end
+
+  # Counts what was read, which is not compressed (Req asks for that only when it
+  # collects the body itself), and stops at the limit.
+  defp collect({:data, data}, {req, resp}) do
+    size = Req.Response.get_private(resp, :bytes, 0) + byte_size(data)
+    resp = Req.Response.put_private(resp, :bytes, size)
+
+    if size > @max_bytes,
+      do: {:halt, {req, resp}},
+      else: {:cont, {req, %{resp | body: [resp.body, data]}}}
+  end
+
+  defp decode({:ok, resp}) do
+    if Req.Response.get_private(resp, :bytes, 0) > @max_bytes do
+      {:error, :too_costly}
+    else
+      body = IO.iodata_to_binary(resp.body)
+
+      case Jason.decode(body) do
+        {:ok, json} -> {:ok, %{resp | body: json}}
+        {:error, _not_json} -> {:ok, %{resp | body: body}}
+      end
+    end
+  end
+
+  defp decode(error), do: error
 
   # Only a connection error says why. Others may quote what was sent: an invalid
   # header's message holds the token.
@@ -62,12 +94,12 @@ defmodule RetrievalNode.GitHub.Client do
     do: {:error, {:github_access, "GitHub refused GITHUB_TOKEN (expired or revoked?)"}}
 
   defp refused(%{status: status}) when status in [502, 504], do: {:error, :too_costly}
-  defp refused(%{status: 429} = resp), do: {:snooze, wait(resp)}
+  defp refused(%{status: 429} = resp), do: wait(resp)
 
   defp refused(%{status: status, body: body} = resp) do
     cond do
       status != 403 -> {:error, {:github_http, status, excerpt(body)}}
-      rate_limited?(resp, message(body)) -> {:snooze, wait(resp)}
+      rate_limited?(resp, message(body)) -> wait(resp)
       true -> {:error, {:github_access, excerpt(body)}}
     end
   end
@@ -78,7 +110,7 @@ defmodule RetrievalNode.GitHub.Client do
 
     cond do
       "RATE_LIMITED" in types or rate_limited?(resp, message) ->
-        {:snooze, wait(resp)}
+        wait(resp)
 
       Enum.any?(types, &(&1 in ["NOT_FOUND", "FORBIDDEN", "INSUFFICIENT_SCOPES"])) ->
         {:error, {:github_access, message}}
@@ -100,21 +132,14 @@ defmodule RetrievalNode.GitHub.Client do
   end
 
   defp wait(resp) do
-    reset = header(resp, "x-ratelimit-reset")
+    reset =
+      if header(resp, "x-ratelimit-remaining") == 0 && header(resp, "x-ratelimit-reset"),
+        do: header(resp, "x-ratelimit-reset") - System.os_time(:second) + 1
 
-    seconds =
-      cond do
-        seconds = header(resp, "retry-after") ->
-          seconds
-
-        header(resp, "x-ratelimit-remaining") == 0 and reset != nil ->
-          reset - System.os_time(:second) + 1
-
-        true ->
-          @default_wait
-      end
-
-    seconds |> max(1) |> min(@max_wait)
+    case Enum.reject([header(resp, "retry-after"), reset], &is_nil/1) do
+      [] -> {:error, :rate_limited}
+      waits -> {:snooze, waits |> Enum.max() |> max(1) |> min(@max_wait)}
+    end
   end
 
   defp header(resp, name) do

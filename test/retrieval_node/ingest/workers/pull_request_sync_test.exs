@@ -55,16 +55,25 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     )
   end
 
-  # A repository that lists `prs` (kept latest update first) as GitHub does, with
-  # cursors that are positions. Reports each request.
+  # A repository that lists `prs` as GitHub does, by update or by creation (their
+  # number), with cursors that are positions. Reports each request.
   defp serve(prs, page_size \\ 2) do
     parent = self()
-    prs = Enum.sort_by(prs, & &1["updatedAt"], :desc)
 
     Req.Test.stub(__MODULE__, fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       variables = Jason.decode!(body)["variables"]
       send(parent, {:request, variables})
+
+      prs =
+        case variables["order"] do
+          %{"field" => "UPDATED_AT", "direction" => "DESC"} ->
+            Enum.sort_by(prs, & &1["updatedAt"], :desc)
+
+          %{"field" => "CREATED_AT", "direction" => "ASC"} ->
+            Enum.sort_by(prs, & &1["number"])
+        end
+
       from = String.to_integer(variables["after"] || "0")
       next = from + page_size
 
@@ -205,16 +214,23 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     assert cursor(source) == before
 
     fail([%{"type" => "RATE_LIMITED", "message" => "rate limit"}])
-    assert {:snooze, 60} = sync(source)
+    assert {:error, :rate_limited} = sync(source)
     assert cursor(source) == before
 
     fail([%{"message" => "`40` does not appear to be a valid cursor."}])
     assert {:error, :invalid_cursor} = sync(source)
     assert cursor(source) == %{"pass" => %{}}
+
+    assert for(n <- 1..4, do: PullRequestSync.backoff(%Oban.Job{attempt: n})) == [
+             60,
+             120,
+             240,
+             480
+           ]
   end
 
   test "a later pass whose cursor died goes back to where it began", %{source: source} do
-    begun = %{"until" => "2026-02-01T00:00:00Z", "force" => true}
+    begun = %{"until" => "2026-02-01T00:00:00Z"}
     page = Map.merge(begun, %{"after" => "2", "newest" => "2026-02-09T00:00:00Z"})
     cursor = %{"watermark" => "2026-02-01T00:05:00Z", "pass" => page}
     SyncCursor.put!(source.id, %{"pull_requests" => cursor})
@@ -335,7 +351,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
     assert :ok = sync(source)
     assert [%{status: "raw", raw_content: text}] = staged(source)
-    assert byte_size(text) in 190_000..263_000
+    assert byte_size(text) in 190_000..(256 * 1024)
     for kept <- ["Why not.", "1 word", "The last one", "Ship it"], do: assert(text =~ kept)
   end
 
@@ -346,22 +362,36 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     assert GitHubDocs.virtual?(GitHubDocs.path("pulls", 1))
   end
 
-  # gitleaks, when it works, misses a plain password in prose: the other scan must
-  # run too. CI has no gitleaks, and would pass without it.
-  defp gitleaks_finding_nothing! do
+  # Both scans must run. This gitleaks knows one secret the regexes don't, and misses
+  # a plain password, as the real one does in prose. CI has none at all.
+  defp stub_gitleaks!(secret) do
+    path = Path.join(System.tmp_dir!(), "gitleaks-#{System.unique_integer([:positive])}")
     prev = Application.get_env(:retrieval_node, :gitleaks_cmd)
-    Application.put_env(:retrieval_node, :gitleaks_cmd, "true")
-    on_exit(fn -> Application.put_env(:retrieval_node, :gitleaks_cmd, prev) end)
+
+    on_exit(fn ->
+      Application.put_env(:retrieval_node, :gitleaks_cmd, prev)
+      File.rm(path)
+    end)
+
+    File.write!(path, """
+    #!/bin/sh
+    grep -qF '#{secret}' "$4" || exit 0
+    echo '[{"RuleID":"stub","Secret":"#{secret}"}]' > "$8"
+    exit 1
+    """)
+
+    File.chmod!(path, 0o700)
+    Application.put_env(:retrieval_node, :gitleaks_cmd, path)
   end
 
   test "nothing of a secret in a title, a description or a comment is indexed", %{source: source} do
-    gitleaks_finding_nothing!()
+    stub_gitleaks!("glx_only-gitleaks")
     key = "AKIA1234567890ABCDEF"
 
     serve([
       pr(1, "2026-02-01T00:00:00Z", %{
         "title" => "Use #{key}",
-        "body" => "the password: hunter2hunter2",
+        "body" => "the password: hunter2hunter2, and glx_only-gitleaks",
         "comments" => %{"nodes" => [%{"body" => "no, #{key}", "author" => user("bob")}]}
       })
     ])
@@ -374,6 +404,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     everything = inspect(chunks, limit: :infinity, printable_limit: :infinity)
     refute everything =~ key
     refute everything =~ "hunter2"
+    refute everything =~ "glx_only"
   end
 
   describe "the option" do
@@ -419,24 +450,100 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     end
   end
 
-  test "a re-chunk stages everything again with force, and resumes", %{source: source} do
-    serve(for n <- 1..50, do: pr(n, "2026-02-01T00:00:00Z"))
-    SyncCursor.put!(source.id, %{"pull_requests" => %{"watermark" => "2026-03-01T00:00:00Z"}})
+  test "a re-chunk stages everything again with force, whatever is updated meanwhile",
+       %{source: source} do
+    prs = for n <- 1..50, do: pr(n, "2026-02-01T00:00:00Z")
+    serve(prs)
+    watermark = %{"watermark" => "2026-03-01T00:00:00Z"}
+    SyncCursor.put!(source.id, %{"pull_requests" => watermark})
 
     {:ok, job} =
       Oban.insert(PullRequestSync.new(%{"source_id" => source.id, "rechunk" => true}))
 
     assert {:snooze, _} = PullRequestSync.perform(job)
     assert Repo.reload!(job).args == %{"source_id" => source.id}
+    assert cursor(source) == Map.put(watermark, "rechunk", %{"after" => "40"})
+
+    # An update that changes no text: the owner would skip it without force.
+    serve(List.replace_at(prs, 49, pr(50, "2026-02-28T23:59:00Z")))
     assert :ok = sync(source)
-
     rows = staged(source)
-    assert rows |> Enum.map(& &1.metadata["pr"]) |> Enum.uniq() |> length() == 50
-    assert Enum.all?(rows, & &1.force)
+    assert for(row <- rows, row.force, do: row.metadata["pr"]) == Enum.to_list(1..50)
+    assert for(row <- rows, not row.force, do: row.metadata["pr"]) == [50]
+    assert %{"watermark" => _} = cursor = cursor(source)
+    assert map_size(cursor) == 1
+  end
 
-    # Done: a plain sync again.
-    assert {:snooze, _} = sync(source)
-    refute Enum.any?(staged(source) -- rows, & &1.force)
+  test "a discussion too costly to fetch at once is fetched in parts", %{source: source} do
+    comments = for n <- 1..120, do: %{"body" => "comment #{n}.", "author" => user("bob")}
+    approve = &%{"body" => "", "state" => "APPROVED", "author" => user("rev#{&1}")}
+    reviews = for n <- 1..15, do: approve.(n)
+
+    part = fn items, size, cursor ->
+      from = String.to_integer(cursor || "0")
+      nodes = Enum.slice(items, from, size)
+
+      %{
+        "nodes" => nodes,
+        "pageInfo" => %{
+          "hasNextPage" => from + size < length(items),
+          "endCursor" => if(nodes != [], do: Integer.to_string(from + length(nodes)))
+        }
+      }
+    end
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      v = Jason.decode!(body)["variables"]
+
+      if v["comments"] > 10 do
+        Plug.Conn.send_resp(conn, 504, "")
+      else
+        node =
+          pr(1, "2026-02-01T00:00:00Z", %{
+            "comments" => part.(comments, v["comments"], v["commentsAfter"]),
+            "reviews" => part.(reviews, v["reviews"], v["reviewsAfter"])
+          })
+
+        info = %{"hasNextPage" => false, "endCursor" => "1"}
+        answer = %{"repository" => %{"items" => %{"nodes" => [node], "pageInfo" => info}}}
+        Req.Test.json(conn, %{"data" => answer})
+      end
+    end)
+
+    assert :ok = sync(source)
+    assert [%{raw_content: text, metadata: metadata}] = staged(source)
+    # As much as in one request: the first 100.
+    found = Regex.scan(~r/comment (\d+)\./, text, capture: :all_but_first)
+    assert List.flatten(found) == Enum.map(1..100, &Integer.to_string/1)
+    assert length(metadata["reviewers"]) == 15
+  end
+
+  test "a document fills its limit exactly, and never cuts the description", %{source: source} do
+    limit = 256 * 1024
+    review = &%{"body" => &1, "state" => "APPROVED", "author" => user("carol")}
+    comment = &%{"body" => &1, "author" => user("bob")}
+
+    size = fn n, body, last ->
+      discussion = %{
+        "body" => body,
+        "reviews" => %{"nodes" => [review.("ok")]},
+        "comments" => %{"nodes" => [comment.(last)]}
+      }
+
+      serve([pr(n, "2026-02-01T00:00:00Z", discussion)])
+      SyncCursor.delete!(source.id, "pull_requests")
+      assert :ok = sync(source)
+      %{raw_content: text} = source |> staged() |> List.last()
+      {byte_size(text), text =~ "## Comments"}
+    end
+
+    {base, true} = size.(1, "é", "x")
+    assert size.(1, "é", String.duplicate("x", limit - base + 1)) == {limit, true}
+    assert {_, false} = size.(1, "é", String.duplicate("x", limit - base + 2))
+
+    assert {long, false} = size.(1, String.duplicate("€", 100_000), "x")
+    assert long > 300_000
   end
 
   test "stops with a reason when it can't work", %{source: source} do

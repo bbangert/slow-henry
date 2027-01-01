@@ -32,7 +32,7 @@ defmodule RetrievalNode.GitHub do
     end
   end
 
-  @repo_url ~r{\A(?:(?:https?|ssh|git)://(?:[^/@]*@)?github\.com(?::\d+)?/|git@github\.com:)([\w.-]+)/([\w.-]+?)(?:\.git)?/?\z}i
+  @repo_url ~r{\A(?:(?:https?|ssh|git)://(?:[^/@?#\\\s]*@)?github\.com(?::\d+)?/|git@github\.com:)([\w.-]+)/([\w.-]+?)(?:\.git)?/?\z}i
 
   @doc "The `{owner, name}` of a github.com clone URL, or nil for any other."
   @spec repo(String.t()) :: {String.t(), String.t()} | nil

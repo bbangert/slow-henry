@@ -15,7 +15,8 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   `force: true`. It is moved into the cursor first, so a retry doesn't start over.
 
   A run is bounded by pages, then snoozes, and is killed after 18 minutes, before
-  Lifeline (20) would start a second one beside it. Every page is saved.
+  Lifeline (20) would start a second one beside it. Every page is saved. A failed
+  one is retried after a minute, then twice as long each time.
   """
   use Oban.Worker,
     queue: :sync,
@@ -65,6 +66,10 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   @impl Oban.Worker
   def timeout(_job), do: :timer.minutes(18)
 
+  # A minute is the least GitHub asks for after a rate limit that names no time.
+  @impl Oban.Worker
+  def backoff(%Oban.Job{attempt: attempt}), do: 60 * 2 ** (attempt - 1)
+
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"source_id" => source_id}} = job) do
     source = Repo.get!(Source, source_id)
@@ -83,7 +88,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
 
       true ->
         if job.args["rechunk"] do
-          GitHubDocs.restart!(source, @key)
+          GitHubDocs.rechunk!(source, @key)
           Rechunk.checkpoint(job, nil)
         end
 
@@ -94,7 +99,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   defp sync(source, repo) do
     listing = %{
       key: @key,
-      page: &RetrievalNode.Ingest.GitHub.merged_pull_requests(repo, &1),
+      page: &RetrievalNode.Ingest.GitHub.merged_pull_requests(repo, &1, &2),
       row: &row(source, &1)
     }
 

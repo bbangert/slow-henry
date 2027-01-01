@@ -16,11 +16,12 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   the owner applies it (a never-indexed binary file then reconciles zero
   rows — harmless).
 
-  Staging the rows and advancing the watermark happen in ONE `Repo.transaction`
-  — a plain write of this worker's own cursor keys (`SyncCursor`), not a
-  compare-and-set: this job's lifetime `unique` (`period: :infinity`, active states) makes it the sole
-  ACTIVE sync for its source, so nothing else could have changed the cursor
-  out from under a stale read while this job runs, however long it runs. After
+  Staging the rows and advancing the watermark happen in ONE `Repo.transaction`,
+  a plain write, not a compare-and-set. This job's lifetime `unique` (`period:
+  :infinity`, active states) makes it the only active `RepoSync` of its source, so
+  its own cursor keys can't change while it runs, however long it runs. Other keys
+  can: `PullRequestSync` of the same source may run beside it. That is safe because
+  each worker owns its keys, and `SyncCursor` merges only the ones being written. After
   commit, `Ingest.SourceOwner.notify/1` wakes (or starts) the owner that
   actually applies the batch. Even when `HEAD` is unchanged (`new_sha ==
   last_sha`), `notify/1` still fires — cheap, and it's what lets a previously
