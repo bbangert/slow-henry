@@ -10,7 +10,7 @@ defmodule RetrievalNode.Ingest do
   import Ecto.Query
 
   alias RetrievalNode.Graph.{Entity, EntityEdge, EntityMention}
-  alias RetrievalNode.Ingest.PendingChunks
+  alias RetrievalNode.Ingest.{PendingChunks, SourceOwner}
   alias RetrievalNode.Ingest.Workers.RepoSync
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
@@ -239,25 +239,53 @@ defmodule RetrievalNode.Ingest do
 
   # --- what a source holds -----------------------------------------------------
 
+  @type held_doc :: %{
+          doc_id: String.t(),
+          name: String.t() | nil,
+          modified_time: String.t() | nil,
+          url: String.t() | nil
+        }
+
   @doc """
   The first `limit` Drive documents, from id `from` on, that a source has
-  indexed or has staged — what a re-chunk has to export again. The newest staged row for a document
-  decides over what is indexed: its name is the current one, and a staged
-  deletion leaves the document out.
+  indexed or has staged — what a re-chunk has to export again and a full pass
+  has to check. The newest staged row for a document decides over what is
+  indexed: its name is the current one, and a staged deletion leaves the
+  document out. Whether a row at its last attempt is applied, a deletion too,
+  can't be told: its document is held, with an unknown `modified_time`.
   """
-  @spec drive_docs(binary(), String.t(), pos_integer()) ::
-          [%{doc_id: String.t(), name: String.t() | nil}]
+  @spec drive_docs(binary(), String.t(), pos_integer()) :: [held_doc()]
   def drive_docs(source_id, from, limit) do
+    source_id
+    |> held_drive_docs_query(dynamic([u], u.doc_id >= ^from))
+    |> limit(^limit)
+    |> Repo.all()
+  end
+
+  @doc "Like `drive_docs/3`, those of `doc_ids` the source holds, by id."
+  @spec drive_docs_by_id(binary(), [String.t()]) :: %{String.t() => held_doc()}
+  def drive_docs_by_id(source_id, doc_ids) do
+    source_id
+    |> held_drive_docs_query(dynamic([u], u.doc_id in ^doc_ids))
+    |> Repo.all()
+    |> Map.new(&{&1.doc_id, &1})
+  end
+
+  defp held_drive_docs_query(source_id, which) do
     indexed =
       from c in Chunk,
         where: c.source_id == ^source_id,
         select: %{
           doc_id: fragment("?->>'doc_id'", c.metadata),
           name: fragment("?->>'name'", c.metadata),
+          modified_time: fragment("?->>'modified_time'", c.metadata),
+          url: fragment("?->>'url'", c.metadata),
           status: type(^"raw", :string),
           rank: 1,
           arrival: 0
         }
+
+    last = SourceOwner.max_file_attempts()
 
     staged =
       from p in PendingChunk,
@@ -265,7 +293,15 @@ defmodule RetrievalNode.Ingest do
         select: %{
           doc_id: fragment("?->>'doc_id'", p.metadata),
           name: fragment("?->>'name'", p.metadata),
-          status: p.status,
+          modified_time:
+            fragment(
+              "CASE WHEN ? < ? THEN ?->>'modified_time' END",
+              p.attempts,
+              ^last,
+              p.metadata
+            ),
+          url: fragment("?->>'url'", p.metadata),
+          status: fragment("CASE WHEN ? < ? THEN ? ELSE 'raw' END", p.attempts, ^last, p.status),
           rank: 0,
           arrival: p.id
         }
@@ -274,18 +310,15 @@ defmodule RetrievalNode.Ingest do
     # can't hide a document.
     newest =
       from u in subquery(union(indexed, ^staged)),
-        where: u.doc_id >= ^from,
+        where: ^which,
         distinct: u.doc_id,
         # `pending_chunks.id` is arrival order.
         order_by: [asc: u.doc_id, asc: u.rank, desc: u.arrival]
 
-    from(d in subquery(newest),
+    from d in subquery(newest),
       where: d.status != "deleted",
       order_by: d.doc_id,
-      limit: ^limit,
-      select: %{doc_id: d.doc_id, name: d.name}
-    )
-    |> Repo.all()
+      select: map(d, [:doc_id, :name, :modified_time, :url])
   end
 
   @doc "Like `drive_docs/3`, the Jira issue keys a source has indexed or has staged."

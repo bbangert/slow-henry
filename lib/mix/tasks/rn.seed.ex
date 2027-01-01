@@ -1,5 +1,5 @@
 defmodule Mix.Tasks.Rn.Seed do
-  @shortdoc "Seeds the thin corpus sources (git/jira/drive) and enqueues their first sync"
+  @shortdoc "Seeds the thin corpus sources (git/jira) and enqueues their first sync"
 
   @moduledoc """
   Registers the thin-corpus ingest sources (design-mcp.md Phase 9 Task 1) so the
@@ -13,25 +13,21 @@ defmodule Mix.Tasks.Rn.Seed do
 
       mix rn.seed --git-url file:///path/to/some/repo.git --repo some-repo
 
-  ## Jira / Drive (only when credentials are present)
+  ## Jira (only when credentials are present)
 
-  `sources.toml` (see `RetrievalNode.SourcesFile`) registers these too, and is
-  the only way in a release. The app reads the same credential variables at boot
-  (`config/runtime.exs`); this task also sets the config for its own VM:
+  `sources.toml` (see `RetrievalNode.SourcesFile`) registers it too. That is the
+  only way in a release, and for Google Drive, whose scope has to be declared.
+  The app reads the same credential variables at boot (`config/runtime.exs`);
+  this task also sets the config for its own VM:
 
     * Jira: `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PROJECT_KEY`
       (all four required — the last becomes the JQL project and the source's
       `identifier`).
-    * Drive: `DRIVE_ACCESS_TOKEN` (required), `DRIVE_FOLDER_ID` (optional label
-      for the source's `identifier`/name; the Changes API syncs the whole
-      Drive regardless, so this is a display slug, not a filter).
 
   Whichever process actually *runs* the enqueued sync job (the dev server or
   the production Oban instance) needs the credential variables at its own boot.
-  Drive can instead use a refresh token there (`GOOGLE_*`, see
-  `RetrievalNode.Google.OAuth`), but this task only registers Drive when
-  `DRIVE_ACCESS_TOKEN` is set. When a var is missing, the source is left
-  unregistered and a `SKIPPED` line names exactly what to set.
+  When a var is missing, the source is left unregistered and a `SKIPPED` line
+  names exactly what to set.
 
   ## Idempotency
 
@@ -52,13 +48,12 @@ defmodule Mix.Tasks.Rn.Seed do
 
   import Ecto.Query
 
-  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, RepoSync}
+  alias RetrievalNode.Ingest.Workers.{JiraSync, RepoSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source, SyncState}
 
   @default_repo_name "slow-henry"
   @default_git_url "file:///workspaces/slow-henry/.git"
-  @default_drive_identifier "root"
 
   @switches [git_url: :string, repo: :string, status: :boolean]
 
@@ -113,7 +108,6 @@ defmodule Mix.Tasks.Rn.Seed do
   defp seed(opts) do
     seed_git(opts)
     seed_jira()
-    seed_drive()
 
     Mix.shell().info("""
 
@@ -169,38 +163,6 @@ defmodule Mix.Tasks.Rn.Seed do
 
       _ ->
         {:error, @jira_vars}
-    end
-  end
-
-  @drive_vars ~w(DRIVE_ACCESS_TOKEN)
-
-  defp seed_drive do
-    case drive_env() do
-      {:ok, %{access_token: access_token, folder_id: folder_id}} ->
-        Application.put_env(:retrieval_node, :drive, access_token: access_token)
-
-        {:ok, source} =
-          upsert_source(%{
-            source_type: :drive_folder,
-            name: "Drive: #{folder_id}",
-            identifier: folder_id
-          })
-
-        enqueue!(DriveSync, source, "Drive folder #{inspect(folder_id)}")
-
-      {:error, _missing} ->
-        skip("Drive", @drive_vars)
-    end
-  end
-
-  defp drive_env do
-    case System.get_env("DRIVE_ACCESS_TOKEN") do
-      token when is_binary(token) ->
-        folder_id = System.get_env("DRIVE_FOLDER_ID") || @default_drive_identifier
-        {:ok, %{access_token: token, folder_id: folder_id}}
-
-      _ ->
-        {:error, @drive_vars}
     end
   end
 

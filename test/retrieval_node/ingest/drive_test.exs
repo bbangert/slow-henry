@@ -1,7 +1,7 @@
 defmodule RetrievalNode.Ingest.DriveTest do
   use ExUnit.Case, async: true
 
-  alias RetrievalNode.Ingest.Drive
+  alias RetrievalNode.Ingest.{Drive, DrivePolicy}
 
   describe "strip_images/1" do
     test "replaces inlined images by their alt text, in both forms" do
@@ -57,6 +57,61 @@ defmodule RetrievalNode.Ingest.DriveTest do
                "a x\n\n"
 
       assert Drive.strip_images("a ![x](data:image/png;base64,#{image}) b") == "a x b"
+    end
+  end
+
+  test "refused?/1: the object's fault, not Drive's or the credentials'" do
+    for status <- [400, 403, 404], do: assert(Drive.refused?({:drive_http, status, ""}))
+    for status <- [401, 408, 500, 503], do: refute(Drive.refused?({:drive_http, status, ""}))
+    refute Drive.refused?(%Req.TransportError{reason: :timeout})
+    refute Drive.refused?({:drive_forbidden, "insufficientPermissions"})
+  end
+
+  describe "DrivePolicy" do
+    defp file(attrs) do
+      Map.merge(
+        %{
+          mime_type: "application/vnd.google-apps.document",
+          trashed: false,
+          owned_by_me: false,
+          shared_with_me: false,
+          drive_id: nil,
+          parents: []
+        },
+        attrs
+      )
+    end
+
+    test "the scope doesn't depend on order or on spelled-out defaults" do
+      assert DrivePolicy.scope(%{"my_drive" => true, "include" => ["b", "a"]}) ==
+               DrivePolicy.scope(%{
+                 "my_drive" => true,
+                 "shared_with_me" => false,
+                 "include" => ["a", "b"]
+               })
+
+      assert DrivePolicy.scope(%{}) == nil
+      assert DrivePolicy.scope(nil) == nil
+    end
+
+    test "looks each folder up once, ends on a loop, and passes a failure on" do
+      scope = DrivePolicy.scope(%{"my_drive" => false, "include" => ["top"]})
+      tree = %{"a" => ["b"], "b" => ["top"], "x" => ["y"], "y" => ["x"]}
+      fetch = fn id, _known -> {:ok, Map.fetch!(tree, id)} end
+
+      assert {:ok, true, known} =
+               DrivePolicy.indexable(file(%{parents: ["a"]}), scope, %{}, fetch)
+
+      assert known == %{"a" => ["b"], "b" => ["top"]}
+      raises = fn _, _ -> raise "looked up again" end
+      assert {:ok, true, _} = DrivePolicy.indexable(file(%{parents: ["a"]}), scope, known, raises)
+      assert {:ok, false, _} = DrivePolicy.indexable(file(%{parents: ["x"]}), scope, known, fetch)
+
+      # Cut short, it can go on from what it learned.
+      limited = fn id, known -> if known == %{}, do: {:ok, [id <> "x"]}, else: {:snooze, 5} end
+
+      assert {:stop, {:snooze, 5}, %{"x" => ["xx"]}} =
+               DrivePolicy.indexable(file(%{parents: ["x"]}), scope, %{}, limited)
     end
   end
 end

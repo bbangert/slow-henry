@@ -1,6 +1,6 @@
 defmodule RetrievalNode.Retrieval.Source do
   @moduledoc """
-  A configured ingestion source — a git repo, a Jira project, or a Drive folder —
+  A configured ingestion source — a git repo, a Jira project, or Google Drive —
   with its allow/deny policy and per-source config. `sync_states` points at it 1:1
   and `chunks` belong to it; deleting a source purges both.
   """

@@ -1,7 +1,7 @@
 defmodule RetrievalNode.SourcesFile do
   @moduledoc """
   `sources.toml` is the source of truth for the git repos, Jira projects and
-  Drive folders that are indexed. It is git-ignored (it names private repos);
+  Google Docs that are indexed. It is git-ignored (it names private repos);
   `sources.example.toml` is the template.
 
       [[git]]
@@ -17,34 +17,40 @@ defmodule RetrievalNode.SourcesFile do
       # reporter = true                             # also index the reporter (default false)
       # parent = true                               # also index the parent / epic (default false)
 
-      [[drive]]
-      folder = "0AbCdEf"                            # folder id (the source identity)
-      # name = "handbook"                           # default "Drive: <folder>"
+      [drive]                                       # one table: there is one Drive source
+      my_drive = true                               # Docs the account owns (default true)
+      shared_with_me = false                        # Docs shared directly with it (default false)
+      include = ["0AbC...", "1xYz..."]              # shared drives and folders, by id
       # active = false
 
   Credentials are not in the file: see `Ingest.Jira` and `Ingest.Drive`. An
   entry without them is still registered; its syncs are cancelled with a
   warning naming the missing variables.
 
-  **A Drive folder id does not restrict what is synced**: it is only the
-  source's identity, and each `[[drive]]` source indexes every Google Doc its
-  credentials see change. So declare one.
+  `[drive]` is the scope of the single Drive source (`Ingest.DrivePolicy`), kept
+  in its `config`. Changing it queues a sync (or leaves it to the next one, when
+  one is running), which indexes what came into scope and drops what left it.
+  Drive used to be one source per folder id, none of which restricted anything:
+  when there is no `drive:me` source yet, one of those is **converted** into it,
+  keeping its chunks, and any other is deactivated like a source that is not in
+  the file.
 
   A git `name` becomes the mirror directory and the `repo` slug on chunks (and in
   MCP `list_repos`) when the source is created. Renaming a source later only
   changes its display name: the original slug is pinned in
   `config["mirror_slug"]`. A new entry may not reuse any existing git source's
   slug (a changed url is a new source, so it needs a new name). The only parts
-  of `config` managed from the file are a git source's options (`exclude`) and a
-  Jira project's optional fields (`Ingest.Jira.optional_fields/0`).
+  of `config` managed from the file are a git source's options (`exclude`), a
+  Jira project's optional fields (`Ingest.Jira.optional_fields/0`) and the Drive
+  scope.
 
   `apply/1` aligns the `sources` table with the file:
 
     * an entry with no matching source is **added** and gets its first sync;
-    * a known one whose name, `active` flag, git options or optional Jira fields
-      differ is **updated**; re-activation, or a change of options or fields,
-      triggers a sync (which finds out what changed by itself, so one that was
-      already running loses nothing: the next one does);
+    * a known one whose name, `active` flag, git options, optional Jira fields or
+      Drive scope differ is **updated**; re-activation, or a change of options,
+      fields or scope, triggers a sync (which finds out what changed by itself,
+      so one that was already running loses nothing: the next one does);
     * a source of a **managed type** that is in the database but no longer in
       the file is **deactivated** — never deleted, so its chunks stay
       searchable and putting it back resumes from its cursor.
@@ -52,7 +58,7 @@ defmodule RetrievalNode.SourcesFile do
   Git is always managed. Jira and Drive are each managed only while the file
   has at least one table of that type, so a file that never mentions them
   leaves sources registered by `mix rn.seed` alone. It follows that removing
-  the last `[[jira]]` or `[[drive]]` table deactivates nothing: keep the table
+  the last `[[jira]]` table or `[drive]` deactivates nothing: keep the table
   with `active = false` instead.
   """
 
@@ -75,16 +81,18 @@ defmodule RetrievalNode.SourcesFile do
   @url_schemes ~w(https:// http:// ssh:// git:// file://)
   # Also keeps the key safe to interpolate into JQL.
   @project_format ~r/\A[A-Z][A-Z0-9_]*\z/
-  @folder_format ~r/\A[A-Za-z0-9_-]+\z/
+  @drive_id_format ~r/\A[A-Za-z0-9_-]+\z/
+  @drive_identifier "drive:me"
   # Section => what its identifier is called, for error messages.
-  @sections [{"git", "url"}, {"jira", "project"}, {"drive", "folder"}]
+  @sections [{"git", "url"}, {"jira", "project"}]
 
-  @typedoc "A source as the file wants it. Only a git entry has `options`, a Jira one `fields`."
+  @typedoc "A source as the file wants it: git has `options`, Jira `fields`, Drive a `config`."
   @type entry :: %{
           required(:source_type) => :git_repo | :jira_project | :drive_folder,
           required(:identifier) => String.t(),
           required(:name) => String.t(),
           required(:active) => boolean(),
+          optional(:config) => map(),
           optional(:options) => map(),
           optional(:fields) => [String.t()]
         }
@@ -110,8 +118,9 @@ defmodule RetrievalNode.SourcesFile do
   @spec parse(map()) :: {:ok, [entry()]} | {:error, String.t()}
   def parse(doc) do
     with :ok <- known_sections(doc),
-         {:ok, sections} <- map_while(@sections, &section(doc, &1)) do
-      {:ok, Enum.concat(sections)}
+         {:ok, sections} <- map_while(@sections, &section(doc, &1)),
+         {:ok, drive} <- drive(doc) do
+      {:ok, Enum.concat(sections) ++ drive}
     end
   end
 
@@ -123,14 +132,15 @@ defmodule RetrievalNode.SourcesFile do
   def plan(entries) do
     managed = Enum.uniq(@always_managed ++ Enum.map(entries, & &1.source_type))
     existing = Repo.all(from s in Source, where: s.source_type in ^managed)
-    by_key = Map.new(existing, &{{&1.source_type, &1.identifier}, &1})
+    by_key = existing |> Map.new(&{{&1.source_type, &1.identifier}, &1}) |> adopt_drive()
     wanted = MapSet.new(entries, &{&1.source_type, &1.identifier})
 
     planned = Enum.map(entries, &plan_entry(&1, by_key))
+    kept = for {:update, s, _entry} <- planned, do: s.id
 
     retired =
       for s <- existing,
-          s.active,
+          s.active and s.id not in kept,
           not MapSet.member?(wanted, {s.source_type, s.identifier}),
           do: {:deactivate, s}
 
@@ -146,10 +156,32 @@ defmodule RetrievalNode.SourcesFile do
     end
   end
 
-  defp same?(s, e), do: s.name == e.name and s.active == e.active and not config_changed?(s, e)
+  # Without a `drive:me` source, a per-folder one from before `[drive]` stands in
+  # for it: an active one before an inactive one, either before one that is
+  # denied, then the oldest.
+  defp adopt_drive(by_key) do
+    legacy = for {{:drive_folder, _id}, s} <- by_key, do: s
+
+    if legacy == [] or is_map_key(by_key, {:drive_folder, @drive_identifier}) do
+      by_key
+    else
+      adopted =
+        legacy
+        |> Enum.sort_by(& &1.inserted_at, DateTime)
+        |> Enum.min_by(&{&1.policy != :allow, not &1.active})
+
+      Map.put(by_key, {:drive_folder, @drive_identifier}, adopted)
+    end
+  end
+
+  defp same?(s, e) do
+    s.identifier == e.identifier and s.name == e.name and s.active == e.active and
+      not config_changed?(s, e)
+  end
 
   defp config_changed?(s, %{fields: fields}), do: Jira.enabled_fields(s.config) != fields
   defp config_changed?(s, %{options: options}), do: git_options(s) != options
+  defp config_changed?(s, %{config: scope}), do: s.config != scope
   defp config_changed?(_source, _entry), do: false
 
   defp git_options(source), do: Map.take(source.config || %{}, @git_options)
@@ -216,8 +248,10 @@ defmodule RetrievalNode.SourcesFile do
         slug -> Map.put(config, "mirror_slug", slug)
       end
 
+    # The identifier only differs when a Drive source is converted.
     s
     |> Source.update_changeset(%{name: e.name, active: e.active, config: config})
+    |> Ecto.Changeset.put_change(:identifier, e.identifier)
     |> Repo.update()
   end
 
@@ -226,7 +260,9 @@ defmodule RetrievalNode.SourcesFile do
 
   defp write({:unchanged, s}), do: {:ok, s}
 
-  # Sets the config keys the file owns.
+  # Sets the config keys the file owns, which for Drive are all of them.
+  defp put_config(_config, %{config: scope}), do: scope
+
   defp put_config(config, %{fields: fields}) do
     config |> Map.drop(Jira.optional_fields()) |> Map.merge(Map.from_keys(fields, true))
   end
@@ -259,6 +295,8 @@ defmodule RetrievalNode.SourcesFile do
   def describe_change({:update, s, e} = change) do
     diffs =
       [
+        s.identifier != e.identifier &&
+          "converted from #{s.identifier}, keeping the chunks of Docs in scope",
         s.name != e.name && rename(s, e),
         s.active != e.active && "active #{s.active} -> #{e.active}",
         config_changed?(s, e) && config_diff(s, e),
@@ -269,10 +307,17 @@ defmodule RetrievalNode.SourcesFile do
     "~ #{e.name}: #{Enum.join(diffs, ", ")}"
   end
 
+  def describe_change({:deactivate, %{source_type: :drive_folder} = s}) do
+    "- #{s.name} (#{s.identifier}): replaced by [drive], deactivated. Its chunks are kept and " <>
+      "stay searchable next to the same Docs indexed by [drive]"
+  end
+
   def describe_change({:deactivate, s}),
     do: "- #{s.name}: not in file, deactivated (chunks kept)"
 
   def describe_change({:unchanged, s}), do: "= #{s.name}"
+
+  defp config_diff(_source, %{config: _scope}), do: "new scope"
 
   defp config_diff(s, %{fields: fields}),
     do: "fields #{inspect(Jira.enabled_fields(s.config))} -> #{inspect(fields)}"
@@ -337,7 +382,7 @@ defmodule RetrievalNode.SourcesFile do
   end
 
   defp known_sections(doc) do
-    case Map.keys(doc) -- Enum.map(@sections, &elem(&1, 0)) do
+    case Map.keys(doc) -- ["drive" | Enum.map(@sections, &elem(&1, 0))] do
       [] -> :ok
       unknown -> {:error, "unknown section(s) #{Enum.join(unknown, ", ")}"}
     end
@@ -424,22 +469,67 @@ defmodule RetrievalNode.SourcesFile do
 
   defp entry("jira", _), do: {:error, "`project` is a required string"}
 
-  defp entry("drive", %{"folder" => folder} = item) when is_binary(folder) do
-    name = Map.get(item, "name", "Drive: #{folder}")
+  defp drive(doc) do
+    case Map.get(doc, "drive") do
+      nil ->
+        {:ok, []}
 
-    cond do
-      not Regex.match?(@folder_format, folder) ->
-        {:error, "invalid folder id #{inspect(folder)}"}
+      %{} = table ->
+        case drive_entry(table) do
+          {:ok, entry} -> {:ok, [entry]}
+          {:error, msg} -> {:error, "[drive]: #{msg}"}
+        end
 
-      not is_binary(name) or String.trim(name) == "" ->
-        {:error, "`name` must be a non-empty string"}
-
-      true ->
-        build(item, ~w(folder name), :drive_folder, folder, name)
+      # `[[drive]]` with a `folder`, the format before this one.
+      _ ->
+        {:error,
+         "`drive` must be one table ([drive], with my_drive, shared_with_me and include), " <>
+           "not [[drive]] per folder: see \"Coming from [[drive]]\" in deploy/README.md"}
     end
   end
 
-  defp entry("drive", _), do: {:error, "`folder` is a required string"}
+  defp drive_entry(table) do
+    my_drive = Map.get(table, "my_drive", true)
+    shared = Map.get(table, "shared_with_me", false)
+    include = Map.get(table, "include", [])
+
+    keys = ~w(my_drive shared_with_me include)
+
+    with {:ok, entry} <- build(table, keys, :drive_folder, @drive_identifier, "Google Drive"),
+         :ok <- drive_flags(my_drive, shared),
+         :ok <- drive_include(include) do
+      if my_drive or shared or include != [] do
+        config = %{
+          "my_drive" => my_drive,
+          "shared_with_me" => shared,
+          "include" => Enum.sort(include)
+        }
+
+        {:ok, Map.put(entry, :config, config)}
+      else
+        {:error, "nothing to index: my_drive and shared_with_me are off, and include is empty"}
+      end
+    end
+  end
+
+  defp drive_flags(my_drive, shared) do
+    if is_boolean(my_drive) and is_boolean(shared),
+      do: :ok,
+      else: {:error, "`my_drive` and `shared_with_me` must be true or false"}
+  end
+
+  defp drive_include(include) when is_list(include) do
+    case Enum.reject(include, &drive_id?/1) do
+      [] -> if Enum.uniq(include) == include, do: :ok, else: {:error, "duplicate id in `include`"}
+      [id | _] -> {:error, "invalid id #{inspect(id)} in `include` (the last part of its URL)"}
+    end
+  end
+
+  defp drive_include(_), do: {:error, "`include` must be a list of shared drive or folder ids"}
+
+  # "root" is an alias for the account's own drive, which no file is ever below:
+  # that is `my_drive`.
+  defp drive_id?(id), do: is_binary(id) and id != "root" and Regex.match?(@drive_id_format, id)
 
   # The checks every table shares: no unknown keys, a boolean `active`.
   defp build(item, keys, source_type, identifier, name) do
