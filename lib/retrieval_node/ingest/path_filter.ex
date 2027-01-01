@@ -6,8 +6,9 @@ defmodule RetrievalNode.Ingest.PathFilter do
       exclude = ["homeassistant/components/*", "!homeassistant/components/cloud"]
 
     * patterns are anchored at the repo root (a leading `/` is optional);
-    * `*` matches within one path segment, `?` one character, `**` across
-      segments (`**/fixtures` also matches `fixtures` at the root);
+    * `*` matches within one path segment and `?` one character of it;
+    * `**` as a whole segment matches any number of them (`**/fixtures` also
+      matches `fixtures` at the root); elsewhere it is a plain `*`, as in git;
     * everything else is literal, `[` and `]` included;
     * a pattern that matches a directory covers everything below it;
     * `!pattern` re-includes what an earlier pattern excluded — unlike git,
@@ -59,17 +60,22 @@ defmodule RetrievalNode.Ingest.PathFilter do
   # patterns the operator wrote.
   # sobelow_skip ["DOS.Regex"]
   defp to_regex(glob) do
-    body =
-      ~r{\*\*/|\*+|\?|[^*?]+}
-      |> Regex.scan(String.trim(glob, "/"))
-      |> Enum.map_join(fn
-        ["**/"] -> "(?:.*/)?"
-        ["*"] -> "[^/]*"
-        ["?"] -> "[^/]"
-        ["*" <> _] -> ".*"
-        [literal] -> Regex.escape(literal)
-      end)
-
+    body = glob |> String.trim("/") |> String.split("/") |> segments()
     Regex.compile!("\\A" <> body <> "(?:/.*)?\\z", "su")
+  end
+
+  defp segments(["**"]), do: ".+"
+  defp segments(["**" | rest]), do: "(?:[^/]+/)*" <> segments(rest)
+  defp segments([segment]), do: segment(segment)
+  defp segments([segment | rest]), do: segment(segment) <> "/" <> segments(rest)
+
+  defp segment(segment) do
+    ~r{\*+|\?|[^*?]+}
+    |> Regex.scan(segment)
+    |> Enum.map_join(fn
+      ["*" <> _] -> "[^/]*"
+      ["?"] -> "[^/]"
+      [literal] -> Regex.escape(literal)
+    end)
   end
 end

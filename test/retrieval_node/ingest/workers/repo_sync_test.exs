@@ -164,8 +164,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
       exclude!(ctx.source, [])
       commit_tree(ctx.src, [{"app/parts/hue/light.py", "light = 2\n"}])
 
-      # Staged for both reasons; the owner keeps the newest row per file.
-      assert ctx.source |> sync_staged() |> Enum.uniq() == [{"raw", "app/parts/hue/light.py"}]
+      assert sync_staged(ctx.source) == [{"raw", "app/parts/hue/light.py"}]
     end
 
     test "a full sync stages no excluded path and reconciles those still indexed", ctx do

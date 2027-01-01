@@ -25,6 +25,12 @@ defmodule RetrievalNode.Ingest.PathFilterTest do
           {"**/fixtures", ["fixtures/a", "test/a/fixtures/b"], ["my_fixtures/a", "fixtures2"]},
           {"docs/**/img", ["docs/img", "docs/a/b/img/c.png"], ["docs/image", "img"]},
           {"docs/**", ["docs/a", "docs/a/b"], ["docs2/a", "docs"]},
+          {"**", ["a", "a/b"], []},
+          {"**/**/x", ["x", "a/x", "a/b/x"], ["ax"]},
+          # Only a whole `**` segment crosses directories.
+          {"docs**/a.md", ["docs/a.md", "docs2/a.md"], ["docsa.md", "docs/b/a.md"]},
+          {"docs/**.md", ["docs/a.md"], ["docs/b/a.md", "docs/a.txt"]},
+          {"a**b", ["ab", "axb"], ["a/b"]},
           {"/vendor/", ["vendor/a", "vendor"], ["vendors/a", "lib/vendor/a"]},
           # Anything else is literal.
           {"a+b(c)/[x].", ["a+b(c)/[x]./f"], ["aab(c)/[x]./f", "a+b(c)/x./f"]}

@@ -193,8 +193,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   defp sync_changes(source, slug, {last_sha, new_sha}, excludes, {sync_state, cursor}, full?) do
     with {:ok, changed} <- GitMirror.changed_entries(slug, last_sha, new_sha),
          {:ok, moved} <- refiltered_entries(slug, last_sha, new_sha, excludes),
-         # A path in both is staged twice; the owner keeps one row per file.
-         entries = drop_excluded(changed, elem(excludes, 1)) ++ moved,
+         entries = changed |> drop_excluded(elem(excludes, 1)) |> add_moved(moved),
          {:ok, rows} <- diff_rows(source, slug, entries, new_sha, full?) do
       stage_and_advance(
         source,
@@ -214,6 +213,12 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
     Enum.reject(entries, fn {status, path} ->
       status != :deleted and PathFilter.excluded?(filter, path)
     end)
+  end
+
+  # A re-included file may have changed too: read and stage it once.
+  defp add_moved(entries, moved) do
+    present = for {status, path} <- entries, status != :deleted, into: MapSet.new(), do: path
+    entries ++ Enum.reject(moved, fn {_status, path} -> MapSet.member?(present, path) end)
   end
 
   # The paths at HEAD that a change of `exclude` moved in or out of the index.
