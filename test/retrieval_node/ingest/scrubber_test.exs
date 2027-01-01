@@ -23,6 +23,52 @@ defmodule RetrievalNode.Ingest.ScrubberTest do
     end
   end
 
+  test "no form of link or code fence hides a value from the scanner" do
+    link_ends =
+      ["(https://x.dev)", "(https://x.dev/a_(b))", "(https://x.dev/a_(b_(c)))", "()"] ++
+        ["(https://x.dev/a\\)b)", "(<https://x.dev/a b>)", "(https://x.dev 'a title')"] ++
+        ["(https://x.dev \"see :) here\")", "(https://x.dev (a title))", "[ref]", "[]", ""]
+
+    links =
+      for e <- link_ends,
+          text <- ["[password]#{e}: V", "[password:]#{e} V", "password: [V]#{e}"],
+          do: text
+
+    infos = ["", "sh", "c#", "text/plain", "objective-c++", "js title=\"a b.js\"", "{.python .x}"]
+
+    fences =
+      for info <- infos,
+          mark <- ["```", "````", "~~~"],
+          prefix <- ["", "  ", "> ", "- ", "1. "] do
+        "password:\n\n#{prefix}#{mark}#{info}\n#{prefix}V\n#{prefix}#{mark}"
+      end
+
+    for text <- links ++ fences do
+      text = String.replace(text, "V", "hunter2hunter2")
+      assert {:ok, %{redacted_content: redacted}} = Scrubber.scrub(text, :drive_folder)
+      refute redacted =~ "hunter2", text
+    end
+  end
+
+  # PCRE reports "no match" for the rest of the text when a match backtracks too far.
+  test "long runs of markup after a key don't stop the scan" do
+    for run <- [
+          "\n```\n",
+          "\n~~~\n",
+          "\n```a b\n",
+          "](a)",
+          "][b]",
+          "]",
+          "\n- ",
+          "\n1. ",
+          "[ ] ",
+          "`"
+        ] do
+      text = "token:" <> String.duplicate(run, 1_000) <> " x. password: hunter2hunter2"
+      assert Enum.any?(Scrubber.regex_scan(text), &(&1.match =~ "hunter2hunter2")), run
+    end
+  end
+
   describe "regex_scan/1" do
     test "detects a planted AWS access key with byte offset + length" do
       content = "key = #{@aws_key}\n"
