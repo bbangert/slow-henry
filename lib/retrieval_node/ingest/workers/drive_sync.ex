@@ -44,7 +44,11 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   to an hour later unless Drive refused it for good (`Drive.refused?/1`).
 
   A source without a scope, from before `[drive]` in `sources.toml`, is not
-  synced: its chunks stay as they are until the file takes it over.
+  synced: its chunks stay as they are until the file takes it over. Nor is one
+  whose label filters can't be resolved (`Drive.label_filters/1`), which every run
+  does first: nothing is exported or dropped by a filter that isn't understood. The
+  scope holds them resolved, so one that comes to mean something else is a new
+  scope. A label put on a Doc may not show in the feed: the full pass sees it.
 
   ## Re-chunking
 
@@ -53,7 +57,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   syncs as usual, so it can replace a waiting plain sync without losing it. A
   document that fails to export there keeps its old chunks and is logged; a
   batch in which nothing could be exported is not moved past, and fails the job
-  (or snoozes it) to be retried.
+  (or snoozes it) to be retried. With label filters, each document is looked up
+  first, and dropped instead of exported if it no longer passes.
   """
   use Oban.Worker,
     queue: :sync,
@@ -86,7 +91,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   @held_batch 50
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"source_id" => source_id} = args} = job) do
+  def perform(%Oban.Job{args: %{"source_id" => source_id}} = job) do
     source = Repo.get!(Source, source_id)
     scope = DrivePolicy.scope(source.config)
     deadline = System.monotonic_time(:millisecond) + run_ms()
@@ -104,18 +109,36 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
         {:cancel, :no_scope}
 
-      args["rechunk"] ->
-        rechunk_and_sync(source, scope, job, deadline)
-
       true ->
-        sync(source, scope, job, deadline)
+        judge_and_sync(source, scope, job, deadline)
     end
   end
+
+  # Nothing is exported, for a re-chunk either, before the filters are resolved.
+  defp judge_and_sync(source, scope, job, deadline) do
+    case resolve_labels(scope) do
+      {:ok, scope} ->
+        if job.args["rechunk"],
+          do: rechunk_and_sync(source, scope, job, deadline),
+          else: sync(source, scope, job, deadline)
+
+      stop ->
+        SourceOwner.notify(source.id)
+        stopped(stop, source)
+    end
+  end
+
+  defp resolve_labels(%{"labels" => filters} = scope) do
+    with {:ok, resolved} <- Drive.label_filters(filters),
+         do: {:ok, %{scope | "labels" => resolved}}
+  end
+
+  defp resolve_labels(scope), do: {:ok, scope}
 
   defp run_ms, do: Application.get_env(:retrieval_node, :drive, [])[:run_ms] || @run_ms
 
   defp rechunk_and_sync(source, scope, job, deadline) do
-    {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""), deadline)
+    {outcome, from} = restage(source, scope, Map.get(job.args, "rechunk_from", ""), deadline)
     job = Rechunk.checkpoint(job, from)
 
     cond do
@@ -127,9 +150,9 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   # Stages one batch of the documents from `from` on. Returns the outcome and
   # the first document a later run still has to export, nil when none is left.
-  defp restage(source, from, deadline) do
+  defp restage(source, scope, from, deadline) do
     docs = Ingest.drive_docs(source.id, from, @held_batch + 1)
-    {exports, snooze} = export_all(source, Enum.take(docs, @held_batch), deadline)
+    {exports, snooze} = export_all(source, scope, Enum.take(docs, @held_batch), deadline)
     rows = for {:ok, row} <- exports, do: row
 
     {:ok, _ids} = PendingChunks.insert_raw_all(rows)
@@ -177,10 +200,10 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   # Exports in order up to the first rate limit or the deadline, or twice the
   # time while nothing came through, so that a few slow documents don't pass for
   # an outage: {results, nil | snooze}.
-  defp export_all(source, docs, deadline) do
+  defp export_all(source, scope, docs, deadline) do
     {results, snooze} =
       Enum.reduce_while(docs, {[], nil}, fn doc, {results, nil} ->
-        case export(source, doc) do
+        case export_held(source, scope, doc) do
           {:snooze, _} = snooze -> {:halt, {results, snooze}}
           {:error, reason} -> next({[{:error, {doc.doc_id, reason}} | results], nil}, deadline)
           result -> next({[result | results], nil}, deadline)
@@ -188,6 +211,25 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       end)
 
     {Enum.reverse(results), snooze}
+  end
+
+  # Whether a held document is in scope is left to the sync that follows, but its
+  # labels may have been changed to keep this very text out of the index.
+  defp export_held(source, scope, doc) do
+    with {:ok, allowed?} <- labels_pass(scope, doc) do
+      if allowed?, do: export(source, doc), else: {:ok, deletion_row(source, doc.doc_id)}
+    end
+  end
+
+  defp labels_pass(scope, doc) do
+    case DrivePolicy.label_ids(scope) do
+      [] ->
+        {:ok, true}
+
+      ids ->
+        with {:ok, file} <- Drive.get_file(doc.doc_id, ids),
+             do: {:ok, DrivePolicy.labels_pass?(file, scope)}
+    end
   end
 
   defp next({results, nil} = acc, deadline) do
@@ -223,12 +265,22 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   defp finish(:ok, _run), do: :ok
 
-  defp finish({:error, {:not_configured, vars}}, run), do: not_configured(run.source, vars)
+  defp finish({:error, {:not_configured, _vars}} = error, run), do: stopped(error, run.source)
 
   defp finish(outcome, run) do
     save_position(run)
     if outcome == :more, do: {:snooze, 1}, else: outcome
   end
+
+  defp stopped({:error, {:not_configured, vars}}, source), do: not_configured(source, vars)
+
+  # Like missing credentials: it takes someone to fix it, then the next tick does.
+  defp stopped({:error, {:label_filters, problem} = reason}, source) do
+    Logger.warning("source=#{source.name} not synced: include_labels: #{problem}")
+    {:cancel, reason}
+  end
+
+  defp stopped(outcome, _source), do: outcome
 
   defp save_position(%{job: job} = run) do
     position = %{"pass" => run.pass, "tried" => run.tried, "parents" => run.walked}
@@ -318,7 +370,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   end
 
   defp list(%{pass: %{"todo" => [listing | _rest], "page" => token}} = run) do
-    case Drive.list(listing, token) do
+    case Drive.list(listing, token, DrivePolicy.label_ids(run.scope)) do
       {:ok, page} ->
         files = for file <- page.files, do: {file.doc_id, file}
         run |> ingest([listing, token], files) |> then_step(&listed(&1, page))
@@ -373,7 +425,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     do: {:ok, run}
 
   defp check(run, %{doc_id: id} = held) do
-    case Drive.get_file(id) do
+    case Drive.get_file(id, DrivePolicy.label_ids(run.scope)) do
       {:ok, file} -> ingest_file(run, id, file, held)
       {:error, {:drive_http, 404, _body}} -> ingest_file(run, id, nil, held)
       stop -> pass_over(stop, run, id)
@@ -383,7 +435,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   # The next page's token is as good a cursor as the one for future changes, so
   # every page is moved past as soon as it is dealt with.
   defp changes(%{state: %{cursor: %{"start_page_token" => token}}} = run) do
-    case Drive.changes(token) do
+    case Drive.changes(token, DrivePolicy.label_ids(run.scope)) do
       {:ok, %{files: files, next: next, last?: last?}} ->
         run |> ingest(token, files) |> then_step(&page_done(&1, next, last?))
 

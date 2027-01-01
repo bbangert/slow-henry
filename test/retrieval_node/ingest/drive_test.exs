@@ -76,7 +76,8 @@ defmodule RetrievalNode.Ingest.DriveTest do
           owned_by_me: false,
           shared_with_me: false,
           drive_id: nil,
-          parents: []
+          parents: [],
+          labels: nil
         },
         attrs
       )
@@ -92,6 +93,20 @@ defmodule RetrievalNode.Ingest.DriveTest do
 
       assert DrivePolicy.scope(%{}) == nil
       assert DrivePolicy.scope(nil) == nil
+    end
+
+    test "label filters not resolved to ids are never taken for no label" do
+      filter = %{"label" => "Classification", "values" => ["Public"], "unlabeled" => true}
+      scope = DrivePolicy.scope(%{"my_drive" => true, "include_labels" => [filter]})
+      file = file(%{owned_by_me: true, labels: %{}})
+
+      assert_raise FunctionClauseError, fn ->
+        DrivePolicy.indexable(file, scope, %{}, fn _, _ -> {:ok, []} end)
+      end
+
+      plain = DrivePolicy.scope(%{"my_drive" => true})
+      assert plain == DrivePolicy.scope(%{"my_drive" => true, "include_labels" => []})
+      refute is_map_key(plain, "labels")
     end
 
     test "looks each folder up once, ends on a loop, and passes a failure on" do

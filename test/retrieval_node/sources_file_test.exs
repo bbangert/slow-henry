@@ -449,6 +449,26 @@ defmodule RetrievalNode.SourcesFileTest do
       assert ["= Google Drive", "- Drive: root" <> _] = apply_drive!(%{})
     end
 
+    test "label filters are kept in the config, and a change is a new scope" do
+      apply_drive!(%{})
+      a = %{"label" => "A", "values" => ["y", "x"]}
+      b = %{"label" => " B", "unlabeled" => true}
+
+      assert ["~ Google Drive: new scope, sync"] = apply_drive!(%{"include_labels" => [b, a]})
+      assert [%{config: %{"include_labels" => filters}}] = drive_sources()
+
+      assert filters == [
+               %{"label" => "A", "values" => ["x", "y"], "unlabeled" => false},
+               %{"label" => "B", "values" => [], "unlabeled" => true}
+             ]
+
+      assert ["= Google Drive"] = apply_drive!(%{"include_labels" => [a, b]})
+      assert ["~ Google Drive: new scope, sync"] = apply_drive!(%{"include_labels" => []})
+      assert ["= Google Drive"] = apply_drive!(%{})
+    end
+
+    defp labels(attrs), do: %{"include_labels" => [Map.merge(%{"label" => "A"}, attrs)]}
+
     test "rejects what it can't make sense of" do
       for {table, message} <- [
             {%{"folder" => "x"}, "unknown key(s) folder"},
@@ -460,7 +480,22 @@ defmodule RetrievalNode.SourcesFileTest do
             {%{"include" => ["root"]}, "invalid id"},
             {%{"include" => [1]}, "invalid id"},
             {%{"include" => ["a", "a"]}, "duplicate id"},
-            {%{"my_drive" => false}, "nothing to index"}
+            {%{"my_drive" => false}, "nothing to index"},
+            {%{"include_labels" => "x"}, "`include_labels` must be an array of tables"},
+            {%{"include_labels" => ["x"]}, "`label` is a required string"},
+            {%{"include_labels" => [%{"values" => ["a"]}]}, "`label` is a required string"},
+            {labels(%{"label" => " "}), "`label` is empty"},
+            {labels(%{"value" => ["a"]}), "unknown key(s) value"},
+            {labels(%{"values" => "a"}), "`values` must be a list"},
+            {labels(%{"values" => [""]}), "`values` must be a list"},
+            {labels(%{"values" => ["a"], "unlabeled" => "no"}), "`unlabeled` must be true or"},
+            {labels(%{}), "no Doc can pass"},
+            {%{
+               "include_labels" => [
+                 %{"label" => "A", "unlabeled" => true},
+                 %{"label" => "a ", "values" => ["x"]}
+               ]
+             }, "two `include_labels` for"}
           ] do
         assert {:error, "[drive]: " <> error} = SourcesFile.parse(%{"drive" => table})
         assert error =~ message
@@ -480,10 +515,10 @@ defmodule RetrievalNode.SourcesFileTest do
         |> File.read!()
         |> String.split("# [drive]")
         |> List.last()
-        |> String.replace(~r/^# (?=\w+ = )/m, "")
+        |> String.replace(~r/^# (?=\w+ = |\[\[)/m, "")
 
       assert {:ok, %{"drive" => table}} = Toml.decode("[drive]" <> toml)
-      assert map_size(table) == 3
+      assert map_size(table) == 4
       assert {:ok, [_]} = SourcesFile.parse(%{"drive" => table})
     end
   end
