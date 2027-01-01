@@ -1,7 +1,7 @@
 defmodule RetrievalNode.Ingest.GitHubDocs do
   @moduledoc """
   Documents of a git source that are not files of its repository: what GitHub
-  holds beside the code (pull requests and issues, `Ingest.GitHubSync`).
+  holds beside the code (pull requests, issues and releases, `Ingest.GitHubSync`).
 
   Each has a **virtual path**, `.git/<kind>/<id>` (`.git/pulls/12`). Git doesn't
   check out a path under `.git`, and `RepoSync` ignores one in a repository, so no
@@ -21,6 +21,9 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     * `rechunk`, while everything is staged again with `force: true`: the cursor of
       the next page (`after`). It reads the items in the order they were created, and
       comes before the pass.
+
+  `ReleaseSync` has no scope or watermark, and the `after` of its `pass` and `rechunk` is
+  a release's id.
 
   In a pass a listing is read from the latest update back to `until`, and the watermark moves
   only when a pass is complete. An item updated while a pass is running moves to
@@ -58,6 +61,10 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
                    {:ok, [item()], String.t() | nil} | term()),
           rows: ([item()] -> {:ok, [map()]} | term())
         }
+
+  @doc "The virtual path of a document. `id` is a number."
+  @spec path(String.t(), non_neg_integer()) :: String.t()
+  def path(kind, id), do: "#{@root}#{kind}/#{id}"
 
   @doc "Whether `path` is virtual, rather than that of a file of the repository."
   @spec virtual?(String.t() | nil) :: boolean()
@@ -171,7 +178,9 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
       else: cursor |> Map.delete("pass") |> Map.put("watermark", newest || cursor["watermark"])
   end
 
-  defp stage!(source, key, rows, cursor) do
+  @doc "Stages `rows` and saves the cursor of `key` in one transaction, then tells the owner."
+  @spec stage!(Source.t(), String.t(), [map()], map()) :: :ok
+  def stage!(source, key, rows, cursor) do
     {:ok, :ok} =
       Repo.transaction(
         fn ->
@@ -228,12 +237,37 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     end
   end
 
-  # In batches, each of which counts even if a later one fails.
-  defp remove!(source, key, paths, cursor) do
+  @doc """
+  Stages the deletion of the documents at `paths`, in batches, each of which counts even
+  if a later one fails.
+  """
+  @spec remove!(Source.t(), String.t(), [String.t()], map()) :: :ok
+  def remove!(source, key, paths, cursor) do
     for batch <- Enum.chunk_every(paths, 1000),
         do: stage!(source, key, Enum.map(batch, &deletion_row(source, &1)), cursor)
 
     :ok
+  end
+
+  @doc """
+  Each document of `kind`, by path, with the `revision` in its metadata: that of the
+  staged version, if any, also if the owner gave up on it. It would again. nil for one
+  whose deletion is staged: to keep it, it must be staged again.
+  """
+  @spec revisions(Source.t(), String.t()) :: %{String.t() => String.t() | nil}
+  def revisions(source, kind) do
+    # First: one that the owner deletes before the next query is then just not found.
+    newest = source |> newest(under(kind)) |> subquery()
+    deleted = from p in newest, where: p.status == "deleted", select: p.metadata["path"]
+    deleted = Map.new(Repo.all(deleted, timeout: PendingChunks.insert_timeout()), &{&1, nil})
+
+    source
+    |> docs(under(kind))
+    |> distinct(true)
+    |> order_by([d], d.staged)
+    |> select([d], {d.path, d.revision, d.staged})
+    |> Repo.all(timeout: PendingChunks.insert_timeout())
+    |> Map.new(fn {path, revision, _staged} -> {path, Map.get(deleted, path, revision)} end)
   end
 
   @doc "The rows that delete those of the documents `ids` that there are."
@@ -252,8 +286,6 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     |> select([d], d.path)
     |> Repo.all(timeout: PendingChunks.insert_timeout())
   end
-
-  defp path(kind, id), do: "#{@root}#{kind}/#{id}"
 
   # The range is for the index on paths: a source may have a great many chunks of code.
   # Ids are numbers, so it holds in any collation.
@@ -277,10 +309,12 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   # a deletion staged counts as long as it is indexed, and so does one whose staged
   # version the owner gave up on, which has no content.
   defp docs(source, match) do
-    of_source = &(&1 |> where(source_id: ^source.id) |> where(^match))
-    newest = PendingChunk |> of_source.() |> distinct([p], p.natural_key)
-    newest = from p in newest, order_by: [asc: p.natural_key, desc: p.id]
-    staged = from p in subquery(newest), where: p.status == "raw", select: %{metadata: p.metadata}
+    newest = newest(source, match)
+
+    staged =
+      from p in subquery(newest),
+        where: p.status == "raw",
+        select: %{metadata: p.metadata, staged: true}
 
     staged_paths =
       from p in subquery(newest),
@@ -288,16 +322,20 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
         select: fragment("?->>'path'", p.metadata)
 
     indexed =
-      from c in of_source.(Chunk),
+      from c in Chunk,
+        where: c.source_id == ^source.id,
+        where: ^match,
         where: fragment("?->>'path'", c.metadata) not in subquery(staged_paths),
-        select: %{metadata: c.metadata}
+        select: %{metadata: c.metadata, staged: false}
 
     docs =
       from d in subquery(union_all(indexed, ^staged)),
         select: %{
+          staged: d.staged,
           path: fragment("?->>'path'", d.metadata),
           state: fragment("?->>'state'", d.metadata),
           bot: fragment("jsonb_exists(?, 'bot')", d.metadata),
+          revision: fragment("?->>'revision'", d.metadata),
           dated:
             fragment(
               "coalesce(?->>'updated_at', ?->>'merged_at', ?->>'closed_at', '')",
@@ -308,6 +346,15 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
         }
 
     from(d in subquery(docs))
+  end
+
+  # The newest staged row of each document.
+  defp newest(source, match) do
+    from p in PendingChunk,
+      where: p.source_id == ^source.id,
+      where: ^match,
+      distinct: p.natural_key,
+      order_by: [asc: p.natural_key, desc: p.id]
   end
 
   defp sha256(data), do: :crypto.hash(:sha256, data) |> Base.encode16(case: :lower)

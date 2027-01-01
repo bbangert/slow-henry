@@ -1,11 +1,11 @@
 defmodule RetrievalNode.Ingest.GitHubSync do
   @moduledoc """
   What the workers that index what GitHub holds beside a repository's code have in
-  common (`Workers.PullRequestSync`, `Workers.IssueSync`).
+  common (`Workers.PullRequestSync`, `Workers.IssueSync`, `Workers.ReleaseSync`).
 
   Each has an option in sources.toml, `key`, which is also its key in the source's
   cursor, and is an Oban worker of its own, so a long first read of one doesn't keep
-  the other waiting. `Ingest.GitHubDocs` stages the documents and keeps the position.
+  the others waiting. `Ingest.GitHubDocs` stages the documents and keeps the position.
 
   With the option off, a run stages the deletion of every document of the worker,
   without asking GitHub. `due/2` keeps selecting a source until none is left, so

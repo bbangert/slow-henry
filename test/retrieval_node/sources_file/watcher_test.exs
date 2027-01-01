@@ -238,6 +238,8 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
           {"https://me:s3cret", "https://…"},
           {"https://me:1s3cret/h/a", "https://…"},
           {"https://me:1:s3cret", "https://…"},
+          {"https://me:12'cret", "https://…"},
+          {"https://me:1234567", "https://…"},
           {"https://h/a and ssh://:s3 cret", "https://h/a and ssh://…"}
         ],
         do: assert(Source.hide_password(text) == shown)

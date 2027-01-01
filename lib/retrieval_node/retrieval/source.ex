@@ -58,8 +58,8 @@ defmodule RetrievalNode.Retrieval.Source do
   def hide_password(text) do
     text
     |> String.replace(~r{://.*@}s, "://…@")
-    # After the host and a colon, something else than a port.
-    |> String.replace(~r{://[^\s/@:\[]*:(?!\d*(?:[/\s'")]|:\s|\z)).*}s, "://…")
+    # After the host and a colon, something else than a port and what ends it in a text.
+    |> String.replace(~r{://[^\s/@:\[]*:(?!\d?\d?\d?\d?\d?(?:[/\s]|['"):](?!\w)|\z)).*}s, "://…")
   end
 
   @doc """

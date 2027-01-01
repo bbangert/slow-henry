@@ -43,7 +43,9 @@ pull_requests = true
 # open_pull_requests = true   # also the open ones, drafts included
 # bot_pull_requests = true    # also the open ones of bots (needs the line above)
 # issues = true               # with or without pull requests
-# max_age = "2y"              # only what was merged or closed, or is open and updated, since:
+# releases = true             # the published releases: notes, and what they contain
+# max_age = "2y"              # only what was merged, closed or published, or is open
+#                             # and updated, since:
 #                             # a number and d, w, m or y
 
 # Resolved issues of a Jira project. Set JIRA_BASE_URL, JIRA_EMAIL and

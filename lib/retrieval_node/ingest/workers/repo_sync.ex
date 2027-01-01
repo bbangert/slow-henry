@@ -20,8 +20,8 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   a plain write, not a compare-and-set. This job's lifetime `unique` (`period:
   :infinity`, active states) makes it the only active `RepoSync` of its source, so
   its own cursor keys can't change while it runs, however long it runs. Other keys
-  can: `PullRequestSync` and `IssueSync` of the same source may run beside it. That is
-  safe because each worker owns its keys, and `SyncCursor` merges only the ones being written. After
+  can: `PullRequestSync`, `IssueSync` and `ReleaseSync` of the same source may run beside
+  it. That is safe because each worker owns its keys, and `SyncCursor` merges only the ones being written. After
   commit, `Ingest.SourceOwner.notify/1` wakes (or starts) the owner that
   actually applies the batch. Even when `HEAD` is unchanged (`new_sha ==
   last_sha`), `notify/1` still fires — cheap, and it's what lets a previously
