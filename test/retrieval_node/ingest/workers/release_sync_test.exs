@@ -296,6 +296,37 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     refute text =~ "Shipped"
   end
 
+  test "knows them also when a fetch removes or adds their tags meanwhile", ctx do
+    one = commit!(ctx.src, ["Shipped (#1)"], "v1")
+    two = commit!(ctx.src, ["New (#2)"], "v2")
+    fetch!(ctx.src)
+    git = System.find_executable("git")
+    bin = ctx.src <> "-bin"
+    File.mkdir_p!(bin)
+    path = System.get_env("PATH")
+    on_exit(fn -> System.put_env("PATH", path) end)
+    {:ok, mirror} = GitMirror.mirror_path("app")
+
+    # Just before git is asked which tags are merged, or just after.
+    for {first, last} <- [{"tag -d v1", ":"}, {":", "tag v1 #{one}"}] do
+      run = &if(&1 == ":", do: ":", else: "#{git} --git-dir #{mirror} #{&1} >/dev/null 2>&1")
+
+      File.write!(Path.join(bin, "git"), """
+      #!/bin/sh
+      case "$*" in
+        *--merged=#{two}*) #{run.(first)}; #{git} "$@"; code=$?; #{run.(last)}; exit $code ;;
+      esac
+      exec #{git} "$@"
+      """)
+
+      File.chmod!(Path.join(bin, "git"), 0o700)
+      System.put_env("PATH", bin <> ":" <> path)
+      assert {:ok, contained} = GitMirror.contained("app", two, [one])
+      assert one in contained
+      System.put_env("PATH", path)
+    end
+  end
+
   test "doesn't stage again what the owner gave up on, until it changes", ctx do
     commit = commit!(ctx.src, ["Start"], "v1")
     fetch!(ctx.src)

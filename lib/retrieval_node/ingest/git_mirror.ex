@@ -461,8 +461,12 @@ defmodule RetrievalNode.Ingest.GitMirror do
   def contained(slug, commit, commits) do
     with {:ok, commit} <- safe_ref(commit),
          {:ok, path} <- mirror_path(slug),
-         {:ok, tagged} <- tagged(path, []),
-         {:ok, contained} <- tagged(path, ["--merged=#{commit}"]) do
+         {:ok, before} <- tagged(path, []),
+         {:ok, contained} <- tagged(path, ["--merged=#{commit}"]),
+         {:ok, later} <- tagged(path, []) do
+      # A fetch that runs meanwhile, one at most, can remove or move a tag. What had one
+      # before and after had it in between, so that not being in `contained` is a no.
+      tagged = MapSet.intersection(before, later)
       untagged = commits |> Enum.uniq() |> Enum.reject(&MapSet.member?(tagged, &1))
       add_ancestors(slug, commit, untagged, contained)
     end
