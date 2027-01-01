@@ -251,15 +251,6 @@ defmodule RetrievalNodeWeb.SourcesEditLiveTest do
     refute is_map_key(entries(path), "old")
   end
 
-  test "what was typed isn't sent to a form of another version", %{conn: conn, path: path} do
-    watch(path)
-    id = fn -> conn |> open() |> render() |> then(&Regex.run(~r/id="sources-form-[^"]+"/, &1)) end
-    first = id.()
-    assert first != nil and id.() == first
-    File.write!(path, @body <> "# changed\n")
-    assert id.() != first
-  end
-
   test "what the database can't hold isn't saved", %{conn: conn, path: path} do
     watch(path)
     view = open(conn)
@@ -344,20 +335,50 @@ defmodule RetrievalNodeWeb.SourcesEditLiveTest do
              entries(ctx.path)
   end
 
-  test "after a reconnect, all edits are there again or none", %{conn: conn, path: path} do
-    watch(path)
-    view = open(conn)
-    assert has_element?(view, "form[phx-auto-recover=recover]")
+  # LiveView keeps what is in the focused input, so "none" has to be another page.
+  test "after a reconnect, all edits are there again or the page is new", ctx do
+    watch(ctx.path)
     keys = ["git-0", "git-1", "jira-0", "drive-0", "label-0"]
     sent = for key <- keys, into: %{}, do: {key, %{"name" => "typed", "include" => "typed"}}
+    view = open(ctx.conn)
+    assert has_element?(view, "#sources-form[phx-auto-recover=recover]")
+    version = version(view)
 
-    render_hook(view, "recover", %{"sources" => Map.put(sent, "new-1", %{"label" => "A"})})
-    assert has_element?(view, "#edit-error", "connection was lost")
-    refute render(view) =~ "typed"
-
-    render_hook(view, "recover", %{"sources" => sent})
-    refute has_element?(view, "#edit-error")
+    render_hook(view, "recover", %{"version" => version, "sources" => sent})
     assert has_element?(view, "#git-0-name[value=typed]")
+
+    for params <- [
+          %{"version" => version, "sources" => Map.put(sent, "new-1", %{"label" => "A"})},
+          %{"version" => version, "sources" => Map.delete(sent, "label-0")},
+          %{"version" => version},
+          %{"sources" => sent}
+        ],
+        do: assert_new_page(open(ctx.conn), params)
+
+    File.write!(ctx.path, @body <> "# changed\n")
+    view = open(ctx.conn)
+    assert version(view) != version
+    assert_new_page(view, %{"version" => version, "sources" => sent})
+  end
+
+  defp version(view) do
+    [_, version] = Regex.run(~r/name="version" value="([^"]+)"/, render(view))
+    version
+  end
+
+  defp assert_new_page(view, params) do
+    render_hook(view, "recover", params)
+    assert assert_redirect(view, "/sources/edit")["error"] =~ "connection was lost"
+  end
+
+  # The file can hold a password, which a plain hash would let a reader guess.
+  test "the version in the page isn't the file's hash", %{conn: conn, path: path} do
+    watch(path)
+    hash = :crypto.hash(:sha256, @body)
+    html = conn |> open() |> render()
+
+    for encoded <- [Base.url_encode64(hash, padding: false), Base.encode16(hash, case: :lower)],
+        do: refute(html =~ encoded)
   end
 
   test "Drive is added once, and taken out again with its filters", %{conn: conn, path: path} do

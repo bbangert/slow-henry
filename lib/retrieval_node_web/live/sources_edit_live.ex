@@ -127,13 +127,19 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
   def handle_event("edit", params, socket), do: {:noreply, edit(socket, params)}
 
   # What LiveView sends by itself after a reconnect. The page is as in the file again, and
-  # a part of the changes (without a new label filter, say) is worse than none.
+  # a part of the changes (without a new label filter, say) is worse than none, as are
+  # changes of another version of the file, whose positions mean other sources.
+  #
+  # None means a new page: in this one LiveView keeps what is in the focused input.
   def handle_event("recover", params, socket) do
-    if SourcesForm.same_rows?(socket.assigns.rows, params["sources"]) do
+    %{rows: rows, version: version} = socket.assigns
+
+    if params["version"] == form_version(version) and
+         SourcesForm.same_rows?(rows, params["sources"]) do
       {:noreply, edit(socket, params)}
     else
-      message = "The connection was lost, and the changes on this page with it. Make them again."
-      {:noreply, assign(socket, :error, message)}
+      message = "The connection was lost. Changes that weren't saved have to be made again."
+      {:noreply, socket |> put_flash(:error, message) |> push_navigate(to: ~p"/sources/edit")}
     end
   end
 
@@ -222,10 +228,13 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
     |> Enum.find(&(not MapSet.member?(taken, &1)))
   end
 
-  # After a reconnect LiveView sends what was typed to the form with the same id. That
-  # must not be one for another version of the file, whose positions mean other sources.
+  # Keyed: a plain hash of the file would let a reader try passwords against it.
   defp form_version(nil), do: "new"
-  defp form_version(hash), do: Base.url_encode64(hash, padding: false)
+
+  defp form_version(hash) do
+    key = RetrievalNodeWeb.Endpoint.config(:secret_key_base)
+    :hmac |> :crypto.mac(:sha256, key, hash) |> Base.url_encode64(padding: false)
+  end
 
   defp describe(:changed),
     do: "The file has changed since this page was opened. Reload the page and edit it again."
@@ -269,13 +278,14 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
         <%!-- The forms post, and only once connected: the browser would put what was typed in
         the address. --%>
         <form
-          id={"sources-form-#{form_version(@version)}"}
+          id="sources-form"
           method="post"
           phx-change="edit"
           phx-submit="review"
           phx-auto-recover="recover"
           class="space-y-4"
         >
+          <input type="hidden" name="version" value={form_version(@version)} />
           <h2 class="font-semibold">Git repositories</h2>
           <.source
             :for={{row, number} <- Enum.with_index(of(@rows, :git), 1)}
