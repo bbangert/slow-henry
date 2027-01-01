@@ -9,6 +9,7 @@ defmodule RetrievalNode.SourcesFile do
       url = "https://github.com/my-org/adr.git"     # clone URL (the source identity)
       # active = false                              # keep indexed chunks, stop syncing
       # exclude = ["docs/*", "!docs/adr"]           # paths not to index (Ingest.PathFilter)
+      # pull_requests = true                        # also index merged PRs (github.com; default false)
 
       [[jira]]
       project = "ENG"                               # project key (the source identity)
@@ -58,13 +59,14 @@ defmodule RetrievalNode.SourcesFile do
 
   import Ecto.Query
 
+  alias RetrievalNode.GitHub
   alias RetrievalNode.Ingest.{Jira, PathFilter}
   alias RetrievalNode.Inventory
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.Source
 
   # The `[[git]]` options kept in `config`. One left at its default has no key.
-  @git_options ~w(exclude)
+  @git_options ~w(exclude pull_requests)
 
   @default_path "sources.toml"
   @always_managed [:git_repo]
@@ -394,8 +396,15 @@ defmodule RetrievalNode.SourcesFile do
       not PathFilter.valid?(Map.get(item, "exclude", [])) ->
         {:error, "`exclude` must be a list of path patterns"}
 
+      not is_boolean(Map.get(item, "pull_requests", false)) ->
+        {:error, "`pull_requests` must be true or false"}
+
+      item["pull_requests"] && is_nil(GitHub.repo(url)) ->
+        {:error, "`pull_requests` needs a github.com url"}
+
       true ->
-        options = item |> Map.take(@git_options) |> Map.reject(&match?({_key, []}, &1))
+        options =
+          item |> Map.take(@git_options) |> Map.reject(fn {_key, v} -> v in [[], false] end)
 
         with {:ok, entry} <- build(item, ~w(name url) ++ @git_options, :git_repo, url, name),
              do: {:ok, Map.put(entry, :options, options)}

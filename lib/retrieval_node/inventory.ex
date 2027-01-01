@@ -12,7 +12,7 @@ defmodule RetrievalNode.Inventory do
   import Ecto.Query
 
   alias RetrievalNode.Ingest
-  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, RepoSync}
+  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, PullRequestSync, RepoSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, SecretFinding, Source, SyncState}
 
@@ -192,14 +192,30 @@ defmodule RetrievalNode.Inventory do
 
   Only active sources with `policy: :allow` are synced (the same rule as the
   cron scheduler); any other source returns `{:error, :ineligible}` and no job
-  is inserted.
+  is inserted. A git source with pull requests to sync gets a job for them too;
+  the job returned is the one for its files.
   """
   def enqueue_sync(%Source{} = source) do
     if Source.syncable?(source) do
-      worker = Map.fetch!(@sync_workers, source.source_type)
-      Oban.insert(worker.new(%{"source_id" => source.id}))
+      with {:ok, job} <- insert_sync(source, Map.fetch!(@sync_workers, source.source_type)),
+           :ok <- enqueue_prs(source),
+           do: {:ok, job}
     else
       {:error, :ineligible}
+    end
+  end
+
+  defp insert_sync(source, worker), do: Oban.insert(worker.new(%{"source_id" => source.id}))
+
+  defp enqueue_prs(source) do
+    due = from(s in Source, where: s.id == ^source.id) |> PullRequestSync.due()
+
+    with true <- Repo.exists?(due),
+         {:ok, _job} <- insert_sync(source, PullRequestSync) do
+      :ok
+    else
+      false -> :ok
+      error -> error
     end
   end
 

@@ -4,7 +4,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
   use RetrievalNode.DataCase, async: false
   use Oban.Testing, repo: RetrievalNode.Repo
 
-  alias RetrievalNode.Ingest.SourceOwner
+  alias RetrievalNode.Ingest.{GitHubDocs, PendingChunks, SourceOwner, SyncCursor}
   alias RetrievalNode.Ingest.Workers.RepoSync
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source, SyncState}
@@ -583,6 +583,26 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
       sync_and_drain(ctx, %{"full" => true})
 
       assert indexed_paths(ctx) == ["keep.py"]
+    end
+
+    test "leaves alone what another worker indexes and its cursor", ctx do
+      commit(ctx.src, [{"a.py", "def a(): pass\n"}])
+      sync_and_drain(ctx)
+
+      pull_request =
+        GitHubDocs.row(ctx.source, GitHubDocs.path("pulls", 1), "# Fix", %{"name" => "PR #1"})
+
+      {:ok, _} = PendingChunks.insert_raw_all([pull_request])
+      SyncCursor.put!(ctx.source.id, %{"pull_requests" => %{"watermark" => "w"}})
+
+      # Excluding everything in the repository doesn't reach it either.
+      ctx.source |> Ecto.Changeset.change(config: %{"exclude" => ["**"]}) |> Repo.update!()
+      sync_and_drain(ctx, %{"full" => true})
+
+      assert indexed_paths(ctx) == [".git/pulls/1"]
+
+      assert %{"pull_requests" => %{"watermark" => "w"}, "exclude" => ["**"]} =
+               SyncCursor.state!(ctx.source.id).cursor
     end
 
     test "a rename removes the old path and indexes the new one on a full sync", ctx do

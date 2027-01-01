@@ -2,7 +2,8 @@ defmodule RetrievalNode.SourcesFileTest do
   use RetrievalNode.DataCase, async: true
   use Oban.Testing, repo: RetrievalNode.Repo
 
-  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, RepoSync}
+  alias RetrievalNode.Ingest.SyncCursor
+  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, PullRequestSync, RepoSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.Source
   alias RetrievalNode.SourcesFile
@@ -405,6 +406,42 @@ defmodule RetrievalNode.SourcesFileTest do
       assert {:ok, [{:update, _, _}]} = apply_git.(%{entry | "exclude" => []})
       assert Repo.get!(Source, source.id).config == %{"mirror_slug" => "old"}
       assert {:ok, [{:unchanged, _}]} = apply_git.(git("adr", @url_a))
+    end
+
+    test "pull_requests queues their sync when turned on, and when turned off again" do
+      apply_git = &SourcesFile.apply(elem(SourcesFile.parse(%{"git" => [&1]}), 1))
+      on = git("adr", @url_a, %{"pull_requests" => true})
+
+      queued = fn ->
+        for job <- all_enqueued(worker: PullRequestSync), do: job.args["source_id"]
+      end
+
+      assert {:ok, [{:add, _}]} = apply_git.(on)
+      source = Repo.get_by!(Source, identifier: @url_a)
+      assert source.config == %{"pull_requests" => true}
+      assert queued.() == [source.id]
+
+      # As its first sync leaves it.
+      SyncCursor.put!(source.id, %{"pull_requests" => %{"watermark" => nil}})
+      Repo.delete_all(Oban.Job)
+      assert {:ok, [{:unchanged, _}]} = apply_git.(on)
+      assert queued.() == []
+
+      assert {:ok, [{:update, _, _} = change]} = apply_git.(%{on | "pull_requests" => false})
+      assert SourcesFile.describe_change(change) == "~ adr: pull_requests true -> unset, sync"
+      assert Repo.reload!(source).config == %{}
+      assert queued.() == [source.id]
+    end
+
+    test "rejects a pull_requests that isn't a boolean, or outside github.com" do
+      parse = &SourcesFile.parse(%{"git" => [git("adr", &1, %{"pull_requests" => &2})]})
+
+      assert {:error, "[[git]] #1: `pull_requests` must be true or false"} = parse.(@url_a, "yes")
+
+      assert {:error, "[[git]] #1: `pull_requests` needs a github.com url"} =
+               parse.("https://gitlab.com/my-org/adr.git", true)
+
+      assert {:ok, _} = parse.("https://gitlab.com/my-org/adr.git", false)
     end
 
     test "rejects an exclude that isn't a list of patterns" do

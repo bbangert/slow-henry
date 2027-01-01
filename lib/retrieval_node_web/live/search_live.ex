@@ -136,7 +136,7 @@ defmodule RetrievalNodeWeb.SearchLive do
               navigate={~p"/sources/#{r.chunk.source_id}?#{[file: file_key(r.chunk)]}"}
               class="link link-hover min-w-0 truncate font-mono text-xs"
             >
-              {file_key(r.chunk)}
+              {r.chunk.metadata["name"] || file_key(r.chunk)}
             </.link>
             <span class="ml-auto text-xs tabular-nums opacity-60">
               score {Float.round(r.score, 4)}

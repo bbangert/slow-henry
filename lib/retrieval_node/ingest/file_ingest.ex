@@ -52,7 +52,7 @@ defmodule RetrievalNode.Ingest.FileIngest do
   alias RetrievalNode.Embedding
   alias RetrievalNode.Graph
   alias RetrievalNode.Ingest
-  alias RetrievalNode.Ingest.{PendingChunks, Scrubber}
+  alias RetrievalNode.Ingest.{GitHubDocs, PendingChunks, Scrubber}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk}
 
@@ -148,7 +148,7 @@ defmodule RetrievalNode.Ingest.FileIngest do
   # un-redacted secret it refused to index, so it's treated as unindexable
   # (never leaving plaintext in staging) rather than skipped-and-kept.
   defp scrub_and_chunk(row, on_parse_crash) do
-    case Scrubber.scrub(row.raw_content, Map.fetch!(@source_types, row.source)) do
+    case Scrubber.scrub(row.raw_content, scrub_type(row)) do
       {:ok, result} ->
         # Scrubber returns secrets_status as an atom; the Chunk column is an enum
         # whose dump value is the string form to_enum/2 resolves below.
@@ -164,6 +164,13 @@ defmodule RetrievalNode.Ingest.FileIngest do
         unindexable(row, reason, [])
     end
   end
+
+  # A GitHub document (`GitHubDocs`) is a git source's, but prose, not code.
+  defp scrub_type(row) do
+    if github_doc?(row), do: :github_doc, else: Map.fetch!(@source_types, row.source)
+  end
+
+  defp github_doc?(row), do: GitHubDocs.virtual?((row.metadata || %{})["path"])
 
   # --- 4. chunk ---------------------------------------------------------
 
@@ -293,7 +300,12 @@ defmodule RetrievalNode.Ingest.FileIngest do
     |> Base.encode16(case: :lower)
   end
 
-  defp file_prefix(row), do: Map.get(row.metadata || %{}, "path") || row.natural_key
+  # A GitHub document goes by its name ("PR #12"): its path names no file.
+  defp file_prefix(row) do
+    if github_doc?(row),
+      do: row.metadata["name"],
+      else: Map.get(row.metadata || %{}, "path") || row.natural_key
+  end
 
   # Assigns each entity/reference to the chunk containing it: by byte range when
   # both the item and the chunk carry byte positions (disambiguates several

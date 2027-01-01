@@ -226,7 +226,7 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira Cloud (`https://you.atlassian.net`); all three are needed. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; see below. |
 | `DRIVE_ACCESS_TOKEN` | unset | Static Drive token instead of the three above; expires after about an hour. |
-| `GITHUB_TOKEN` | unset | Token for private GitHub repositories; see [below](#private-repositories). |
+| `GITHUB_TOKEN` | unset | Token for private GitHub repositories and for pull requests; see [below](#private-repositories). |
 | `POOL_SIZE`, `ECTO_IPV6` | `20`, unset | Database connection settings. |
 | `GIT_MIRROR_ROOT` | `/data/git-mirrors` | Bare git mirrors. |
 | `BUMBLEBEE_CACHE_DIR` | `/data/bumblebee` | Downloaded models. |
@@ -338,6 +338,14 @@ passed on a command line or logged. Only `github.com` is covered, not GitHub
 Enterprise Server. When set, it replaces any credential helper `git` itself has
 for github.com. A password written in a source's URL, a `.netrc` entry or a
 configured `http.extraHeader` still wins over it.
+
+To index merged pull requests, set `pull_requests = true` on the `[[git]]` table.
+That needs the token even for a public repository, and a fine-grained one also
+needs read-only **Pull requests** on a private one. They are synced hourly,
+through GitHub's GraphQL API. The first sync reads the whole history: 25 pull
+requests per request, 500 per run, then the job continues where it stopped. A
+rate limit makes it wait. At most 100 comments and 50 reviews of a pull request
+are indexed. Turning the option off removes them from the index.
 
 The token is read at startup, so restart the server to change it. A repository
 it can't read fails its syncs with a warning that names the repository; the

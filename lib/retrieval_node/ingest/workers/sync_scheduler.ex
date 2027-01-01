@@ -4,17 +4,20 @@ defmodule RetrievalNode.Ingest.Workers.SyncScheduler do
   them in static args — instead it fires this scheduler per source *kind*, which
   fans out one `*Sync` job per active, allow-policy source of that kind. The `*Sync`
   workers' `unique` constraint collapses any overlap with webhook triggers.
+
+  The `git_prs` kind takes only the git sources `PullRequestSync.due/1` selects.
   """
   use Oban.Worker, queue: :sync, max_attempts: 3
 
   import Ecto.Query
 
-  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, RepoSync}
+  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, PullRequestSync, RepoSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.Source
 
   @kinds %{
     "git" => {:git_repo, RepoSync},
+    "git_prs" => {:git_repo, PullRequestSync},
     "jira" => {:jira_project, JiraSync},
     "drive" => {:drive_folder, DriveSync}
   }
@@ -25,6 +28,7 @@ defmodule RetrievalNode.Ingest.Workers.SyncScheduler do
 
     Source
     |> where([s], s.source_type == ^source_type and s.active == true and s.policy == :allow)
+    |> due(worker)
     |> Repo.all()
     |> Enum.reduce_while(:ok, fn source, :ok ->
       # A unique-constraint overlap comes back as {:ok, %{conflict?: true}} — fine.
@@ -36,4 +40,7 @@ defmodule RetrievalNode.Ingest.Workers.SyncScheduler do
       end
     end)
   end
+
+  defp due(query, PullRequestSync), do: PullRequestSync.due(query)
+  defp due(query, _worker), do: query
 end

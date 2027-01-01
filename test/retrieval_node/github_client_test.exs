@@ -1,0 +1,134 @@
+defmodule RetrievalNode.GitHubClientTest do
+  # async: false — application env (token, Req.Test plug).
+  use ExUnit.Case, async: false
+
+  alias RetrievalNode.GitHub
+  alias RetrievalNode.GitHub.Client
+
+  @token "github_pat_very_secret"
+
+  setup do
+    for {key, value} <- [github: [token: @token], github_req_options: [plug: {Req.Test, Client}]] do
+      prev = Application.get_env(:retrieval_node, key, [])
+      Application.put_env(:retrieval_node, key, value)
+      on_exit(fn -> Application.put_env(:retrieval_node, key, prev) end)
+    end
+
+    :ok
+  end
+
+  defp answer(status, body, headers \\ []) do
+    Req.Test.stub(Client, fn conn ->
+      conn = Enum.reduce(headers, conn, fn {k, v}, c -> Plug.Conn.put_resp_header(c, k, v) end)
+      conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
+    end)
+
+    Client.graphql("query", %{})
+  end
+
+  defp errors(type, message), do: %{"errors" => [%{"type" => type, "message" => message}]}
+
+  test "sends the token and the variables, and returns the data" do
+    Req.Test.stub(Client, fn conn ->
+      assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer #{@token}"]
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      Req.Test.json(conn, %{"data" => Jason.decode!(body)})
+    end)
+
+    assert Client.graphql("q", %{a: 1}) ==
+             {:ok, %{"query" => "q", "variables" => %{"a" => 1}}}
+  end
+
+  test "makes no request without a token" do
+    Application.put_env(:retrieval_node, :github, token: " ")
+    assert Client.graphql("q", %{}) == {:error, {:not_configured, ["GITHUB_TOKEN"]}}
+  end
+
+  test "waits out a rate limit, for as long as GitHub says" do
+    limited = errors("RATE_LIMITED", "API rate limit exceeded")
+    reset = System.os_time(:second) + 600
+
+    exhausted = [
+      {"x-ratelimit-remaining", "0"},
+      {"x-ratelimit-reset", Integer.to_string(reset)}
+    ]
+
+    secondary = %{"message" => "You have exceeded a secondary rate limit"}
+
+    assert {:snooze, seconds} = answer(200, limited, exhausted)
+    assert seconds in 590..601
+    assert {:snooze, seconds} = answer(403, %{}, exhausted)
+    assert seconds in 590..601
+    assert answer(200, limited, [{"retry-after", "30"} | exhausted]) == {:snooze, 30}
+    assert answer(403, secondary) == {:snooze, 60}
+    assert answer(429, %{}) == {:snooze, 60}
+    assert answer(429, %{}, [{"retry-after", "999999"}]) == {:snooze, 3600}
+    assert answer(429, %{}, [{"retry-after", "Fri, 01 Jan 2027"}]) == {:snooze, 60}
+  end
+
+  test "the last request the limit allows is an answer like any other" do
+    headers = [{"x-ratelimit-remaining", "0"}]
+    assert answer(200, %{"data" => %{"a" => 1}}, headers) == {:ok, %{"a" => 1}}
+  end
+
+  test "tells a refused access, a query too costly and a dead cursor apart" do
+    assert {:error, {:github_access, "No repo"}} = answer(200, errors("NOT_FOUND", "No repo"))
+    assert {:error, {:github_access, "No"}} = answer(200, errors("FORBIDDEN", "No"))
+    assert {:error, {:github_access, _}} = answer(401, %{"message" => "Bad credentials"})
+    assert {:error, :too_costly} = answer(502, %{})
+    assert {:error, :too_costly} = answer(504, %{})
+
+    assert {:error, :too_costly} =
+             answer(200, errors("X", "Resource limits for this query exceeded"))
+
+    assert {:error, :invalid_cursor} =
+             answer(200, errors("X", "`abc` does not appear to be a valid cursor."))
+
+    assert {:error, {:github, "Something broke"}} = answer(200, errors(nil, "Something broke"))
+    assert {:error, {:github_http, 403, "SSO needed"}} = answer(403, %{"message" => "SSO needed"})
+  end
+
+  test "partial data with an error is a failure" do
+    body = Map.put(errors("FORBIDDEN", "No"), "data", %{"repository" => %{}})
+    assert {:error, {:github_access, "No"}} = answer(200, body)
+  end
+
+  test "no error holds the token or a whole body" do
+    long = String.duplicate("x", 5_000)
+
+    Req.Test.stub(Client, &Plug.Conn.send_resp(&1, 500, long))
+    http = Client.graphql("q", %{})
+    Req.Test.stub(Client, &Req.Test.transport_error(&1, :econnrefused))
+    transport = Client.graphql("q", %{})
+
+    for error <- [http, transport, answer(200, errors("X", long)), answer(200, [long])] do
+      assert {:error, _} = error
+      assert byte_size(inspect(error)) < 500
+      refute inspect(error) =~ @token
+    end
+  end
+
+  test "repo/1 reads the owner and the name of a github.com clone URL only" do
+    for url <- [
+          "https://github.com/acme/app.git",
+          "https://github.com/acme/app",
+          "https://GitHub.com/acme/app/",
+          "https://user:pass@github.com/acme/app.git",
+          "ssh://git@github.com/acme/app.git",
+          "git@github.com:acme/app.git"
+        ],
+        do: assert(GitHub.repo(url) == {"acme", "app"})
+
+    assert GitHub.repo("https://github.com/acme/app.js.git") == {"acme", "app.js"}
+
+    for url <- [
+          "https://gitlab.com/acme/app.git",
+          "https://github.com.evil.test/acme/app.git",
+          "https://evil.test/github.com/acme/app",
+          "https://evil.test/@github.com/acme/app",
+          "https://github.com/acme",
+          "file:///srv/app.git"
+        ],
+        do: assert(GitHub.repo(url) == nil)
+  end
+end
