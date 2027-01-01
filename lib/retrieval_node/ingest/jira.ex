@@ -1,8 +1,14 @@
 defmodule RetrievalNode.Ingest.Jira do
   @moduledoc """
-  Thin Jira REST client for incremental ingest of **resolved** issues. Uses a JQL
-  `resolutiondate` watermark so each sync only fetches issues resolved since the
-  last run (resolved/closed only — open issues churn and aren't worth indexing).
+  Thin Jira Cloud REST client for incremental ingest of **resolved** issues
+  (status category Done — open issues churn and aren't worth indexing), through
+  the enhanced search (`/rest/api/3/search/jql`, paged by `nextPageToken`; the
+  older `/rest/api/3/search` is being removed by Atlassian, CHANGE-2046).
+
+  Each issue is rendered as markdown: a `# KEY: summary` heading, lines for
+  type, status, resolution and the optional fields the project turns on
+  (`assignee`, `reporter`, `parent`: the epic, for a story), then its
+  description (`Jira.Adf`). The same fields are kept as chunk metadata.
 
   Config: `config :retrieval_node, :jira, base_url:, email:, api_token:` (from
   `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`). The Req
@@ -10,91 +16,192 @@ defmodule RetrievalNode.Ingest.Jira do
   avoid real HTTP.
   """
 
-  @resolved_statuses ~s("Resolved", "Closed", "Done")
+  alias RetrievalNode.Ingest.Jira.Adf
 
   @vars [base_url: "JIRA_BASE_URL", email: "JIRA_EMAIL", api_token: "JIRA_API_TOKEN"]
 
-  @type issue :: %{key: String.t(), text: String.t(), resolutiondate: String.t() | nil}
+  @fields ~w(summary description resolutiondate issuetype status resolution)
+  # Jira may return fewer per page when many fields are requested.
+  @page_size 100
+
+  # Each is both a `[[jira]]` option in sources.toml and a Jira field id.
+  @optional_fields ~w(assignee reporter parent)
+
+  @type issue :: %{
+          key: String.t(),
+          text: String.t(),
+          resolutiondate: String.t() | nil,
+          metadata: map()
+        }
+
+  @doc "The fields a Jira project can additionally index, off by default."
+  @spec optional_fields() :: [String.t()]
+  def optional_fields, do: @optional_fields
+
+  @doc "The optional fields a source's `config` turns on, in `optional_fields/0` order."
+  @spec enabled_fields(map() | nil) :: [String.t()]
+  def enabled_fields(config),
+    do: Enum.filter(@optional_fields, &(Map.get(config || %{}, &1) == true))
 
   @doc """
-  Fetch issues in `project_key` resolved at/after `watermark` (an ISO-8601 date or
-  nil for a full backfill). Returns `{:ok, issues}`, `{:snooze, seconds}` on a 429
-  (rate limit), or `{:error, reason}` — `{:not_configured, vars}`, without any
-  request, when credentials are missing.
+  One page of the issues in `project_key` resolved since `watermark` (a Jira
+  timestamp, or nil for a full backfill), oldest resolution first. `page_token`
+  is nil for the first page; a later page must be asked for with the same
+  watermark that produced its token. `optional` is the optional fields to fetch.
+
+  Returns `{:ok, issues, next_page_token}` (nil on the last page),
+  `{:snooze, seconds}` on a 429 (rate limit), or `{:error, reason}` —
+  `{:not_configured, vars}`, without any request, when credentials are missing.
   """
-  @spec fetch_resolved(String.t(), String.t() | nil) ::
-          {:ok, [issue]} | {:snooze, pos_integer()} | {:error, term()}
-  def fetch_resolved(project_key, watermark) do
+  @spec fetch_resolved_page(String.t(), String.t() | nil, String.t() | nil, [String.t()]) ::
+          {:ok, [issue], String.t() | nil} | {:snooze, pos_integer()} | {:error, term()}
+  def fetch_resolved_page(project_key, watermark, page_token, optional \\ []) do
     config = Application.get_env(:retrieval_node, :jira, [])
 
     case for({key, var} <- @vars, config[key] in [nil, ""], do: var) do
-      [] -> search(config, project_key, watermark)
+      [] -> search(config, build_jql(project_key, watermark), page_token, optional)
       vars -> {:error, {:not_configured, vars}}
     end
   end
 
-  defp search(config, project_key, watermark) do
-    jql = build_jql(project_key, watermark)
+  defp search(config, jql, page_token, optional) do
+    params =
+      [jql: jql, fields: Enum.join(@fields ++ optional, ","), maxResults: @page_size] ++
+        if(page_token, do: [nextPageToken: page_token], else: [])
 
-    params = [
-      jql: jql,
-      fields: "summary,description,resolutiondate",
-      maxResults: 50
-    ]
+    case Req.get(req(config), url: "/rest/api/3/search/jql", params: params) do
+      {:ok, %{status: 200, body: %{"issues" => issues} = body}} when is_list(issues) ->
+        {:ok, parse_issues(body, config[:base_url], optional), next_page_token(body)}
 
-    case Req.get(req(config), url: "/rest/api/3/search", params: params) do
-      {:ok, %{status: 200, body: body}} -> {:ok, parse_issues(body)}
-      {:ok, %{status: 429} = resp} -> {:snooze, retry_after(resp)}
-      {:ok, %{status: status, body: body}} -> {:error, {:jira_http, status, truncate(body)}}
-      {:error, reason} -> {:error, reason}
+      {:ok, %{status: 429} = resp} ->
+        {:snooze, retry_after(resp)}
+
+      # Also a 200 that isn't a search result (a wrong base URL, a proxy page).
+      {:ok, %{status: status, body: body}} ->
+        {:error, {:jira_http, status, truncate(body)}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  @doc "Build the incremental JQL. Public for testing the watermark clause."
+  # The last page omits the token; don't rely on `isLast` alone.
+  defp next_page_token(%{"isLast" => true}), do: nil
+
+  defp next_page_token(%{"nextPageToken" => token}) when is_binary(token) and token != "",
+    do: token
+
+  defp next_page_token(_body), do: nil
+
+  @doc """
+  Build the incremental JQL. Public for testing the watermark clause.
+
+  JQL accepts no ISO-8601 timestamp and reads a date in the account's time zone,
+  so the clause starts a day before the watermark's date. The overlap also
+  catches issues the search index had not caught up with; the owner skips what
+  didn't change.
+  """
   @spec build_jql(String.t(), String.t() | nil) :: String.t()
-  def build_jql(project_key, nil) do
-    ~s|project = "#{project_key}" AND status in (#{@resolved_statuses}) ORDER BY resolutiondate ASC|
-  end
-
   def build_jql(project_key, watermark) do
-    ~s|project = "#{project_key}" AND status in (#{@resolved_statuses}) | <>
-      ~s|AND resolutiondate >= "#{watermark}" ORDER BY resolutiondate ASC|
+    since =
+      if watermark, do: ~s| AND resolutiondate >= "#{day_before(watermark)}"|, else: ""
+
+    ~s|project = "#{project_key}" AND statusCategory = Done#{since} | <>
+      "ORDER BY resolutiondate ASC, key ASC"
   end
 
-  @doc "Map a Jira search response body into issues. Public for testing parsing."
-  @spec parse_issues(map()) :: [issue]
-  def parse_issues(%{"issues" => issues}) do
+  defp day_before(watermark) do
+    watermark |> String.slice(0, 10) |> Date.from_iso8601!() |> Date.add(-1) |> Date.to_iso8601()
+  end
+
+  @doc """
+  Map a Jira search response body into issues, keeping of the optional fields
+  only those in `optional`. `site_url` builds each issue's browse link. Public
+  for testing parsing.
+  """
+  @spec parse_issues(map(), String.t() | nil, [String.t()]) :: [issue]
+  def parse_issues(body, site_url \\ nil, optional \\ [])
+
+  def parse_issues(%{"issues" => issues}, site_url, optional) do
     Enum.map(issues, fn issue ->
       fields = issue["fields"] || %{}
+      key = issue["key"]
+      metadata = metadata(key, fields, site_url, optional)
 
       %{
-        key: issue["key"],
-        text: issue_text(fields),
-        resolutiondate: fields["resolutiondate"]
+        key: key,
+        text: issue_text(key, fields, metadata),
+        resolutiondate: fields["resolutiondate"],
+        metadata: metadata
       }
     end)
   end
 
-  def parse_issues(_), do: []
+  def parse_issues(_body, _site_url, _optional), do: []
 
-  defp issue_text(fields) do
-    [fields["summary"], extract_text(fields["description"])]
-    |> Enum.reject(&(&1 in [nil, ""]))
-    |> Enum.join("\n\n")
+  # Only what is set: an unassigned issue has no "assignee" key.
+  defp metadata(key, fields, site_url, optional) do
+    %{
+      "issue_key" => key,
+      "name" => join([key, fields["summary"]], ": "),
+      "url" => site_url && "#{String.trim_trailing(site_url, "/")}/browse/#{key}",
+      "resolutiondate" => fields["resolutiondate"],
+      "issue_type" => get_in(fields, ["issuetype", "name"]),
+      "status" => get_in(fields, ["status", "name"]),
+      "resolution" => get_in(fields, ["resolution", "name"])
+    }
+    |> Map.merge(optional |> Enum.map(&optional_metadata(&1, fields)) |> merge_all())
+    |> Map.reject(fn {_k, v} -> blank?(v) end)
   end
 
-  # Jira Cloud descriptions are Atlassian Document Format (nested content nodes);
-  # walk it collecting text nodes. A plain string (older API) passes through.
-  defp extract_text(nil), do: ""
-  defp extract_text(text) when is_binary(text), do: text
+  defp merge_all(maps), do: Enum.reduce(maps, %{}, &Map.merge/2)
 
-  defp extract_text(%{"content" => content}) when is_list(content) do
-    Enum.map_join(content, "", &extract_text/1)
+  defp optional_metadata("parent", fields) do
+    %{
+      "parent" => get_in(fields, ["parent", "key"]),
+      "parent_type" => get_in(fields, ["parent", "fields", "issuetype", "name"]),
+      "parent_summary" => get_in(fields, ["parent", "fields", "summary"])
+    }
   end
 
-  defp extract_text(%{"text" => text}) when is_binary(text), do: text
-  defp extract_text(%{"type" => "hardBreak"}), do: "\n"
-  defp extract_text(_), do: ""
+  defp optional_metadata(person, fields),
+    do: %{person => get_in(fields, [person, "displayName"])}
+
+  defp issue_text(key, fields, m) do
+    resolved =
+      if is_binary(m["resolutiondate"]), do: String.slice(m["resolutiondate"], 0, 10)
+
+    parent_type = if m["parent_type"], do: " (#{m["parent_type"]})"
+    parent = if m["parent"], do: join(["#{m["parent"]}#{parent_type}", m["parent_summary"]], ": ")
+
+    header =
+      join(
+        [
+          join(["# #{key}", fields["summary"]], ": "),
+          labelled([
+            {"Type", m["issue_type"]},
+            {"Status", join([m["status"], m["resolution"]], ", ")},
+            {"Resolved", resolved}
+          ]),
+          labelled([{"Assignee", m["assignee"]}, {"Reporter", m["reporter"]}]),
+          labelled([{"Parent", parent}])
+        ],
+        "\n"
+      )
+
+    # The description's own headings go under the issue's `#` heading.
+    join([header, Adf.to_markdown(fields["description"], heading_offset: 1)], "\n\n")
+  end
+
+  defp labelled(pairs) do
+    pairs
+    |> Enum.reject(fn {_label, v} -> blank?(v) end)
+    |> Enum.map_join(" · ", fn {label, v} -> "#{label}: #{v}" end)
+  end
+
+  defp join(parts, separator), do: parts |> Enum.reject(&blank?/1) |> Enum.join(separator)
+
+  defp blank?(v), do: v in [nil, ""]
 
   # Retry-After may be absent, an HTTP-date (RFC-allowed), or garbage — none of
   # which are a delta-seconds integer. Parse defensively and fall back to 60s so a

@@ -1,9 +1,12 @@
 defmodule RetrievalNode.Ingest.Workers.JiraSync do
+  # Bounds one run. Above the moduledoc, which quotes it.
+  @max_pages 50
+
   @moduledoc """
   Watermark-driven "discover work" job for a Jira project. Append-only, same
-  shape as `Ingest.Workers.RepoSync`/`DriveSync`: fetches issues resolved
-  since the stored `resolutiondate_watermark` and stages one raw
-  `pending_chunks` row per issue — never touches `chunks` directly.
+  shape as `Ingest.Workers.RepoSync`/`DriveSync`: pages through the issues
+  resolved since the stored `resolutiondate_watermark` (`Ingest.Jira`) and
+  stages one raw `pending_chunks` row per issue — never touches `chunks` directly.
   `Ingest.SourceOwner` is the only process that does. No removal path today
   (Jira issues aren't removed the way a git path or Drive doc is) — but an
   issue whose text comes back binary (`Chunking.binary_content?/1`, a
@@ -12,14 +15,26 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   `PendingChunks.insert_raw_all/1`'s own binary guard, so any previously
   indexed chunks for it get reconciled away.
 
-  Staging the rows and advancing the watermark happen in ONE
+  Staging a page's rows and saving the cursor happen in ONE
   `Repo.transaction` (a plain write — this job's `unique` window on
   `source_id` makes it the sole writer of its cursor). After commit,
   `Ingest.SourceOwner.notify/1` wakes (or starts) the owner that applies the
   batch.
 
+  ## The cursor
+
+    * `resolutiondate_watermark` — the latest resolution date staged.
+    * `resume` — while a pass is unfinished: the next page token, and the
+      watermark the pass started from (`since`). A run takes at most
+      #{@max_pages} pages; the next one continues there. The watermark alone
+      can't do that: a pass starts a day before it, and more issues than one
+      run takes may have been resolved within that day.
+    * `fields` — the optional fields (`Ingest.Jira.optional_fields/0`) the
+      stored issues were rendered with. When the source's differ, every issue
+      is fetched again.
+
   A 429 returns `{:snooze, seconds}` (parsed from `Retry-After`) so rate
-  limits don't burn attempts.
+  limits don't burn attempts; the snoozed run continues from `resume`.
   """
   use Oban.Worker,
     queue: :sync,
@@ -57,18 +72,42 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
   defp sync(%Source{id: source_id} = source) do
     state = get_or_create_sync_state(source_id)
-    watermark = Map.get(state.cursor || %{}, "resolutiondate_watermark")
+    fields = Jira.enabled_fields(source.config)
+    cursor = cursor_for(state.cursor || %{}, fields)
 
-    case Jira.fetch_resolved(source.identifier, watermark) do
-      {:ok, []} ->
-        # No newly-resolved issues, but the sync succeeded — refresh
-        # last_synced_at (watermark unchanged) so status doesn't read stale.
-        mark_synced!(state)
-        SourceOwner.notify(source.id)
-        :ok
+    {since, page_token} =
+      case cursor do
+        %{"resume" => %{"since" => since, "page_token" => token}} -> {since, token}
+        _ -> {cursor["resolutiondate_watermark"], nil}
+      end
 
-      {:ok, issues} ->
-        ingest(source, state, issues)
+    run = %{state: state, cursor: cursor, fields: fields, since: since, page_token: page_token}
+    pull(source, run, 1)
+  end
+
+  # Turning optional fields on or off changes every issue's text: start over.
+  # The old watermark goes too, so an interrupted pass resumes inside the new one.
+  defp cursor_for(cursor, fields) do
+    if Map.get(cursor, "fields", []) == fields, do: cursor, else: %{"fields" => fields}
+  end
+
+  defp pull(source, run, page) do
+    case Jira.fetch_resolved_page(source.identifier, run.since, run.page_token, run.fields) do
+      {:ok, issues, next} ->
+        # A token handed back unchanged would repeat this page for ever.
+        next = if next != run.page_token, do: next
+        run = stage!(source, run, issues, next)
+
+        cond do
+          is_nil(next) ->
+            :ok
+
+          page >= @max_pages ->
+            Logger.info("source=#{source.name} has more issues; the next sync continues")
+
+          true ->
+            pull(source, run, page + 1)
+        end
 
       {:snooze, seconds} ->
         {:snooze, seconds}
@@ -77,31 +116,54 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
         not_configured(source, vars)
 
       {:error, reason} ->
-        {:error, reason}
+        failed(run, reason)
     end
   end
 
-  defp ingest(source, state, issues) do
+  # Jira refusing a request that carried a page token (expired, or issued for
+  # another query) would refuse it again: drop it, so the retry starts over from
+  # the watermark.
+  defp failed(%{page_token: token} = run, {:jira_http, status, _body} = reason)
+       when is_binary(token) and status in 400..499 do
+    run.state
+    |> SyncState.changeset(%{cursor: Map.delete(run.cursor, "resume")})
+    |> Repo.update!()
+
+    {:error, reason}
+  end
+
+  defp failed(_run, reason), do: {:error, reason}
+
+  defp stage!(source, run, issues, next) do
     rows = Enum.map(issues, &raw_row(source, &1))
+    cursor = advance(run.cursor, issues, run.since, next)
 
-    new_watermark =
-      issues
-      |> Enum.map(& &1.resolutiondate)
-      |> Enum.reject(&is_nil/1)
-      |> Enum.max(fn -> nil end)
-
-    {:ok, :ok} =
+    {:ok, state} =
       Repo.transaction(
         fn ->
           {:ok, _ids} = PendingChunks.insert_raw_all(rows)
-          advance_watermark!(state, new_watermark)
-          :ok
+          save_page!(run.state, cursor)
         end,
         timeout: PendingChunks.insert_timeout()
       )
 
     SourceOwner.notify(source.id)
-    :ok
+    %{run | state: state, cursor: cursor, page_token: next}
+  end
+
+  # The watermark never goes backwards: a pass starts a day before it.
+  defp advance(cursor, issues, since, next) do
+    dates = [cursor["resolutiondate_watermark"] | Enum.map(issues, & &1.resolutiondate)]
+
+    cursor =
+      case dates |> Enum.reject(&is_nil/1) |> Enum.max(fn -> nil end) do
+        nil -> cursor
+        watermark -> Map.put(cursor, "resolutiondate_watermark", watermark)
+      end
+
+    if next,
+      do: Map.put(cursor, "resume", %{"since" => since, "page_token" => next}),
+      else: Map.delete(cursor, "resume")
   end
 
   defp raw_row(source, issue) do
@@ -112,11 +174,11 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
         source: "jira",
         source_id: source.id,
         source_type: "jira_project",
-        lang: nil,
+        lang: "markdown",
         natural_key: "jira:#{issue.key}",
         content_hash: :crypto.hash(:sha256, issue.text) |> Base.encode16(case: :lower),
         raw_content: issue.text,
-        metadata: %{"issue_key" => issue.key, "resolutiondate" => issue.resolutiondate}
+        metadata: issue.metadata
       }
     end
   end
@@ -132,23 +194,10 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
     }
   end
 
-  defp mark_synced!(state) do
+  # Also for an empty page: a sync that found nothing new must not read stale.
+  defp save_page!(state, cursor) do
     state
-    |> SyncState.changeset(%{status: :idle, last_synced_at: DateTime.utc_now()})
-    |> Repo.update!()
-  end
-
-  # No new watermark (Jira returned only issues without a resolutiondate) — still
-  # refresh last_synced_at so a sync that staged work doesn't read stale.
-  defp advance_watermark!(state, nil), do: mark_synced!(state)
-
-  defp advance_watermark!(state, watermark) do
-    state
-    |> SyncState.changeset(%{
-      cursor: Map.put(state.cursor || %{}, "resolutiondate_watermark", watermark),
-      status: :idle,
-      last_synced_at: DateTime.utc_now()
-    })
+    |> SyncState.changeset(%{cursor: cursor, status: :idle, last_synced_at: DateTime.utc_now()})
     |> Repo.update!()
   end
 
