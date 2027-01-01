@@ -287,9 +287,14 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     |> Repo.all(timeout: PendingChunks.insert_timeout())
   end
 
-  # The range is for the index on paths: a source may have a great many chunks of code.
-  # Ids are numbers, so it holds in any collation.
-  defp under(kind) do
+  @doc """
+  Whether a row, by its `metadata`, is of a document of `kind`.
+
+  The range is for the index on paths: a source may have a great many chunks of code.
+  Ids are numbers, so it holds in any collation.
+  """
+  @spec under(String.t()) :: Ecto.Query.dynamic_expr()
+  def under(kind) do
     dynamic(
       [r],
       fragment("starts_with(?->>'path', ?)", r.metadata, ^"#{@root}#{kind}/") and
