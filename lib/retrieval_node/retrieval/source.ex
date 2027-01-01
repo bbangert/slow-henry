@@ -60,7 +60,17 @@ defmodule RetrievalNode.Retrieval.Source do
 
   @doc "Whether a clone url names its host, or is a `file:///path`."
   @spec host?(String.t()) :: boolean()
-  def host?(url), do: url |> hide_userinfo() |> String.match?(@url_with_host)
+  def host?(url) do
+    url = hide_userinfo(url)
+
+    String.match?(url, @url_with_host) and
+      ipv6?(Regex.run(~r{\A[a-z]+://(?:…@)?[[](.*?)[]]}, url))
+  end
+
+  defp ipv6?(nil), do: true
+
+  defp ipv6?([_url, address]),
+    do: match?({:ok, _}, address |> String.to_charlist() |> :inet.parse_ipv6strict_address())
 
   @doc """
   The identifier of a source as it can be shown: without the password (or token) that a

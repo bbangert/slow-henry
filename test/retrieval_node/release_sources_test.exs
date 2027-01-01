@@ -1,7 +1,9 @@
 defmodule RetrievalNode.ReleaseSourcesTest do
   # Covers sync_sources/1 only: apply_sources/1's boot half rewrites global
   # application env, so it is exercised against a real release instead.
-  use RetrievalNode.DataCase, async: true
+  # async: false: the sandbox holds the lock of `SourcesFile.apply/1` until a test ends,
+  # so beside SourcesFileTest, with the same url, the two could wait for each other.
+  use RetrievalNode.DataCase, async: false
   use Oban.Testing, repo: RetrievalNode.Repo
 
   import ExUnit.CaptureIO

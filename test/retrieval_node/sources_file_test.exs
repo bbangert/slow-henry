@@ -71,6 +71,8 @@ defmodule RetrievalNode.SourcesFileTest do
             {git.("a", "https:///a.git"), "invalid url"},
             {git.("a", "ssh://git@/a.git"), "invalid url"},
             {git.("a", "file://"), "invalid url"},
+            {git.("a", "https://[dead]/a.git"), "invalid url"},
+            {git.("a", "https://u@[abc:deadbeef]:1/a.git"), "invalid url"},
             {~s([[git]]\nname = "a"\nurl = "file:me:s3cret://x@h"\n), "invalid url"},
             {~s([[git]]\nname = "a"\nurl = "x://me:s3cret@h"\n), "invalid url"},
             {~s([git]\ntoken = "s3cret"\n), "array of tables"},
@@ -101,8 +103,9 @@ defmodule RetrievalNode.SourcesFileTest do
     end
 
     test "takes every usual form of url" do
-      for url <- ~w(https://h/a https://h:8443/a https://me:p:w/d@h:1/a https://@h/a
-                    ssh://git@h:22/~me/a.git ssh://git@[::1]:22/a git://h/a file:///srv/a:b.git) do
+      for url <-
+            ~w(https://h/a https://h:8443/a https://me:p:w/d@h:1/a https://@h/a
+                    ssh://git@h:22/~me/a.git ssh://git@[::1]:22/a https://[2001:db8:0:0:0:0:0:1]/a git://h/a file:///srv/a:b.git) do
         assert {:ok, [%{identifier: ^url}]} = SourcesFile.parse(%{"git" => [git("a", url)]})
       end
     end
