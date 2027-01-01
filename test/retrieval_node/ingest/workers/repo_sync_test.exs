@@ -65,6 +65,136 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
     assert state.cursor["last_sha"] == head
   end
 
+  describe "exclude" do
+    @tree [
+      {"app/core.py", "core = 1\n"},
+      {"app/parts/cloud/api.py", "api = 1\n"},
+      {"app/parts/hue/light.py", "light = 1\n"}
+    ]
+    @exclude ["app/parts/*", "!app/parts/cloud"]
+
+    defp commit_tree(src, files) do
+      for {path, _} <- files, do: src |> Path.join(Path.dirname(path)) |> File.mkdir_p!()
+      commit(src, files)
+    end
+
+    defp exclude!(source, patterns),
+      do: source |> Ecto.Changeset.change(config: %{"exclude" => patterns}) |> Repo.update!()
+
+    # `[{status, path}]` of what one sync stages.
+    defp sync_staged(source, args \\ %{}) do
+      Repo.delete_all(PendingChunk)
+      assert :ok = perform_job(RepoSync, Map.put(args, "source_id", source.id))
+
+      Repo.all(from p in PendingChunk, select: {p.status, fragment("?->>'path'", p.metadata)})
+      |> Enum.sort()
+    end
+
+    test "excluded paths are not staged, on a first sync or a later one", ctx do
+      exclude!(ctx.source, @exclude)
+      commit_tree(ctx.src, @tree)
+
+      assert sync_staged(ctx.source) == [
+               {"raw", "app/core.py"},
+               {"raw", "app/parts/cloud/api.py"}
+             ]
+
+      commit_tree(ctx.src, [{"app/parts/hue/light.py", "light = 2\n"}])
+      assert sync_staged(ctx.source) == []
+    end
+
+    test "changing it updates the index with no new commit, once", ctx do
+      commit_tree(ctx.src, @tree)
+      assert length(sync_staged(ctx.source)) == 3
+
+      exclude!(ctx.source, @exclude)
+      assert sync_staged(ctx.source) == [{"deleted", "app/parts/hue/light.py"}]
+      assert sync_staged(ctx.source) == []
+
+      exclude!(ctx.source, ["app/core.py"])
+
+      assert sync_staged(ctx.source) == [
+               {"deleted", "app/core.py"},
+               {"raw", "app/parts/hue/light.py"}
+             ]
+
+      exclude!(ctx.source, [])
+      assert sync_staged(ctx.source) == [{"raw", "app/core.py"}]
+    end
+
+    test "changing it along with commits: each path ends up where it belongs", ctx do
+      commit_tree(ctx.src, @tree ++ [{"app/parts/old.py", "old = 1\n"}])
+      sync_staged(ctx.source)
+
+      exclude!(ctx.source, @exclude)
+      File.rm!(Path.join(ctx.src, "app/parts/old.py"))
+
+      commit_tree(ctx.src, [
+        {"app/parts/hue/light.py", "light = 2\n"},
+        {"app/parts/hue/new.py", "new = 1\n"},
+        {"app/core.py", "core = 2\n"}
+      ])
+
+      assert sync_staged(ctx.source) == [
+               {"deleted", "app/parts/hue/light.py"},
+               # Never indexed: its deletion finds nothing.
+               {"deleted", "app/parts/hue/new.py"},
+               {"deleted", "app/parts/old.py"},
+               {"raw", "app/core.py"}
+             ]
+    end
+
+    test "a rename across the boundary, and a path both modified and re-included", ctx do
+      exclude!(ctx.source, @exclude)
+      commit_tree(ctx.src, @tree)
+      sync_staged(ctx.source)
+
+      git!(ctx.src, ["mv", "app/core.py", "app/parts/hue/core.py"])
+      commit(ctx.src, [])
+      assert sync_staged(ctx.source) == [{"deleted", "app/core.py"}]
+
+      git!(ctx.src, ["mv", "app/parts/hue/core.py", "app/core.py"])
+      commit(ctx.src, [])
+
+      assert sync_staged(ctx.source) == [
+               {"deleted", "app/parts/hue/core.py"},
+               {"raw", "app/core.py"}
+             ]
+
+      exclude!(ctx.source, [])
+      commit_tree(ctx.src, [{"app/parts/hue/light.py", "light = 2\n"}])
+
+      # Staged for both reasons; the owner keeps the newest row per file.
+      assert ctx.source |> sync_staged() |> Enum.uniq() == [{"raw", "app/parts/hue/light.py"}]
+    end
+
+    test "a full sync stages no excluded path and reconciles those still indexed", ctx do
+      commit_tree(ctx.src, @tree)
+      sync_staged(ctx.source)
+
+      Repo.insert!(%Chunk{
+        source_id: ctx.source.id,
+        source_type: :git_repo,
+        chunk_key: "k1",
+        content_hash: "h",
+        content: "light = 1",
+        context_breadcrumb: "app/parts/hue/light.py",
+        metadata: %{"path" => "app/parts/hue/light.py"}
+      })
+
+      exclude!(ctx.source, @exclude)
+
+      assert sync_staged(ctx.source, %{"full" => true}) == [
+               {"deleted", "app/parts/hue/light.py"},
+               {"raw", "app/core.py"},
+               {"raw", "app/parts/cloud/api.py"}
+             ]
+
+      # The cursor knows the new patterns: nothing is left to do.
+      assert sync_staged(ctx.source) == []
+    end
+  end
+
   test "stages a language for docs and config files, none for unknown code", ctx do
     expected = %{
       "README.md" => "markdown",

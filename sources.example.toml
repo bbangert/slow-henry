@@ -22,6 +22,14 @@ name = "old-repo"
 url = "https://github.com/my-org/old-repo.git"
 active = false
 
+# Part of a big repo. `exclude` is .gitignore-style, anchored at the repo root:
+# `*` stays within a directory, `**` crosses them, a directory covers all of it,
+# `!` re-includes, and the last match wins (`[` and `]` are literal). Changing it updates the index. Only
+# search is affected: the MCP grep and file tools still see the whole repo.
+[[git]]
+name = "core"
+url = "https://github.com/home-assistant/core.git"
+exclude = ["homeassistant/components/*", "!homeassistant/components/cloud"]
 
 # Resolved issues of a Jira project. Needs JIRA_BASE_URL, JIRA_EMAIL and
 # JIRA_API_TOKEN in the server's environment.
