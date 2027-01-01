@@ -3,9 +3,9 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   Documents of a git source that are not files of its repository: what GitHub
   holds beside the code (today pull requests, `Workers.PullRequestSync`).
 
-  Each has a **virtual path**, `.git/<kind>/<id>` (`.git/pulls/12`). Git refuses a
-  tree entry named `.git`, so no file of the repository can have the same one.
-  `RepoSync` leaves every virtual path alone, and `exclude` doesn't apply to them.
+  Each has a **virtual path**, `.git/<kind>/<id>` (`.git/pulls/12`). Git doesn't
+  check out a path under `.git`, and `RepoSync` ignores one in a repository, so no
+  file can take the place of a document. `exclude` doesn't apply to them.
 
   `pull/3` walks a GitHub listing and stages its rows; like every sync it never
   touches `chunks`, which only `SourceOwner` writes.
@@ -27,7 +27,6 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
 
   import Ecto.Query
 
-  alias RetrievalNode.Chunking
   alias RetrievalNode.Ingest.{PendingChunks, SourceOwner, SyncCursor}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
@@ -139,17 +138,13 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   """
   @spec row(Source.t(), String.t(), String.t(), map()) :: map()
   def row(source, path, text, %{"name" => _} = metadata) do
-    if Chunking.binary_content?(text) do
-      deletion_row(source, path)
-    else
-      source
-      |> identity(path, metadata)
-      |> Map.merge(%{
-        lang: "markdown",
-        content_hash: sha256([text, Jason.encode!(metadata)]),
-        raw_content: text
-      })
-    end
+    source
+    |> identity(path, metadata)
+    |> Map.merge(%{
+      lang: "markdown",
+      content_hash: sha256([text, Jason.encode!(metadata)]),
+      raw_content: text
+    })
   end
 
   defp deletion_row(source, path),

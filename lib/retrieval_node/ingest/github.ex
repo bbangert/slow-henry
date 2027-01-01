@@ -7,7 +7,10 @@ defmodule RetrievalNode.Ingest.GitHub do
   failing) in a repository the token can't see, and doesn't follow a rename.
 
   A document is the title, who wrote it and when it was merged, the description,
-  then the comments and the reviews that have a text. Left out of the discussion
+  then the comments and the reviews that have a text, up to 256 KB: anyone can
+  comment on a public repository, and an oversized document would not be indexed at
+  all. The comments on lines of the diff are not read. What people wrote is not
+  escaped, so a text can imitate a review; `reviewers` is what GitHub says. Left out of the discussion
   and of `reviewers`: bots, AI reviewers, comments hidden on GitHub, and the
   token owner's own reviews not submitted yet, which only they can see.
 
@@ -17,11 +20,15 @@ defmodule RetrievalNode.Ingest.GitHub do
 
   alias RetrievalNode.GitHub.Client
 
-  # GitHub allows 100, but stops a query after 10 seconds.
-  @page_sizes [25, 5, 1]
+  # {pull requests, comments, reviews} per request. GitHub allows 100 of each, but
+  # stops a query after 10 seconds: then the next, smaller, size is tried.
+  @page_sizes [{25, 100, 50}, {5, 100, 50}, {1, 100, 50}, {1, 10, 10}]
+  # As much as `RepoSync` indexes of a file.
+  @max_bytes 256 * 1024
 
   @pull_requests """
-  query($owner: String!, $name: String!, $first: Int!, $after: String) {
+  query($owner: String!, $name: String!, $after: String,
+        $first: Int!, $comments: Int!, $reviews: Int!) {
     repository(owner: $owner, name: $name) {
       items: pullRequests(states: MERGED, first: $first, after: $after,
                           orderBy: {field: UPDATED_AT, direction: DESC}) {
@@ -29,8 +36,8 @@ defmodule RetrievalNode.Ingest.GitHub do
         nodes {
           number title body url mergedAt updatedAt
           author { login __typename }
-          comments(first: 100) { nodes { body isMinimized author { login __typename } } }
-          reviews(first: 50) { nodes { body state isMinimized author { login __typename } } }
+          comments(first: $comments) { nodes { body isMinimized author { login __typename } } }
+          reviews(first: $reviews) { nodes { body state isMinimized author { login __typename } } }
         }
       }
     }
@@ -64,8 +71,15 @@ defmodule RetrievalNode.Ingest.GitHub do
          do: {:ok, Enum.map(nodes, &pull_request(repo, &1)), next}
   end
 
-  defp page(query, {owner, name} = repo, after_cursor, [first | smaller]) do
-    variables = %{owner: owner, name: name, first: first, after: after_cursor}
+  defp page(query, {owner, name} = repo, after_cursor, [{first, comments, reviews} | smaller]) do
+    variables = %{
+      owner: owner,
+      name: name,
+      after: after_cursor,
+      first: first,
+      comments: comments,
+      reviews: reviews
+    }
 
     case Client.graphql(query, variables) do
       {:ok, %{"repository" => %{"items" => %{"nodes" => nodes, "pageInfo" => info}}}} ->
@@ -108,30 +122,38 @@ defmodule RetrievalNode.Ingest.GitHub do
 
   defp render({owner, name}, node) do
     header =
-      "# #{node["title"]}\n\n" <>
+      "# #{text(node["title"])}\n\n" <>
         "Pull request ##{node["number"]} in #{owner}/#{name} by @#{login(node["author"])}, " <>
         "merged #{String.slice(node["mergedAt"] || "", 0, 10)}"
 
-    sections = [
-      header,
-      text(node["body"]),
-      section("Comments", discussion(node, "comments"), &"@#{login(&1["author"])}"),
-      section(
-        "Reviews",
-        discussion(node, "reviews"),
-        &"@#{login(&1["author"])} (#{&1["state"] |> String.downcase() |> String.replace("_", " ")})"
-      )
-    ]
+    intro = Enum.join([header | List.delete([text(node["body"])], "")], "\n\n")
+    comments = entries(node, "comments", &"@#{login(&1["author"])}")
+    reviews = entries(node, "reviews", &"@#{login(&1["author"])} (#{verdict(&1["state"])})")
+    {reviews, left} = fit(reviews, @max_bytes - byte_size(intro))
+    {comments, _left} = fit(comments, left)
 
-    (sections |> Enum.reject(&(&1 in [nil, ""])) |> Enum.join("\n\n")) <> "\n"
+    Enum.join([intro | section("Comments", comments) ++ section("Reviews", reviews)], "\n\n") <>
+      "\n"
   end
 
-  defp section(title, items, who) do
-    case for item <- items, (body = text(item["body"])) != "", do: "**#{who.(item)}:** #{body}" do
-      [] -> nil
-      entries -> Enum.join(["## #{title}" | entries], "\n\n")
-    end
+  defp entries(node, key, who) do
+    for item <- discussion(node, key),
+        body = text(item["body"]),
+        body != "",
+        do: "**#{who.(item)}:** #{body}"
   end
+
+  # The entries in order, without those there is no room `left` for.
+  defp fit(entries, left) do
+    Enum.flat_map_reduce(entries, left, fn entry, left ->
+      if byte_size(entry) <= left, do: {[entry], left - byte_size(entry)}, else: {[], left}
+    end)
+  end
+
+  defp section(_title, []), do: []
+  defp section(title, entries), do: ["## #{title}" | entries]
+
+  defp verdict(state), do: state |> String.downcase() |> String.replace("_", " ")
 
   defp discussion(node, key) do
     Enum.reject(get_in(node, [key, "nodes"]) || [], fn item ->
@@ -151,7 +173,11 @@ defmodule RetrievalNode.Ingest.GitHub do
   defp login(%{"login" => login}), do: login
   defp login(_), do: "ghost"
 
-  # Text typed on github.com has Windows line endings.
+  # Text typed on github.com has Windows line endings. A NUL would make the document
+  # count as binary.
   defp text(nil), do: ""
-  defp text(body), do: body |> String.replace("\r\n", "\n") |> String.trim()
+  defp text(body), do: body |> String.replace(["\r\n", "\0"], &newline/1) |> String.trim()
+
+  defp newline("\r\n"), do: "\n"
+  defp newline(_nul), do: ""
 end

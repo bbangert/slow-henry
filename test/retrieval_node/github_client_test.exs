@@ -85,7 +85,7 @@ defmodule RetrievalNode.GitHubClientTest do
              answer(200, errors("X", "`abc` does not appear to be a valid cursor."))
 
     assert {:error, {:github, "Something broke"}} = answer(200, errors(nil, "Something broke"))
-    assert {:error, {:github_http, 403, "SSO needed"}} = answer(403, %{"message" => "SSO needed"})
+    assert {:error, {:github_access, "SSO needed"}} = answer(403, %{"message" => "SSO needed"})
   end
 
   test "partial data with an error is a failure" do
@@ -106,6 +106,17 @@ defmodule RetrievalNode.GitHubClientTest do
       assert byte_size(inspect(error)) < 500
       refute inspect(error) =~ @token
     end
+  end
+
+  test "an invalid token is not quoted in the error" do
+    Application.put_env(:retrieval_node, :github, token: "github_pat_old\ngithub_pat_new")
+    {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(socket)
+    # No plug: the real HTTP client refuses the header.
+    Application.put_env(:retrieval_node, :github_req_options, url: "http://127.0.0.1:#{port}")
+
+    assert {:error, {:github_request, _}} = error = Client.graphql("q", %{})
+    refute inspect(error) =~ "github_pat"
   end
 
   test "repo/1 reads the owner and the name of a github.com clone URL only" do

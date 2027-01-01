@@ -33,7 +33,7 @@ exclude = ["homeassistant/components/*", "!homeassistant/components/cloud"]
 
 # Also index the merged pull requests of a github.com repo: title, description,
 # comments and reviews, with the author and reviewers. Needs GITHUB_TOKEN, also
-# for a public repo. Turning it off removes them from the index.
+# for a public repo. Turned off, the next sync removes them from the index.
 [[git]]
 name = "app"
 url = "https://github.com/my-org/app.git"

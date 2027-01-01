@@ -10,7 +10,7 @@ defmodule RetrievalNode.Embedding.ReembedTest do
   alias RetrievalNode.Embedding.{LlamaCppSidecarImpl, NxServingImpl, Reembed, StubImpl}
   alias RetrievalNode.Embedding.SwitchableImpl
   alias RetrievalNode.Ingest.{PendingChunks, SourceOwner}
-  alias RetrievalNode.Ingest.Workers.{ReembedSync, RepoSync}
+  alias RetrievalNode.Ingest.Workers.{PullRequestSync, ReembedSync, RepoSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
 
@@ -441,6 +441,22 @@ defmodule RetrievalNode.Embedding.ReembedTest do
 
       assert {:snooze, seconds} = Reembed.hand_over(source.id)
       assert seconds > 0
+    end
+
+    test "gets its pull requests re-chunked too, once neither sync is running" do
+      source = source(source_type: :git_repo, config: %{"pull_requests" => true})
+      chunk(source, "text")
+      switch_profile()
+
+      {:ok, job} = Oban.insert(PullRequestSync.new(%{"source_id" => source.id}))
+      Repo.update_all(where(Oban.Job, id: ^job.id), set: [state: "executing"])
+      assert {:snooze, _} = Reembed.hand_over(source.id)
+      refute_enqueued(worker: RepoSync)
+
+      Repo.delete!(job)
+      assert Reembed.hand_over(source.id) == :ok
+      assert_enqueued(worker: RepoSync, args: %{source_id: source.id, full: true})
+      assert_enqueued(worker: PullRequestSync, args: %{source_id: source.id, rechunk: true})
     end
   end
 

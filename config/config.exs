@@ -55,9 +55,9 @@ config :retrieval_node, Oban,
   plugins: [
     {Oban.Plugins.Pruner, max_age: 60 * 60 * 24 * 14},
     {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(20)},
-    # Cron fans out per source kind (RepoSync */15, JiraSync hourly, DriveSync */30)
-    # via SyncScheduler, since source ids are dynamic. Only active when Oban is in
-    # the supervision tree (Phase 8); disabled in :test.
+    # Cron fans out per source kind (RepoSync */15, JiraSync and PullRequestSync
+    # hourly, DriveSync */30) via SyncScheduler, since source ids are dynamic. Only
+    # active when Oban is in the supervision tree (Phase 8); disabled in :test.
     {Oban.Plugins.Cron,
      crontab: [
        {"*/15 * * * *", RetrievalNode.Ingest.Workers.SyncScheduler, args: %{"kind" => "git"}},

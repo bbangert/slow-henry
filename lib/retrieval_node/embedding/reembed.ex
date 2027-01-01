@@ -11,7 +11,8 @@ defmodule RetrievalNode.Embedding.Reembed do
   calls `hand_over/1` for each source with stale chunks:
 
     * a syncable git source gets a full `RepoSync`: every file is re-staged and
-      `FileIngest` re-embeds the stale chunks from exactly the input ingest uses;
+      `FileIngest` re-embeds the stale chunks from exactly the input ingest uses.
+      Its pull requests, which are no files, get a re-chunking `PullRequestSync`;
     * any other source (Jira, Drive, inactive or denied git) has no content to
       re-stage, so it gets one `"reembed"` row in its `pending_chunks` mailbox,
       and its owner re-embeds the stored chunks a batch at a time (`apply/1`).
@@ -34,7 +35,7 @@ defmodule RetrievalNode.Embedding.Reembed do
   alias RetrievalNode.Embedding.Rejected
   alias RetrievalNode.Ingest
   alias RetrievalNode.Ingest.{PendingChunks, SourceOwner}
-  alias RetrievalNode.Ingest.Workers.ReembedSync
+  alias RetrievalNode.Ingest.Workers.{PullRequestSync, ReembedSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
 
@@ -125,11 +126,18 @@ defmodule RetrievalNode.Embedding.Reembed do
     end
   end
 
+  # Waits for a running pull request sync before queuing anything: both syncs start
+  # over each time this asks for them.
   defp full_resync(source) do
-    case Ingest.force_full_resync_git_source(source) do
-      {:ok, %{busy: []}} -> :ok
-      {:ok, _busy} -> {:snooze, @busy_snooze_s}
+    due = Source |> where(id: ^source.id) |> PullRequestSync.due() |> Repo.all()
+
+    with false <- due != [] and PullRequestSync.running?(source.id),
+         {:ok, %{busy: []}} <- Ingest.force_full_resync_git_source(source),
+         {:ok, %{busy: []}} <- Ingest.enqueue_resync(due, PullRequestSync, %{"rechunk" => true}) do
+      :ok
+    else
       {:error, reason} -> {:error, reason}
+      _busy -> {:snooze, @busy_snooze_s}
     end
   end
 

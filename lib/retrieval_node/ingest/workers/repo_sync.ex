@@ -195,6 +195,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
     with {:ok, changed} <- GitMirror.changed_entries(slug, last_sha, new_sha),
          {:ok, moved} <- refiltered_entries(slug, last_sha, new_sha, excludes),
          entries = changed |> drop_excluded(elem(excludes, 1)) |> add_moved(moved),
+         entries = Enum.reject(entries, fn {_status, path} -> GitHubDocs.virtual?(path) end),
          {:ok, rows} <- diff_rows(source, slug, entries, new_sha, full?) do
       stage_and_advance(
         source,
@@ -312,7 +313,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
   # Paths present at HEAD are never touched here: skip rules (binary,
   # lockfile, oversized) already stage their own deletion in raw_row/5, so the
   # index follows the current rules; unreadable-but-present files stay as-is.
-  # Virtual paths (`GitHubDocs`) are never at HEAD: another worker owns those.
+  # Virtual paths (`GitHubDocs`) belong to another worker.
   defp stale_deletion_rows(source, slug, head_entries) do
     at_head = MapSet.new(head_entries, &elem(&1, 1))
 

@@ -6,7 +6,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
   import ExUnit.CaptureLog
 
-  alias RetrievalNode.Ingest.{FileIngest, PendingChunks, Rechunk, SyncCursor}
+  alias RetrievalNode.Ingest.{FileIngest, GitHubDocs, PendingChunks, Rechunk, SyncCursor}
   alias RetrievalNode.Ingest.Workers.{PullRequestSync, RepoSync, SyncScheduler}
   alias RetrievalNode.Inventory
   alias RetrievalNode.Repo
@@ -213,20 +213,63 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     assert cursor(source) == %{"pass" => %{}}
   end
 
+  test "a later pass whose cursor died goes back to where it began", %{source: source} do
+    begun = %{"until" => "2026-02-01T00:00:00Z", "force" => true}
+    page = Map.merge(begun, %{"after" => "2", "newest" => "2026-02-09T00:00:00Z"})
+    cursor = %{"watermark" => "2026-02-01T00:05:00Z", "pass" => page}
+    SyncCursor.put!(source.id, %{"pull_requests" => cursor})
+
+    # GitHub hands back the cursor it was given.
+    info = %{"hasNextPage" => true, "endCursor" => "2"}
+    answer = %{"repository" => %{"items" => %{"nodes" => [], "pageInfo" => info}}}
+    Req.Test.stub(__MODULE__, &Req.Test.json(&1, %{"data" => answer}))
+
+    assert {:error, :invalid_cursor} = sync(source)
+    assert cursor(source) == %{cursor | "pass" => begun}
+  end
+
+  test "a pass starts a little before the watermark", %{source: source} do
+    SyncCursor.put!(source.id, %{"pull_requests" => %{"watermark" => "2026-02-01T00:10:00Z"}})
+    times = [{1, "00:04:59"}, {2, "00:05:00"}, {3, "00:10:00"}]
+    serve(for {n, time} <- times, do: pr(n, "2026-02-01T#{time}Z"))
+    assert :ok = sync(source)
+    assert take_staged(source) == [3, 2]
+  end
+
   test "a page GitHub gives up on is asked for again, smaller", %{source: source} do
     parent = self()
 
     Req.Test.stub(__MODULE__, fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
-      send(parent, {:first, Jason.decode!(body)["variables"]["first"]})
+
+      case Jason.decode!(body)["variables"] do
+        %{"first" => 25} ->
+          Plug.Conn.send_resp(conn, 502, "")
+
+        %{"first" => 5} ->
+          info = %{"hasNextPage" => false, "endCursor" => nil}
+          nodes = [pr(1, "2026-02-01T00:00:00Z")]
+          answer = %{"repository" => %{"items" => %{"nodes" => nodes, "pageInfo" => info}}}
+          Req.Test.json(conn, %{"data" => answer})
+      end
+    end)
+
+    assert :ok = sync(source)
+    assert take_staged(source) == [1]
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      variables = Jason.decode!(body)["variables"]
+      send(parent, {:size, variables["first"], variables["comments"]})
       Plug.Conn.send_resp(conn, 504, "")
     end)
 
     assert {:error, :too_costly} = sync(source)
-    assert_received {:first, 25}
-    assert_received {:first, 5}
-    assert_received {:first, 1}
-    refute_received {:first, _}
+
+    for {first, comments} <- [{25, 100}, {5, 100}, {1, 100}, {1, 10}],
+        do: assert_received({:size, ^first, ^comments})
+
+    refute_received {:size, _, _}
   end
 
   test "renders what people said; leaves out bots, hidden and unsubmitted text", %{source: source} do
@@ -278,7 +321,41 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     assert before.content_hash != later.content_hash
   end
 
+  test "no amount or kind of comment keeps a pull request out of the index", %{source: source} do
+    comments = for n <- 1..40, do: %{"body" => "#{n} " <> String.duplicate("word ", 13_000)}
+    review = %{"body" => "Ship it", "state" => "APPROVED", "author" => user("carol")}
+
+    serve([
+      pr(1, "2026-02-01T00:00:00Z", %{
+        "body" => "Why\0 not.",
+        "comments" => %{"nodes" => comments ++ [%{"body" => "The last one"}]},
+        "reviews" => %{"nodes" => [review]}
+      })
+    ])
+
+    assert :ok = sync(source)
+    assert [%{status: "raw", raw_content: text}] = staged(source)
+    assert byte_size(text) in 190_000..263_000
+    for kept <- ["Why not.", "1 word", "The last one", "Ship it"], do: assert(text =~ kept)
+  end
+
+  test "only a path under .git is virtual" do
+    refute GitHubDocs.virtual?("pulls/1")
+    refute GitHubDocs.virtual?(".github/pulls/1")
+    refute GitHubDocs.virtual?(nil)
+    assert GitHubDocs.virtual?(GitHubDocs.path("pulls", 1))
+  end
+
+  # gitleaks, when it works, misses a plain password in prose: the other scan must
+  # run too. CI has no gitleaks, and would pass without it.
+  defp gitleaks_finding_nothing! do
+    prev = Application.get_env(:retrieval_node, :gitleaks_cmd)
+    Application.put_env(:retrieval_node, :gitleaks_cmd, "true")
+    on_exit(fn -> Application.put_env(:retrieval_node, :gitleaks_cmd, prev) end)
+  end
+
   test "nothing of a secret in a title, a description or a comment is indexed", %{source: source} do
+    gitleaks_finding_nothing!()
     key = "AKIA1234567890ABCDEF"
 
     serve([

@@ -605,6 +605,19 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
                SyncCursor.state!(ctx.source.id).cursor
     end
 
+    test "a path under .git in the repository can't pass for a GitHub document", ctx do
+      commit(ctx.src, [{"a.py", "def a(): pass\n"}])
+      # Git refuses to add one, but not to clone one.
+      tree = git!(ctx.src, ["rev-parse", "HEAD^{tree}"]) |> String.trim()
+      pipe = ~s(printf '040000 tree #{tree}\\t.git\\n' | git mktree)
+      {forged, 0} = System.cmd("sh", ["-c", pipe], cd: ctx.src)
+      head = git!(ctx.src, ["commit-tree", String.trim(forged), "-m", "x"]) |> String.trim()
+      git!(ctx.src, ["update-ref", "HEAD", head])
+
+      sync_and_drain(ctx, %{"full" => true})
+      assert indexed_paths(ctx) == []
+    end
+
     test "a rename removes the old path and indexes the new one on a full sync", ctx do
       commit(ctx.src, [{"old.py", "def moved(): pass\n"}])
       sync_and_drain(ctx)

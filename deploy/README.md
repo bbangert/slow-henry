@@ -344,12 +344,13 @@ That needs the token even for a public repository, and a fine-grained one also
 needs read-only **Pull requests** on a private one. They are synced hourly,
 through GitHub's GraphQL API. The first sync reads the whole history: 25 pull
 requests per request, 500 per run, then the job continues where it stopped. A
-rate limit makes it wait. At most 100 comments and 50 reviews of a pull request
-are indexed. Turning the option off removes them from the index.
+rate limit makes it wait. Of each, the first 100 comments and 50 reviews are
+indexed, but not the comments on lines of the diff. After the option is turned
+off, the next sync removes them from the index.
 
 The token is read at startup, so restart the server to change it. A repository
 it can't read fails its syncs with a warning that names the repository; the
-error is also on the `RepoSync` job. Fine-grained tokens can expire: note the
+error is also on the `RepoSync` or `PullRequestSync` job. Fine-grained tokens can expire: note the
 date.
 
 #### Other hosts

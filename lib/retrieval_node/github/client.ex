@@ -49,9 +49,14 @@ defmodule RetrievalNode.GitHub.Client do
         refused(resp)
 
       {:error, exception} ->
-        {:error, {:github_request, truncate(Exception.message(exception))}}
+        {:error, {:github_request, reason(exception)}}
     end
   end
+
+  # Only a connection error says why. Others may quote what was sent: an invalid
+  # header's message holds the token.
+  defp reason(%Req.TransportError{reason: reason}), do: reason
+  defp reason(%struct{}), do: struct
 
   defp refused(%{status: 401}),
     do: {:error, {:github_access, "GitHub refused GITHUB_TOKEN (expired or revoked?)"}}
@@ -60,9 +65,11 @@ defmodule RetrievalNode.GitHub.Client do
   defp refused(%{status: 429} = resp), do: {:snooze, wait(resp)}
 
   defp refused(%{status: status, body: body} = resp) do
-    if status == 403 and rate_limited?(resp, message(body)),
-      do: {:snooze, wait(resp)},
-      else: {:error, {:github_http, status, excerpt(body)}}
+    cond do
+      status != 403 -> {:error, {:github_http, status, excerpt(body)}}
+      rate_limited?(resp, message(body)) -> {:snooze, wait(resp)}
+      true -> {:error, {:github_access, excerpt(body)}}
+    end
   end
 
   defp failed(resp, errors) do
@@ -134,7 +141,7 @@ defmodule RetrievalNode.GitHub.Client do
       auth: fn -> {:bearer, GitHub.token() || ""} end,
       retry: false,
       redirect: false,
-      finch: RetrievalNode.Finch
+      finch: [name: RetrievalNode.Finch]
     ]
     |> Keyword.merge(Application.get_env(:retrieval_node, :github_req_options, []))
     |> Req.new()

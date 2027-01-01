@@ -52,6 +52,16 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
           fragment("jsonb_exists(?, ?)", st.cursor, ^@key)
   end
 
+  @doc "Whether the source's sync is executing now."
+  @spec running?(binary()) :: boolean()
+  def running?(source_id) do
+    Repo.exists?(
+      from j in Oban.Job,
+        where: j.worker == ^inspect(__MODULE__) and j.state == "executing",
+        where: fragment("?->>'source_id'", j.args) == ^source_id
+    )
+  end
+
   @impl Oban.Worker
   def timeout(_job), do: :timer.minutes(18)
 
