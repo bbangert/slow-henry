@@ -23,6 +23,11 @@ defmodule RetrievalNode.SourcesFile do
       include = ["0AbC...", "1xYz..."]              # shared drives and folders, by id
       # active = false
 
+      [[drive.include_labels]]                      # only Docs that pass every filter
+      label = "Classification"                      # title of a Drive label
+      values = ["Public", "Internal"]               # the choices that pass (default none)
+      unlabeled = true                              # so do Docs without it (default false)
+
   Credentials are not in the file: see `Ingest.Jira` and `Ingest.Drive`. An
   entry without them is still registered; its syncs are cancelled with a
   warning naming the missing variables.
@@ -493,11 +498,12 @@ defmodule RetrievalNode.SourcesFile do
     shared = Map.get(table, "shared_with_me", false)
     include = Map.get(table, "include", [])
 
-    keys = ~w(my_drive shared_with_me include)
+    keys = ~w(my_drive shared_with_me include include_labels)
 
     with {:ok, entry} <- build(table, keys, :drive_folder, @drive_identifier, "Google Drive"),
          :ok <- drive_flags(my_drive, shared),
-         :ok <- drive_include(include) do
+         :ok <- drive_include(include),
+         {:ok, filters} <- label_filters(Map.get(table, "include_labels", [])) do
       if my_drive or shared or include != [] do
         config = %{
           "my_drive" => my_drive,
@@ -505,7 +511,7 @@ defmodule RetrievalNode.SourcesFile do
           "include" => Enum.sort(include)
         }
 
-        {:ok, Map.put(entry, :config, config)}
+        {:ok, Map.put(entry, :config, Map.merge(config, label_config(filters)))}
       else
         {:error, "nothing to index: my_drive and shared_with_me are off, and include is empty"}
       end
@@ -530,6 +536,53 @@ defmodule RetrievalNode.SourcesFile do
   # "root" is an alias for the account's own drive, which no file is ever below:
   # that is `my_drive`.
   defp drive_id?(id), do: is_binary(id) and id != "root" and Regex.match?(@drive_id_format, id)
+
+  # No key without filters, as in a config from before there were any.
+  defp label_config([]), do: %{}
+  defp label_config(filters), do: %{"include_labels" => filters}
+
+  defp label_filters(tables) when is_list(tables) do
+    with {:ok, filters} <- map_while(tables, &label_filter/1) do
+      case filters -- Enum.uniq_by(filters, &String.downcase(&1["label"])) do
+        [] -> {:ok, Enum.sort(filters)}
+        [twice | _] -> {:error, "two `include_labels` for #{inspect(twice["label"])}"}
+      end
+    end
+  end
+
+  defp label_filters(_),
+    do: {:error, "`include_labels` must be an array of tables ([[drive.include_labels]])"}
+
+  defp label_filter(%{"label" => label} = table) when is_binary(label) do
+    values = Map.get(table, "values", [])
+    unlabeled = Map.get(table, "unlabeled", false)
+    unknown = Map.keys(table) -- ~w(label values unlabeled)
+
+    problem =
+      cond do
+        unknown != [] -> "unknown key(s) #{Enum.join(unknown, ", ")}"
+        String.trim(label) == "" -> "`label` is empty"
+        not names?(values) -> "`values` must be a list of the label's choices"
+        not is_boolean(unlabeled) -> "`unlabeled` must be true or false"
+        values == [] and not unlabeled -> "no Doc can pass without `values` or `unlabeled = true`"
+        true -> nil
+      end
+
+    if problem,
+      do: {:error, "include_labels #{inspect(label)}: #{problem}"},
+      else:
+        {:ok,
+         %{
+           "label" => String.trim(label),
+           "values" => values |> Enum.uniq() |> Enum.sort(),
+           "unlabeled" => unlabeled
+         }}
+  end
+
+  defp label_filter(_), do: {:error, "include_labels: `label` is a required string"}
+
+  defp names?(values),
+    do: is_list(values) and Enum.all?(values, &(is_binary(&1) and String.trim(&1) != ""))
 
   # The checks every table shares: no unknown keys, a boolean `active`.
   defp build(item, keys, source_type, identifier, name) do

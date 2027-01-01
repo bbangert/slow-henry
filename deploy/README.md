@@ -264,6 +264,36 @@ moved into or out of an included one. Narrowing the scope removes what left it
 from the index. Only Google Docs are read, not Sheets, Slides or PDFs, and Drive
 refuses to export a Doc over 10 MB: it is logged and skipped.
 
+#### Label filters
+
+With `[[drive.include_labels]]` tables, only Docs in scope that also pass every
+one of these filters on a [Drive label](https://support.google.com/a/answer/9292382)
+are indexed:
+
+```toml
+[[drive.include_labels]]
+label = "Classification"           # the label's title
+values = ["Public", "Internal"]    # choices that pass
+unlabeled = true                   # so do Docs without the label (default false)
+```
+
+A Doc passes when every choice selected on the label is in `values`. It doesn't
+when the label has no choice selected, or when Google won't show the account the
+Doc's labels. `values` are choices of the label's first selection field,
+disabled ones included because Docs keep them. Names match in any case.
+
+Filters need the **Drive Labels API** enabled next to the Drive API, and a
+refresh token granted the `drive.labels.readonly` scope too. A token from before
+doesn't have it: get a new one (below) before adding the first filter. If the
+labels can't be read, or a filter names a label or choice that isn't there (it was
+renamed, or the label disabled) or several labels with that title, syncs are cancelled with a warning until that is
+fixed: nothing is added, and **nothing is removed** either.
+
+Adding or changing a filter checks everything in scope again and removes what no
+longer passes. A label put on a Doc later takes effect at the latest with the
+daily pass: Google doesn't document whether its change feed reports it. Until
+then the Doc stays searchable.
+
 #### Coming from [[drive]] folder tables
 
 Until this release Drive was declared as `[[drive]]` tables with a `folder`,
@@ -291,7 +321,8 @@ before, without a scope, until `[drive]` is back.
 
 The app has no consent screen, so do this once on your own machine.
 
-1. In the Google Cloud console, enable the Drive API, set up the OAuth consent
+1. In the Google Cloud console, enable the Drive API (and the Drive Labels API
+   if you use label filters), set up the OAuth consent
    screen and create an OAuth client of type **Desktop app**. Use an *Internal*
    audience, or publish the app: refresh tokens of an external app left in
    *Testing* expire after 7 days.
@@ -300,6 +331,10 @@ The app has no consent screen, so do this once on your own machine.
    ```
    https://accounts.google.com/o/oauth2/v2/auth?client_id=CLIENT_ID&redirect_uri=http://127.0.0.1:8765&response_type=code&scope=https://www.googleapis.com/auth/drive.readonly&access_type=offline&prompt=consent
    ```
+
+   For label filters, grant both scopes: put
+   `%20https://www.googleapis.com/auth/drive.labels.readonly` after
+   `drive.readonly` in that URL.
 
 3. The browser lands on a page that fails to load. Copy the `code` parameter
    from its address bar and exchange it:

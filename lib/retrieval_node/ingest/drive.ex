@@ -4,6 +4,10 @@ defmodule RetrievalNode.Ingest.Drive do
   page or one object, from My Drive and shared drives alike, so the caller
   decides how far to go; which files count is `Ingest.DrivePolicy`'s.
 
+  A file only comes with its labels when the call names their ids (`label_ids`).
+  Which ids those are is found with the separate Drive Labels API, which has its
+  own OAuth scope (`label_filters/1`).
+
   Results are `{:ok, _}`, `{:snooze, seconds}` when rate limited, or
   `{:error, reason}`.
 
@@ -21,6 +25,8 @@ defmodule RetrievalNode.Ingest.Drive do
   @file_fields "id,name,mimeType,parents,driveId,trashed,modifiedTime,webViewLink," <>
                  "ownedByMe,sharedWithMeTime"
   @page_size 100
+  @labels_url "https://drivelabels.googleapis.com/v2/labels"
+  @labels_page_size 200
 
   @type file :: %{
           doc_id: String.t(),
@@ -32,8 +38,14 @@ defmodule RetrievalNode.Ingest.Drive do
           drive_id: String.t() | nil,
           trashed: boolean(),
           owned_by_me: boolean(),
-          shared_with_me: boolean()
+          shared_with_me: boolean(),
+          labels: labels() | nil
         }
+  @typedoc """
+  The labels asked for that a file carries: label id => field id => the choices
+  selected. `nil` when they weren't asked for, or Drive won't show them.
+  """
+  @type labels :: %{String.t() => %{String.t() => [String.t()]}}
   @typedoc "Something to list, JSON-shaped because a job carries it in its args."
   @type listing :: %{String.t() => String.t() | nil}
   @type failure :: {:snooze, pos_integer()} | {:error, term()}
@@ -52,10 +64,10 @@ defmodule RetrievalNode.Ingest.Drive do
   was the last page. A page token stays valid, so each one can be kept as the
   cursor.
   """
-  @spec changes(String.t()) ::
+  @spec changes(String.t(), [String.t()]) ::
           {:ok, %{files: [{String.t(), file() | nil}], next: String.t(), last?: boolean()}}
           | failure()
-  def changes(token) do
+  def changes(token, label_ids) do
     params = [
       pageToken: token,
       pageSize: @page_size,
@@ -64,10 +76,11 @@ defmodule RetrievalNode.Ingest.Drive do
       # Show a file that left the feed, but that the account can still read.
       includeCorpusRemovals: true,
       fields:
-        "nextPageToken,newStartPageToken,changes(fileId,changeType,removed,file(#{@file_fields}))"
+        "nextPageToken,newStartPageToken," <>
+          "changes(fileId,changeType,removed,file(#{file_fields(label_ids)}))"
     ]
 
-    with {:ok, body} <- get_body("/changes", params) do
+    with {:ok, body} <- get_body("/changes", params ++ include_labels(label_ids)) do
       files = touched(body["changes"] || [])
 
       case body do
@@ -94,17 +107,17 @@ defmodule RetrievalNode.Ingest.Drive do
   One page of a listing: its Docs, its direct sub-folders (as listings) and the
   next page's token. Something that no longer exists lists nothing.
   """
-  @spec list(listing(), String.t() | nil) ::
+  @spec list(listing(), String.t() | nil, [String.t()]) ::
           {:ok, %{files: [file()], folders: [listing()], next: String.t() | nil}} | failure()
-  def list(listing, page_token) do
+  def list(listing, page_token, label_ids) do
     params =
       [
         q: query(listing),
         pageSize: @page_size,
         supportsAllDrives: true,
         includeItemsFromAllDrives: true,
-        fields: "nextPageToken,files(#{@file_fields})"
-      ] ++ corpus(listing) ++ if(page_token, do: [pageToken: page_token], else: [])
+        fields: "nextPageToken,files(#{file_fields(label_ids)})"
+      ] ++ corpus(listing) ++ include_labels(label_ids) ++ page_token(page_token)
 
     case get_body("/files", params) do
       {:ok, body} ->
@@ -122,6 +135,15 @@ defmodule RetrievalNode.Ingest.Drive do
         other
     end
   end
+
+  defp page_token(nil), do: []
+  defp page_token(token), do: [pageToken: token]
+
+  defp file_fields([]), do: @file_fields
+  defp file_fields(_ids), do: @file_fields <> ",labelInfo,capabilities(canReadLabels)"
+
+  defp include_labels([]), do: []
+  defp include_labels(ids), do: [includeLabels: Enum.join(ids, ",")]
 
   defp query(%{"kind" => "my_drive"}), do: "'me' in owners and #{docs()}"
   defp query(%{"kind" => "shared_with_me"}), do: "sharedWithMe = true and #{docs()}"
@@ -158,11 +180,108 @@ defmodule RetrievalNode.Ingest.Drive do
   defp folder_listing(%{mime_type: @folder_mime} = file), do: {:ok, folder(file)}
   defp folder_listing(_file), do: {:error, :not_a_folder}
 
-  @spec get_file(String.t()) :: {:ok, file()} | failure()
-  def get_file(id) do
-    params = [supportsAllDrives: true, fields: @file_fields]
-    with {:ok, body} <- get_body("/files/#{segment(id)}", params), do: {:ok, to_file(body)}
+  @spec get_file(String.t(), [String.t()]) :: {:ok, file()} | failure()
+  def get_file(id, label_ids \\ []) do
+    params = [supportsAllDrives: true, fields: file_fields(label_ids)]
+
+    with {:ok, body} <- get_body("/files/#{segment(id)}", params ++ include_labels(label_ids)),
+         do: {:ok, to_file(body)}
   end
+
+  @doc """
+  The label filters of `[drive]` (`include_labels`) by id instead of by name, as
+  `DrivePolicy` applies them. Names match whatever their case. A label that can't
+  be told from its name is an error, as are a choice that doesn't exist and an
+  account that may not read labels: the filters must never let through what they
+  can't judge. A disabled label doesn't count; a disabled choice does, as Docs
+  keep it.
+  """
+  @spec label_filters([map()]) ::
+          {:ok, [map()]} | {:error, {:label_filters, String.t()}} | failure()
+  def label_filters(filters) do
+    with {:ok, labels} <- labels(nil), do: resolve_all(filters, labels)
+  end
+
+  defp labels(page_token) do
+    params = [view: "LABEL_VIEW_FULL", publishedOnly: true, pageSize: @labels_page_size]
+
+    case request(@labels_url, params ++ page_token(page_token)) do
+      {:ok, %{"nextPageToken" => next} = body} when next not in [nil, ""] ->
+        with {:ok, more} <- labels(next), do: {:ok, (body["labels"] || []) ++ more}
+
+      {:ok, body} ->
+        {:ok, body["labels"] || []}
+
+      {:error, {:drive_http, 403, body}} ->
+        labels_forbidden(body)
+
+      {:error, {:drive_forbidden, reason}} ->
+        labels_forbidden(reason)
+
+      other ->
+        other
+    end
+  end
+
+  defp labels_forbidden(answer) do
+    {:error,
+     {:label_filters,
+      "the Drive Labels API must be enabled, and the credentials granted the " <>
+        "drive.labels.readonly scope: #{answer}"}}
+  end
+
+  defp resolve_all(filters, labels) do
+    resolved = Enum.map(filters, &resolve(&1, labels))
+
+    case Enum.find(resolved, &is_binary/1) do
+      nil -> {:ok, resolved}
+      problem -> {:error, {:label_filters, problem}}
+    end
+  end
+
+  # The filter by id, or what is wrong with it.
+  defp resolve(%{"label" => title, "values" => values, "unlabeled" => unlabeled}, labels) do
+    with [label] <- labels |> Enum.reject(&disabled?/1) |> Enum.filter(&same?(&1, "title", title)),
+         {:ok, field, choices} <- choices(label, title, values) do
+      %{"label" => label["id"], "field" => field, "choices" => choices, "unlabeled" => unlabeled}
+    else
+      [] -> "no label #{inspect(title)} in use that the account can read"
+      [_ | _] -> "several labels are called #{inspect(title)}"
+      problem -> problem
+    end
+  end
+
+  defp choices(_label, _title, []), do: {:ok, nil, []}
+
+  # Fields come by priority: a label's first selection field is what it is about.
+  defp choices(label, title, values) do
+    fields = Enum.reject(label["fields"] || [], &disabled?/1)
+
+    case Enum.find(fields, & &1["selectionOptions"]) do
+      nil -> "label #{inspect(title)} has no field with choices"
+      field -> named_choices(field, title, values)
+    end
+  end
+
+  defp named_choices(field, title, values) do
+    choices = field["selectionOptions"]["choices"] || []
+    named = &Enum.filter(choices, fn choice -> same?(choice, "displayName", &1) end)
+
+    case Enum.filter(values, &(named.(&1) == [])) do
+      [] ->
+        {:ok, field["id"], values |> Enum.flat_map(named) |> Enum.map(& &1["id"]) |> sorted()}
+
+      missing ->
+        "label #{inspect(title)} has no choice #{Enum.map_join(missing, ", ", &inspect/1)}"
+    end
+  end
+
+  defp sorted(ids), do: ids |> Enum.uniq() |> Enum.sort()
+
+  defp disabled?(object), do: object["lifecycle"]["state"] == "DISABLED"
+
+  defp same?(object, key, name), do: fold(object["properties"][key] || "") == fold(name)
+  defp fold(name), do: name |> String.trim() |> String.downcase()
 
   # Drive renders an export on the fly: a long Doc takes well over Req's 15 s.
   @export_timeout :timer.minutes(2)
@@ -231,9 +350,20 @@ defmodule RetrievalNode.Ingest.Drive do
       drive_id: file["driveId"],
       trashed: file["trashed"] == true,
       owned_by_me: file["ownedByMe"] == true,
-      shared_with_me: is_binary(file["sharedWithMeTime"])
+      shared_with_me: is_binary(file["sharedWithMeTime"]),
+      labels: labels_on(file)
     }
   end
+
+  # Without this capability the labels are left out, as if there were none.
+  defp labels_on(%{"capabilities" => %{"canReadLabels" => true}} = file) do
+    for label <- file["labelInfo"]["labels"] || [], into: %{} do
+      {label["id"],
+       Map.new(label["fields"] || %{}, fn {id, field} -> {id, field["selection"] || []} end)}
+    end
+  end
+
+  defp labels_on(_file), do: nil
 
   @doc "Whether a file is a Google Doc that isn't in the trash."
   @spec live_doc?(file()) :: boolean()
@@ -244,8 +374,10 @@ defmodule RetrievalNode.Ingest.Drive do
   defp segment(id), do: URI.encode(id, &URI.char_unreserved?/1)
   defp escape(id), do: id |> String.replace("\\", "\\\\") |> String.replace("'", "\\'")
 
-  defp get_body(path, params, options \\ []) do
-    case get([url: "/drive/v3" <> path, params: params] ++ options) do
+  defp get_body(path, params, options \\ []), do: request("/drive/v3" <> path, params, options)
+
+  defp request(url, params, options \\ []) do
+    case get([url: url, params: params] ++ options) do
       {:ok, %{status: 200, body: body}} -> {:ok, body}
       {:ok, resp} -> failure(resp)
       {:error, reason} -> {:error, reason}

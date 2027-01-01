@@ -44,7 +44,11 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   to an hour later unless Drive refused it for good (`Drive.refused?/1`).
 
   A source without a scope, from before `[drive]` in `sources.toml`, is not
-  synced: its chunks stay as they are until the file takes it over.
+  synced: its chunks stay as they are until the file takes it over. Nor is one
+  whose label filters can't be resolved (`Drive.label_filters/1`), which every run
+  does first: nothing is indexed or dropped by a filter that isn't understood. The
+  scope holds them resolved, so one that comes to mean something else is a new
+  scope. A label put on a Doc may not show in the feed: the full pass sees it.
 
   ## Re-chunking
 
@@ -211,7 +215,13 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       walked: nil
     }
 
-    {outcome, run} = run |> seed_cursor() |> then_step(&full_pass/1) |> then_step(&changes/1)
+    {outcome, run} =
+      run
+      |> resolve_labels()
+      |> then_step(&seed_cursor/1)
+      |> then_step(&full_pass/1)
+      |> then_step(&changes/1)
+
     # Even if nothing was staged: an earlier notification may have been lost, and
     # rows that wait count as held, so nothing would stage them again.
     SourceOwner.notify(source.id)
@@ -224,6 +234,12 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   defp finish(:ok, _run), do: :ok
 
   defp finish({:error, {:not_configured, vars}}, run), do: not_configured(run.source, vars)
+
+  # Like missing credentials: it takes someone to fix it, then the next tick does.
+  defp finish({:error, {:label_filters, problem}} = error, run) do
+    Logger.warning("source=#{run.source.name} not synced: include_labels: #{problem}")
+    {:cancel, elem(error, 1)}
+  end
 
   defp finish(outcome, run) do
     save_position(run)
@@ -240,6 +256,15 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
     if args != job.args, do: {:ok, _job} = Oban.update_job(job, %{args: args})
   end
+
+  defp resolve_labels(%{scope: %{"labels" => filters}} = run) do
+    case Drive.label_filters(filters) do
+      {:ok, resolved} -> {:ok, put_in(run.scope["labels"], resolved)}
+      stop -> {stop, run}
+    end
+  end
+
+  defp resolve_labels(run), do: {:ok, run}
 
   defp seed_cursor(%{state: %{cursor: %{"start_page_token" => token}}} = run)
        when is_binary(token),
@@ -318,7 +343,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   end
 
   defp list(%{pass: %{"todo" => [listing | _rest], "page" => token}} = run) do
-    case Drive.list(listing, token) do
+    case Drive.list(listing, token, DrivePolicy.label_ids(run.scope)) do
       {:ok, page} ->
         files = for file <- page.files, do: {file.doc_id, file}
         run |> ingest([listing, token], files) |> then_step(&listed(&1, page))
@@ -373,7 +398,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     do: {:ok, run}
 
   defp check(run, %{doc_id: id} = held) do
-    case Drive.get_file(id) do
+    case Drive.get_file(id, DrivePolicy.label_ids(run.scope)) do
       {:ok, file} -> ingest_file(run, id, file, held)
       {:error, {:drive_http, 404, _body}} -> ingest_file(run, id, nil, held)
       stop -> pass_over(stop, run, id)
@@ -383,7 +408,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   # The next page's token is as good a cursor as the one for future changes, so
   # every page is moved past as soon as it is dealt with.
   defp changes(%{state: %{cursor: %{"start_page_token" => token}}} = run) do
-    case Drive.changes(token) do
+    case Drive.changes(token, DrivePolicy.label_ids(run.scope)) do
       {:ok, %{files: files, next: next, last?: last?}} ->
         run |> ingest(token, files) |> then_step(&page_done(&1, next, last?))
 
