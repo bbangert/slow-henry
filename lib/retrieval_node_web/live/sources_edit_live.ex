@@ -371,7 +371,7 @@ defmodule RetrievalNodeWeb.SourcesEditLive do
           name={"#{@prefix}[max_age]"}
           value={@item["max_age"]}
           label="Pull requests, issues and releases of the last"
-          placeholder="all, or like 2y, 6m"
+          placeholder="2y or 6m, empty for all"
         />
       </div>
       <div class="flex flex-wrap gap-x-4">

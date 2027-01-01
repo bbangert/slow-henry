@@ -167,6 +167,21 @@ defmodule RetrievalNodeWeb.SourcesEditLiveTest do
     assert entries(ctx.path)["z"].options["exclude"] == ["dir\r\nfile", "a\rb", "c\nd"]
   end
 
+  test "what the max_age field suggests is accepted", %{conn: conn, path: path} do
+    watch(path)
+    view = open(conn)
+    assert has_element?(view, ~s(#kept-1-max-age[placeholder="2y or 6m, empty for all"]))
+
+    for max_age <- ["6m", ""] do
+      review(view, %{"kept-1" => %{"max_age" => max_age}})
+      assert has_element?(view, "#save-sources")
+    end
+
+    capture_log(fn -> view |> element("#save-sources") |> render_click() end)
+    capture_log(fn -> assert_redirect(view, "/") end)
+    assert entries(path)["b"].options == %{"pull_requests" => true}
+  end
+
   test "what the file doesn't allow is said, and can't be saved", %{conn: conn, path: path} do
     watch(path)
     view = open(conn)
