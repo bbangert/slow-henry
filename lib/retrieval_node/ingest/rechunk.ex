@@ -56,17 +56,18 @@ defmodule RetrievalNode.Ingest.Rechunk do
 
   @doc """
   Records in a re-chunking sync job's args what is left to stage: everything
-  from `from` on, or nothing (`nil`), which leaves a plain sync.
+  from `from` on, or nothing (`nil`), which leaves a plain sync. Returns the
+  updated job.
   """
-  @spec checkpoint(Oban.Job.t(), String.t() | nil) :: :ok
+  @spec checkpoint(Oban.Job.t(), String.t() | nil) :: Oban.Job.t()
   def checkpoint(%Oban.Job{args: args} = job, from) do
     args =
       if from,
         do: Map.put(args, "rechunk_from", from),
         else: Map.drop(args, ["rechunk", "rechunk_from"])
 
-    {:ok, _job} = Oban.update_job(job, %{args: args})
-    :ok
+    {:ok, job} = Oban.update_job(job, %{args: args})
+    job
   end
 
   @doc "What `run/0` did, for an operator."

@@ -240,13 +240,14 @@ defmodule RetrievalNode.Ingest do
   # --- what a source holds -----------------------------------------------------
 
   @doc """
-  The Drive documents a source has indexed or has staged, as `%{doc_id, name}`
-  — what a re-chunk has to export again. The newest staged row for a document
+  The first `limit` Drive documents, from id `from` on, that a source has
+  indexed or has staged — what a re-chunk has to export again. The newest staged row for a document
   decides over what is indexed: its name is the current one, and a staged
   deletion leaves the document out.
   """
-  @spec drive_docs(binary()) :: [%{doc_id: String.t(), name: String.t() | nil}]
-  def drive_docs(source_id) do
+  @spec drive_docs(binary(), String.t(), pos_integer()) ::
+          [%{doc_id: String.t(), name: String.t() | nil}]
+  def drive_docs(source_id, from, limit) do
     indexed =
       from c in Chunk,
         where: c.source_id == ^source_id,
@@ -271,21 +272,25 @@ defmodule RetrievalNode.Ingest do
 
     # One statement, so the owner moving a row from staged to indexed mid-read
     # can't hide a document.
-    from(u in subquery(union(indexed, ^staged)),
-      where: not is_nil(u.doc_id),
-      # `pending_chunks.id` is arrival order.
-      order_by: [asc: u.doc_id, asc: u.rank, desc: u.arrival],
-      select: %{doc_id: u.doc_id, name: u.name, status: u.status}
+    newest =
+      from u in subquery(union(indexed, ^staged)),
+        where: u.doc_id >= ^from,
+        distinct: u.doc_id,
+        # `pending_chunks.id` is arrival order.
+        order_by: [asc: u.doc_id, asc: u.rank, desc: u.arrival]
+
+    from(d in subquery(newest),
+      where: d.status != "deleted",
+      order_by: d.doc_id,
+      limit: ^limit,
+      select: %{doc_id: d.doc_id, name: d.name}
     )
     |> Repo.all()
-    |> Enum.uniq_by(& &1.doc_id)
-    |> Enum.reject(&(&1.status == "deleted"))
-    |> Enum.map(&Map.take(&1, [:doc_id, :name]))
   end
 
-  @doc "The Jira issue keys a source has indexed or has staged, sorted."
-  @spec issue_keys(binary()) :: [String.t()]
-  def issue_keys(source_id) do
+  @doc "Like `drive_docs/3`, the Jira issue keys a source has indexed or has staged."
+  @spec issue_keys(binary(), String.t(), pos_integer()) :: [String.t()]
+  def issue_keys(source_id, from, limit) do
     indexed =
       from c in Chunk,
         where: c.source_id == ^source_id,
@@ -297,8 +302,9 @@ defmodule RetrievalNode.Ingest do
         select: %{key: fragment("?->>'issue_key'", p.metadata)}
 
     from(u in subquery(union(indexed, ^staged)),
-      where: not is_nil(u.key),
+      where: u.key >= ^from,
       order_by: u.key,
+      limit: ^limit,
       select: u.key
     )
     |> Repo.all()

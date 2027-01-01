@@ -28,7 +28,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   exported is not moved past, and fails the job (or snoozes it) to be retried.
 
   A rate limit, on the feed or on an export, returns `{:snooze, seconds}` and
-  stops exporting; what was already exported is staged. In the usual sync, any
+  stops exporting; what was already exported is staged, and not exported again
+  when the job resumes (`args["exported"]`). In the usual sync, any
   other export failure stages the successes (idempotent via `chunk_key` on the
   owner's side) but does NOT advance the cursor — advancing past a Doc that
   failed to export would skip it forever, since it won't reappear in a later
@@ -67,7 +68,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     source = Repo.get!(Source, source_id)
 
     if Source.syncable?(source) do
-      if args["rechunk"], do: rechunk_and_sync(source, job), else: sync(source)
+      if args["rechunk"], do: rechunk_and_sync(source, job), else: sync(source, job)
     else
       Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
       {:cancel, :ineligible}
@@ -76,26 +77,20 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   defp rechunk_and_sync(source, job) do
     {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
-    :ok = Rechunk.checkpoint(job, from)
+    job = Rechunk.checkpoint(job, from)
 
     cond do
       outcome != :ok -> outcome
       from -> {:snooze, 1}
-      true -> sync(source)
+      true -> sync(source, job)
     end
   end
 
   # Stages one batch of the documents from `from` on. Returns the outcome and
   # the first document a later run still has to export, nil when none is left.
   defp restage(source, from) do
-    {batch, rest} =
-      source.id
-      |> Ingest.drive_docs()
-      |> Enum.filter(&(&1.doc_id >= from))
-      |> Enum.sort_by(& &1.doc_id)
-      |> Enum.split(@rechunk_batch)
-
-    {exports, snooze} = export_all(source, batch)
+    docs = Ingest.drive_docs(source.id, from, @rechunk_batch + 1)
+    {exports, snooze} = export_all(source, Enum.take(docs, @rechunk_batch))
     rows = for {:ok, row} <- exports, do: Map.put(row, :force, true)
 
     {:ok, _ids} = PendingChunks.insert_raw_all(rows)
@@ -116,7 +111,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       true ->
         Enum.each(failures, &log_skipped(source, &1))
         # The first document not tried: the rate-limited one, or the next batch's.
-        {snooze || :ok, doc_id_at(batch ++ rest, length(exports))}
+        {snooze || :ok, docs |> Enum.drop(length(exports)) |> Enum.find_value(& &1.doc_id)}
     end
   end
 
@@ -125,13 +120,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     for {:error, {_id, reason} = failure} <- exports,
         not match?({:drive_http, 404, _}, reason),
         do: failure
-  end
-
-  defp doc_id_at(docs, index) do
-    case Enum.at(docs, index) do
-      nil -> nil
-      doc -> doc.doc_id
-    end
   end
 
   defp unconfigured_vars({_doc_id, {:not_configured, vars}}), do: vars
@@ -157,20 +145,23 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     {Enum.reverse(results), snooze}
   end
 
-  defp sync(%Source{id: source_id} = source) do
+  defp sync(%Source{id: source_id} = source, job) do
     state = get_or_create_sync_state(source_id)
     cursor = Map.get(state.cursor || %{}, "start_page_token")
 
     case Drive.fetch_changes(cursor) do
-      {:ok, changes} -> ingest(source, state, changes)
+      {:ok, changes} -> ingest(source, job, state, changes)
       {:snooze, seconds} -> {:snooze, seconds}
       {:error, {:not_configured, vars}} -> not_configured(source, vars)
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp ingest(source, state, %{changed: changed, removed: removed, cursor: new_cursor}) do
+  defp ingest(source, job, state, %{changed: changed, removed: removed, cursor: new_cursor}) do
     deletion_rows = Enum.map(removed, &deletion_row(source, &1))
+    exported = Map.get(job.args, "exported", %{})
+    # By change time too: a Doc edited again since has to be exported again.
+    changed = Enum.reject(changed, &(&1.time && exported[&1.doc_id] == &1.time))
     {results, snooze} = export_all(source, changed)
     content_rows = for {:ok, row} <- results, do: row
 
@@ -182,6 +173,17 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       end
 
     stage_and_maybe_advance(source, state, new_cursor, deletion_rows ++ content_rows, outcome)
+
+    if snooze do
+      done =
+        for {doc, {:ok, _}} <- Enum.zip(changed, results),
+            into: exported,
+            do: {doc.doc_id, doc.time}
+
+      {:ok, _job} = Oban.update_job(job, %{args: Map.put(job.args, "exported", done)})
+    end
+
+    outcome
   end
 
   defp deletion_row(source, doc_id) do
@@ -245,8 +247,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       )
 
     SourceOwner.notify(source.id)
-
-    outcome
   end
 
   defp advance_watermark!(_state, nil), do: :ok

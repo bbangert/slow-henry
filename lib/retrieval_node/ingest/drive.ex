@@ -14,7 +14,12 @@ defmodule RetrievalNode.Ingest.Drive do
 
   alias RetrievalNode.Google.OAuth
 
-  @type doc :: %{doc_id: String.t(), name: String.t(), text: String.t()}
+  @type doc :: %{
+          doc_id: String.t(),
+          name: String.t(),
+          text: String.t(),
+          time: String.t() | nil
+        }
   @type changes :: %{changed: [doc], removed: [String.t()], cursor: String.t() | nil}
 
   @doc """
@@ -43,7 +48,7 @@ defmodule RetrievalNode.Ingest.Drive do
   def fetch_changes(cursor) do
     params = [
       pageToken: cursor,
-      fields: "newStartPageToken,changes(fileId,removed,file(id,name,mimeType))"
+      fields: "newStartPageToken,changes(fileId,time,removed,file(id,name,mimeType))"
     ]
 
     case get(url: "/drive/v3/changes", params: params) do
@@ -88,7 +93,7 @@ defmodule RetrievalNode.Ingest.Drive do
 
   defp to_doc(change) do
     file = change["file"]
-    %{doc_id: file["id"], name: file["name"], text: ""}
+    %{doc_id: file["id"], name: file["name"], text: "", time: change["time"]}
   end
 
   # Drive reports a rate limit as a 429, or as a 403 naming it as the reason.

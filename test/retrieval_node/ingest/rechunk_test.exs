@@ -256,19 +256,32 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       assert args == %{"source_id" => ctx.drive.id}
     end
 
-    test "a plain sync snoozes on a rate-limited export, keeping its cursor", %{drive: drive} do
-      changes =
-        for id <- ["x", "y", "z"] do
-          mime = "application/vnd.google-apps.document"
-          %{"fileId" => id, "file" => %{"id" => id, "name" => id, "mimeType" => mime}}
+    test "a plain sync gets through a page over several rate limits", %{drive: drive} do
+      changes = fn x_time ->
+        for {id, time} <- [{"x", x_time}, {"y", "t1"}, {"z", "t1"}] do
+          file = %{"id" => id, "name" => id, "mimeType" => "application/vnd.google-apps.document"}
+          %{"fileId" => id, "time" => time, "file" => file}
         end
+      end
 
-      # "z" isn't stubbed: exporting past the rate limit would raise.
-      drive_stub(%{"x" => {200, "# X"}, "y" => {429, "slow down"}}, changes)
+      limited = {429, "slow down"}
+      args = %{"source_id" => drive.id}
 
-      assert {:snooze, 60} = perform_job(DriveSync, %{"source_id" => drive.id})
-      assert [%{natural_key: "drive:x", force: false}] = staged(drive)
+      # Each run stubs only what it may export: anything else raises.
+      drive_stub(%{"x" => {200, "# X"}, "y" => limited}, changes.("t1"))
+      assert {{:snooze, 60}, args} = run_job(DriveSync, args)
+      drive_stub(%{"y" => {200, "# Y"}, "z" => limited}, changes.("t1"))
+      assert {{:snooze, 60}, args} = run_job(DriveSync, args)
+
+      assert args["exported"] == %{"x" => "t1", "y" => "t1"}
+      assert keys(drive) == ["drive:x", "drive:y"]
       assert cursor(drive) == "tok-0"
+
+      # "x" was edited in the meantime, so it is exported again.
+      drive_stub(%{"x" => {200, "# X2"}, "z" => {200, "# Z"}}, changes.("t2"))
+      assert {:ok, _args} = run_job(DriveSync, args)
+      assert keys(drive) == ["drive:x", "drive:x", "drive:y", "drive:z"]
+      assert cursor(drive) == "tok-1"
     end
 
     test "the newest staged row decides a document's name, or drops it", %{drive: drive} do
@@ -285,7 +298,7 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       chunk(source(:drive_folder, "other"), %{"doc_id" => "elsewhere"})
 
       assert [%{doc_id: "d1", name: "Renamed again"}, %{doc_id: "new", name: nil}] =
-               RetrievalNode.Ingest.drive_docs(drive.id)
+               RetrievalNode.Ingest.drive_docs(drive.id, "", 9)
     end
   end
 
@@ -384,7 +397,9 @@ defmodule RetrievalNode.Ingest.RechunkTest do
         metadata: %{"issue_key" => "P-1"}
       })
 
-      assert RetrievalNode.Ingest.issue_keys(jira.id) == ["P-1", "P-2"]
+      assert RetrievalNode.Ingest.issue_keys(jira.id, "", 9) == ["P-1", "P-2"]
+      assert RetrievalNode.Ingest.issue_keys(jira.id, "", 1) == ["P-1"]
+      assert RetrievalNode.Ingest.issue_keys(jira.id, "P-2", 9) == ["P-2"]
     end
   end
 

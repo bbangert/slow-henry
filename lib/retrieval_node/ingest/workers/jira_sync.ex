@@ -66,7 +66,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
   defp rechunk_and_sync(source, job) do
     {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
-    :ok = Rechunk.checkpoint(job, from)
+    Rechunk.checkpoint(job, from)
 
     cond do
       outcome != :ok -> outcome
@@ -79,9 +79,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   # first key a later run still has to fetch, nil when none is left.
   defp restage(source, from) do
     source.id
-    |> Ingest.issue_keys()
-    |> Enum.filter(&(&1 >= from))
-    |> Enum.sort()
+    |> Ingest.issue_keys(from, @rechunk_batch + 1)
     |> Enum.split(@rechunk_batch)
     |> case do
       {[], []} -> {:ok, nil}
