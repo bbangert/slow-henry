@@ -150,7 +150,9 @@ defmodule RetrievalNode.GitHub.App do
        refused: nil,
        unsaved: nil,
        store_error: nil,
-       failure: nil
+       failure: nil,
+       # Whether the last caller got a token.
+       served: false
      }}
   end
 
@@ -160,7 +162,9 @@ defmodule RetrievalNode.GitHub.App do
   @impl true
   def handle_call(:token, _from, state) do
     {token, new} = valid_token(save(state))
-    if problems(new) != problems(state), do: changed()
+    new = %{new | served: match?({:ok, _token}, token)}
+    # A token can also expire while the reason it can't be refreshed stays the same.
+    if {new.served, problems(new)} != {state.served, problems(state)}, do: changed()
     {:reply, token, new}
   end
 

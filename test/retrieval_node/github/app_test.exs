@@ -323,8 +323,10 @@ defmodule RetrievalNode.GitHub.AppTest do
       assert_received {:github_app, :changed}
       refute_received {:github_app, :changed}
 
+      # It expires, and the reason is still the same: open pages are told all the same.
       store!(1, 0)
       assert App.token(app) == {:error, {:github_http, 503}}
+      assert_received {:github_app, :changed}
       assert %{connected: true, working: false} = App.status(app)
       :sys.replace_state(app, &put_in(&1.failure.retry_at, 0))
 
