@@ -264,12 +264,12 @@ defmodule RetrievalNodeWeb.MemoryMCPTest do
   end
 
   describe "mounting" do
-    test "/memory/mcp lists exactly the six memory tools and /mcp the five code tools" do
+    test "/memory/mcp lists exactly the six memory tools and /mcp the six code tools" do
       assert tools() |> Enum.map(& &1["name"]) |> Enum.sort() ==
                ~w(capture_register device_note forget journal recall remember)
 
       assert tools("/mcp") |> Enum.map(& &1["name"]) |> Enum.sort() ==
-               ~w(get_file grep list_repos related_code semantic_search)
+               ~w(get_document get_file grep list_repos related_code semantic_search)
     end
 
     test "GET /memory/mcp is 405" do

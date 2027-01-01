@@ -142,25 +142,12 @@ defmodule RetrievalNode.Inventory do
   @doc """
   Chunks of one file of a source, in file order (`metadata.chunk_index`, written
   by `Ingest.FileIngest`; chunks ingested before it existed fall back to
-  insertion order). Scoped through `Ingest.file_chunks_query/3` so the lookup
-  uses the per-identity `chunks_file_identity_*` indexes.
+  insertion order).
   """
-  def file_chunks(%Source{id: source_id, source_type: source_type}, key) do
-    # file_identity/2 picks the field for this source type; offer the key under each.
-    identity = Map.new(~w(path doc_id issue_key), &{&1, key})
-
-    case Ingest.file_chunks_query(source_id, to_string(source_type), identity) do
-      nil ->
-        []
-
-      query ->
-        query
-        |> order_by([c],
-          asc_nulls_last: fragment("(?->>'chunk_index')::int", c.metadata),
-          asc: c.inserted_at,
-          asc: c.id
-        )
-        |> Repo.all()
+  def file_chunks(%Source{} = source, key) do
+    case Ingest.ordered_file_chunks_query(source, key) do
+      nil -> []
+      query -> Repo.all(query)
     end
   end
 

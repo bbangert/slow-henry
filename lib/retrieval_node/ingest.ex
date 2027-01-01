@@ -1,7 +1,7 @@
 defmodule RetrievalNode.Ingest do
   @moduledoc """
   Ingest context — the source catalog the MCP tool layer reads. The tools call
-  `list_repos/0` and `resolve_git_repo/1` here (and `Ingest.GitMirror` for the
+  `list_repos/0`, `resolve_git_repo/1` and `document/2` here (and `Ingest.GitMirror` for the
   git shell-outs); they never touch `Repo` directly.
 
   Repo resolution is always against *registered* sources — never a raw directory
@@ -10,7 +10,7 @@ defmodule RetrievalNode.Ingest do
   import Ecto.Query
 
   alias RetrievalNode.Graph.{Entity, EntityEdge, EntityMention}
-  alias RetrievalNode.Ingest.{PendingChunks, SourceOwner}
+  alias RetrievalNode.Ingest.{GitHubDocs, PendingChunks, SourceOwner}
   alias RetrievalNode.Ingest.Workers.RepoSync
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
@@ -27,12 +27,14 @@ defmodule RetrievalNode.Ingest do
   non-git sources have no ref.
   """
   @spec list_repos() :: [repo_entry]
-  def list_repos do
+  def list_repos, do: Enum.map(listed_sources(), &entry/1)
+
+  # What MCP callers can reach: active, allow-policy sources.
+  defp listed_sources do
     Source
     |> where([s], s.active == true and s.policy == :allow)
     |> order_by([s], asc: s.source_type, asc: s.name)
     |> Repo.all()
-    |> Enum.map(&entry/1)
   end
 
   @doc """
@@ -69,6 +71,59 @@ defmodule RetrievalNode.Ingest do
 
   defp entry(%Source{} = s),
     do: %{repo: s.name, source_type: to_string(s.source_type), default_ref: nil}
+
+  @type document :: %{
+          id: String.t(),
+          repo: String.t(),
+          source_type: String.t(),
+          metadata: map(),
+          content: String.t()
+        }
+
+  # What `FileIngest` adds for a chunk, rather than for its document.
+  @chunk_metadata ~w(chunk_index kind embed_hash)
+
+  @doc """
+  The text of an indexed document that is not a file of a repository, put together from
+  its chunks: what was scrubbed, not the original. `id` is the virtual path of a GitHub
+  document (`Ingest.GitHubDocs`), which needs `repo`, a Jira issue key or the id of a
+  Drive doc. `repo` is as in `list_repos/0`, whose sources are those looked at.
+
+  Chunks don't overlap and cover everything but blank lines. Whether one stood between two
+  chunks is not known, so there always is one, also where a long table was split.
+  """
+  @spec document(String.t(), String.t() | nil) ::
+          {:ok, document()} | {:error, :repo_required | :repo_not_found | :document_not_found}
+  def document(id, repo) do
+    github? = GitHubDocs.virtual?(id)
+    sources = for s <- listed_sources(), repo in [nil, entry(s).repo], do: s
+
+    cond do
+      github? and is_nil(repo) ->
+        {:error, :repo_required}
+
+      sources == [] and not is_nil(repo) ->
+        {:error, :repo_not_found}
+
+      true ->
+        sources
+        |> Enum.filter(&(&1.source_type == :git_repo == github?))
+        |> Enum.find_value({:error, :document_not_found}, &document_of(&1, id))
+    end
+  end
+
+  defp document_of(source, id) do
+    with %Ecto.Query{} = query <- ordered_file_chunks_query(source, id),
+         [{_, metadata} | _] = chunks <- Repo.all(select(query, [c], {c.content, c.metadata})) do
+      %{repo: repo, source_type: source_type} = entry(source)
+      content = Enum.map_join(chunks, "\n\n", &elem(&1, 0))
+      metadata = Map.drop(metadata, @chunk_metadata)
+
+      {:ok, %{id: id, repo: repo, source_type: source_type, metadata: metadata, content: content}}
+    else
+      _nothing -> nil
+    end
+  end
 
   @type resync_summary :: %{
           enqueued: non_neg_integer(),
@@ -404,6 +459,25 @@ defmodule RetrievalNode.Ingest do
 
       {field, value} ->
         scope_by_identity(from(c in Chunk, where: c.source_id == ^source_id), field, value)
+    end
+  end
+
+  @doc """
+  The chunks of one file of `source`, in file order (`metadata.chunk_index`, written by
+  `Ingest.FileIngest`; chunks ingested before it existed fall back to insertion order).
+  `key` is the file's identity, whatever the source's type. nil if it is blank.
+  """
+  @spec ordered_file_chunks_query(Source.t(), String.t()) :: Ecto.Query.t() | nil
+  def ordered_file_chunks_query(%Source{} = source, key) do
+    source_type = to_string(source.source_type)
+    identity = %{@identity_metadata_field[source_type] => key}
+
+    if query = file_chunks_query(source.id, source_type, identity) do
+      order_by(query, [c],
+        asc_nulls_last: fragment("(?->>'chunk_index')::int", c.metadata),
+        asc: c.inserted_at,
+        asc: c.id
+      )
     end
   end
 
