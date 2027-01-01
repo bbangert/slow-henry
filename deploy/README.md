@@ -462,10 +462,11 @@ stays in the index, unless it gets too old for `max_age`. To drop such issues, t
 
 To index the published releases, pre-releases included, set `releases = true`. That
 needs the token too, with nothing more than **Contents**. Each is indexed with its
-notes and, from the git history since the release before it, the titles of its pull
-requests and other commits (up to 300). They are synced hourly: all are listed, up to
+notes and, from the git history since the releases before it, the titles of its pull
+requests and other commits, up to 300 (for the first release, of the whole history). They are synced hourly: all are listed, up to
 3,000, and only those that changed are read again. One edited or deleted on GitHub is
-changed in or removed from the index.
+changed in or removed from the index, and all are removed when the option is turned
+off.
 
 More options:
 

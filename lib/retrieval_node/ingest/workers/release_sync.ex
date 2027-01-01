@@ -13,7 +13,8 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   one, keeps its position in the cursor: they go by id, and it is the last one done.
 
   One published since `RepoSync` last fetched is indexed without its changes, and again
-  once the mirror has its commit. Without a mirror, the job fails and is tried again.
+  once the mirror has its commit. Without a mirror, the job fails and is tried again. One
+  that the scrubber refuses leaves nothing behind, so it is read again by every run.
   """
   use Oban.Worker,
     queue: :sync,
@@ -95,21 +96,27 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSync do
   defp done(cursor, _id), do: cursor
 
   defp rows(releases, sync, force?) do
-    changed =
-      for release <- releases,
-          changes = changes(release, sync),
-          force? or sync.indexed[path(release)] != Releases.revision(release, changes),
-          do: {release, changes}
-
-    with {:ok, documents} <- read(sync.repo, changed) do
+    with {:ok, known} <- changes(releases, sync),
+         changed =
+           Enum.filter(known, fn {release, changes} ->
+             force? or sync.indexed[path(release)] != Releases.revision(release, changes)
+           end),
+         {:ok, documents} <- read(sync.repo, changed) do
       rows = for d <- documents, do: GitHubDocs.row(sync.source, @kind, d.id, d.text, d.metadata)
       {:ok, if(force?, do: Enum.map(rows, &Map.put(&1, :force, true)), else: rows)}
     end
   end
 
-  defp changes(release, sync) do
-    [_this | earlier] = Enum.drop_while(sync.releases, &(&1.id != release.id))
-    Releases.changes(Source.mirror_slug(sync.source), release, earlier)
+  # Compared with all releases, also those too old to be indexed.
+  defp changes(releases, sync) do
+    slug = Source.mirror_slug(sync.source)
+
+    Enum.reduce_while(Enum.reverse(releases), {:ok, []}, fn release, {:ok, done} ->
+      case Releases.changes(slug, release, sync.releases) do
+        {:ok, changes} -> {:cont, {:ok, [{release, changes} | done]}}
+        error -> {:halt, error}
+      end
+    end)
   end
 
   defp read(_repo, []), do: {:ok, []}

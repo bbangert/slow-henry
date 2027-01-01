@@ -7,11 +7,11 @@ defmodule RetrievalNode.Ingest.Releases do
   the pull requests and the other commits it has that the release before it hasn't.
 
   Those come from the mirror that `RepoSync` keeps, not from GitHub: they are the
-  first-parent history between the two tags. A merge commit (`Merge pull request #12
+  first-parent history that no release before it has. A merge commit (`Merge pull request #12
   from …`, whose body starts with the title) and a squash merge (`Fix login (#12)`) are
-  a pull request. The release before is the latest one published earlier whose commit
-  this one contains, so that a fix on a maintenance branch is compared with its own
-  branch. Pre-releases don't count as such for a stable release.
+  a pull request. Before it are the releases whose commit it contains, so that a fix on a
+  maintenance branch is compared with its own branch; the one named is the latest
+  published of them. For a stable release, pre-releases don't count.
 
   As in `Ingest.GitHub`, only `text` is scrubbed for secrets before it is indexed, so
   the metadata holds no free text.
@@ -26,6 +26,8 @@ defmodule RetrievalNode.Ingest.Releases do
   # Commits looked at, and lines listed, pull requests first.
   @max_commits 1000
   @max_lines 300
+  # Releases before it that are compared with, the latest: each is an argument of git.
+  @max_before 500
   @max_bytes 256 * 1024
 
   @list """
@@ -119,35 +121,43 @@ defmodule RetrievalNode.Ingest.Releases do
   end
 
   @doc """
-  What `release` has that the one before it, among those published `earlier` (latest
-  first), hasn't. `:unknown` if the mirror `slug` doesn't have its commit, yet or any more.
+  What `release` has that none of the `releases` before it has, those whose commit it
+  contains. `:unknown` if the mirror `slug` doesn't have its commit, yet or any more.
   """
-  @spec changes(String.t(), listed(), [listed()]) :: changes() | :unknown
-  def changes(_slug, %{commit: nil}, _earlier), do: :unknown
+  @spec changes(String.t(), listed(), [listed()]) ::
+          {:ok, changes() | :unknown} | {:error, term()}
+  def changes(_slug, %{commit: nil}, _releases), do: {:ok, :unknown}
 
-  def changes(slug, release, earlier) do
+  def changes(slug, release, releases) do
     with {:ok, contained} <- GitMirror.tagged_commits(slug, release.commit),
-         previous =
-           Enum.find(earlier, fn candidate ->
-             (release.prerelease? or not candidate.prerelease?) and
-               MapSet.member?(contained, candidate.commit)
-           end),
-         {:ok, commits} <-
-           GitMirror.log(slug, previous && previous.commit, release.commit, @max_commits) do
-      {pulls, others} = commits |> Enum.map(&change/1) |> Enum.split_with(&match?({:pull, _}, &1))
-      pulls = pulls |> Keyword.values() |> Enum.uniq()
-      others = Keyword.values(others)
-      shown = Enum.take(pulls, @max_lines)
-
-      %{
-        previous: previous && previous.tag,
-        pull_requests: shown,
-        commits: Enum.take(others, @max_lines - length(shown)),
-        more: max(length(pulls) + length(others) - @max_lines, 0)
-      }
+         before = Enum.filter(releases, &before?(&1, release, contained)),
+         commits = before |> Enum.map(& &1.commit) |> Enum.uniq() |> Enum.take(@max_before),
+         {:ok, log} <- GitMirror.log(slug, release.commit, commits, @max_commits) do
+      {:ok, log |> Enum.map(&change/1) |> changes(List.first(before))}
     else
-      _not_in_the_mirror -> :unknown
+      # Not in the mirror. Anything else, like a timeout, may not last.
+      {:error, {:git, _code, _message}} -> {:ok, :unknown}
+      error -> error
     end
+  end
+
+  # Another release of the same commit, as of each package of a monorepo, is not before.
+  defp before?(other, release, contained) do
+    other.commit != release.commit and MapSet.member?(contained, other.commit) and
+      (release.prerelease? or not other.prerelease?)
+  end
+
+  defp changes(all, previous) do
+    pulls = for({:pull, line} <- all, do: line) |> Enum.uniq()
+    others = for {:commit, line} <- all, do: line
+    shown = Enum.take(pulls, @max_lines)
+
+    %{
+      previous: previous && previous.tag,
+      pull_requests: shown,
+      commits: Enum.take(others, @max_lines - length(shown)),
+      more: max(length(pulls) + length(others) - @max_lines, 0)
+    }
   end
 
   defp change(%{subject: subject, body: body}) do
@@ -164,8 +174,8 @@ defmodule RetrievalNode.Ingest.Releases do
   defp first_line(body), do: body |> String.split("\n", parts: 2) |> hd() |> String.trim()
 
   @doc """
-  Changes when the document of `release` would, which has its changes or, `:unknown`, not. It doesn't follow the release before it:
-  one removed later still counts as such.
+  A value that changes when `release` does, or when its changes become known. It doesn't
+  follow the releases before it: one removed later still counts as such.
   """
   @spec revision(listed(), changes() | :known | :unknown) :: String.t()
   def revision(release, changes) do
@@ -207,7 +217,7 @@ defmodule RetrievalNode.Ingest.Releases do
   defp named(tag, url, true),
     do: %{"name" => "Release #{tag}", "release" => tag, "url" => url}
 
-  defp named(_tag, _url, false), do: %{"name" => "Release"}
+  defp named(_tag, _url, false), do: %{"name" => "Release", "release" => "[REDACTED]"}
 
   # A scan takes a tenth of a second, whether of one tag or of all.
   defp without_secrets(tags) do
@@ -241,6 +251,8 @@ defmodule RetrievalNode.Ingest.Releases do
       for {title, [_ | _] = lines} <- [{"Pull requests", pulls}, {"Other commits", commits}],
           do: "## #{title}\n\n" <> Enum.join(lines, "\n")
 
-    if changes.more > 0, do: lists ++ ["There are at least #{changes.more} more."], else: lists
+    listed = length(changes.pull_requests) + length(changes.commits)
+    more = changes.more + listed - length(pulls) - length(commits)
+    if more > 0, do: lists ++ ["There are at least #{more} more."], else: lists
   end
 end

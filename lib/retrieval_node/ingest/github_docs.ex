@@ -22,6 +22,8 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
       the next page (`after`). It reads the items in the order they were created, and
       comes before the pass.
 
+  `ReleaseSync` has no scope, watermark or pass, and its `rechunk` is a release's id.
+
   In a pass a listing is read from the latest update back to `until`, and the watermark moves
   only when a pass is complete. An item updated while a pass is running moves to
   the front, where the next pass finds it, so none is missed however many there
@@ -246,15 +248,19 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     :ok
   end
 
-  @doc "Each document of `kind`, by path, with the `revision` in its metadata."
+  @doc """
+  Each document of `kind`, by path, with the `revision` in its metadata: that of the
+  staged version, if any, also if the owner gave up on it. It would again.
+  """
   @spec revisions(Source.t(), String.t()) :: %{String.t() => String.t() | nil}
   def revisions(source, kind) do
     source
     |> docs(under(kind))
     |> distinct(true)
-    |> select([d], {d.path, d.revision})
+    |> order_by([d], d.staged)
+    |> select([d], {d.path, d.revision, d.staged})
     |> Repo.all(timeout: PendingChunks.insert_timeout())
-    |> Map.new()
+    |> Map.new(fn {path, revision, _staged} -> {path, revision} end)
   end
 
   @doc "The rows that delete those of the documents `ids` that there are."
@@ -299,7 +305,11 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     of_source = &(&1 |> where(source_id: ^source.id) |> where(^match))
     newest = PendingChunk |> of_source.() |> distinct([p], p.natural_key)
     newest = from p in newest, order_by: [asc: p.natural_key, desc: p.id]
-    staged = from p in subquery(newest), where: p.status == "raw", select: %{metadata: p.metadata}
+
+    staged =
+      from p in subquery(newest),
+        where: p.status == "raw",
+        select: %{metadata: p.metadata, staged: true}
 
     staged_paths =
       from p in subquery(newest),
@@ -309,11 +319,12 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     indexed =
       from c in of_source.(Chunk),
         where: fragment("?->>'path'", c.metadata) not in subquery(staged_paths),
-        select: %{metadata: c.metadata}
+        select: %{metadata: c.metadata, staged: false}
 
     docs =
       from d in subquery(union_all(indexed, ^staged)),
         select: %{
+          staged: d.staged,
           path: fragment("?->>'path'", d.metadata),
           state: fragment("?->>'state'", d.metadata),
           bot: fragment("jsonb_exists(?, 'bot')", d.metadata),

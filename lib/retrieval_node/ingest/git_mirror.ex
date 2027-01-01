@@ -395,20 +395,18 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp entry_statuses({_status, _old_path, new_path}), do: [{:modified, new_path}]
 
   @doc """
-  The first-parent commits that `to` has and `from` hasn't (nil: all that `to` has),
-  latest first, at most `max`. A merged branch is its merge commit, not the commits it
-  brought in.
+  The first-parent commits that `commit` has and none of `others`, latest first, at most
+  `max`. A merged branch is its merge commit, not the commits it brought in.
   """
-  @spec log(repo, String.t() | nil, String.t(), pos_integer()) ::
+  @spec log(repo, String.t(), [String.t()], pos_integer()) ::
           {:ok, [%{subject: String.t(), body: String.t()}]} | {:error, reason}
-  def log(slug, from, to, max) do
+  def log(slug, commit, others, max) do
     args = ["log", "--first-parent", "--max-count=#{max}", "--format=%x1e%s%x1f%b"]
 
-    with {:ok, to} <- safe_ref(to),
-         {:ok, _} <- safe_ref(from || to),
+    with [] <- Enum.reject([commit | others], &match?({:ok, _}, safe_ref(&1))),
          {:ok, path} <- mirror_path(slug),
-         range = if(from, do: "#{from}..#{to}", else: to),
-         {:ok, out} <- git(["--git-dir", path] ++ args ++ ["--end-of-options", range]) do
+         revisions = [commit | Enum.map(others, &"^#{&1}")],
+         {:ok, out} <- sync_git(path, args ++ ["--end-of-options" | revisions]) do
       # A commit message can be in any encoding.
       out = String.replace_invalid(out)
 
@@ -417,6 +415,9 @@ defmodule RetrievalNode.Ingest.GitMirror do
            [subject, body] <- [String.split(record, "\x1f", parts: 2)] do
          %{subject: String.trim(subject), body: String.trim(body)}
        end}
+    else
+      {:error, _} = error -> error
+      _unsafe -> {:error, :invalid_ref}
     end
   end
 
@@ -428,7 +429,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
     with {:ok, commit} <- safe_ref(commit),
          {:ok, path} <- mirror_path(slug),
-         {:ok, out} <- git(["--git-dir", path] ++ args ++ ["--merged=#{commit}", "refs/tags"]) do
+         {:ok, out} <- sync_git(path, args ++ ["--merged=#{commit}", "refs/tags"]) do
       {:ok, out |> String.split() |> MapSet.new()}
     end
   end

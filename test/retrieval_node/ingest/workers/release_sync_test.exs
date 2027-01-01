@@ -218,13 +218,101 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     refute texts["v1.1"] =~ "Other commits"
   end
 
-  test "two releases of one commit: the later one has nothing new", ctx do
+  test "compares with every release it contains, not with others of its commit", ctx do
+    start = commit!(ctx.src, ["Start"], "v1.0")
+    two = commit!(ctx.src, ["In two (#1)"], "v2.0")
+    git!(ctx.src, ["checkout", "-q", "-b", "old", "v1.0"])
+    fix = commit!(ctx.src, ["Backport (#2)"], "v1.1")
+    git!(ctx.src, ["checkout", "-q", "main"])
+    git!(ctx.src, ~w(merge -q --no-ff old -m) ++ ["Merge old"])
+    beta = commit!(ctx.src, ["In beta (#3)"], "v3.0b1")
+    three = commit!(ctx.src, ["In three (#4)"], "a-v3.0")
+    git!(ctx.src, ["tag", "b-v3.0"])
+    next = commit!(ctx.src, ["In next (#5)"], "v4.0b1")
+    fetch!(ctx.src)
+    pre = %{"isPrerelease" => true}
+    last = "#{Date.utc_today()}T00:00:00Z"
+
+    serve([
+      release(1, "v1.0", start),
+      release(2, "v2.0", two),
+      # Published after 2.0, which it doesn't contain.
+      release(3, "v1.1", fix),
+      release(4, "v3.0b1", beta, pre),
+      release(5, "a-v3.0", three),
+      release(6, "b-v3.0", three, %{"publishedAt" => last}),
+      release(7, "v4.0b1", next, Map.put(pre, "publishedAt", last))
+    ])
+
+    # The releases too old to be indexed count as well.
+    for config <- [@on, Map.put(@on, "max_age", "1w")] do
+      source = configure!(ctx.source, config)
+      GitHubDocs.rechunk!(source, "releases")
+      assert :ok = sync(source)
+      texts = texts(source)
+
+      assert texts["v4.0b1"] =~
+               "before it: b-v3.0\n\nNotes 7.\n\n## Pull requests\n\n- #5 In next\n"
+
+      refute texts["v4.0b1"] =~ "In three"
+      assert texts["b-v3.0"] =~ "before it: v1.1\n"
+      for pull <- ["#3 In beta", "#4 In three"], do: assert(texts["b-v3.0"] =~ pull)
+      for shipped <- ["Start", "#1", "#2"], do: refute(texts["b-v3.0"] =~ shipped)
+      if config == @on, do: assert(texts["a-v3.0"] =~ "#4 In three")
+
+      assert [%{"prerelease" => true}] =
+               for(%{"release" => "v4.0b1"} = m <- metadata(source), do: m)
+
+      Repo.delete_all(PendingChunk)
+    end
+  end
+
+  test "doesn't stage again what the owner gave up on, until it changes", ctx do
     commit = commit!(ctx.src, ["Start"], "v1")
     fetch!(ctx.src)
-    serve([release(1, "v1", commit), release(2, "stable", commit)])
+    serve([release(1, "v1", commit)])
     assert :ok = sync(ctx.source)
-    assert texts(ctx.source)["stable"] =~ "before it: v1\n\nNotes 2.\n"
-    refute texts(ctx.source)["stable"] =~ "##"
+    changes(ctx.source)
+
+    for {day, count} <- [{"02", 1}, {"03", 2}] do
+      edit = %{"updatedAt" => "2026-03-#{day}T00:00:00Z", "description" => "On #{day}"}
+      serve([release(1, "v1", commit, edit)])
+      assert :ok = sync(ctx.source)
+      Repo.update_all(PendingChunk, set: [raw_content: nil])
+      assert :ok = sync(ctx.source)
+      assert length(staged(ctx.source)) == count
+    end
+  end
+
+  test "changes nothing when GitHub or git fails", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    serve([release(1, "v1", commit)])
+    prev = Application.get_env(:retrieval_node, :git_network_timeout_ms)
+    Application.put_env(:retrieval_node, :git_network_timeout_ms, 0)
+    assert {:error, :git_timeout} = sync(ctx.source)
+    Application.delete_env(:retrieval_node, :git_network_timeout_ms)
+    if prev, do: Application.put_env(:retrieval_node, :git_network_timeout_ms, prev)
+
+    # Deleted between being listed and being read.
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      info = %{"hasNextPage" => false, "endCursor" => nil}
+      page = %{"nodes" => [release(1, "v1", commit)], "pageInfo" => info}
+
+      data =
+        if body =~ "nodes(ids",
+          do: %{"nodes" => [nil]},
+          else: %{"repository" => %{"releases" => page}}
+
+      Req.Test.json(conn, %{"data" => data})
+    end)
+
+    assert {:error, :item_missing} = sync(ctx.source)
+
+    Req.Test.stub(__MODULE__, &Req.Test.json(&1, %{"data" => %{"repository" => nil}}))
+    assert {:error, {:github_access, _}} = sync(ctx.source)
+    assert staged(ctx.source) == []
   end
 
   test "reads only what changed, and removes what is gone or too old", ctx do
@@ -331,9 +419,12 @@ defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
     secret = release(1, key, commit, %{"name" => key, "description" => "It is #{key}"})
     serve([secret, release(2, "v2", commit)])
     assert :ok = sync(ctx.source)
-    assert [%{"name" => "Release v2"}, %{"name" => "Release"}] = metadata(ctx.source)
+    assert [%{"name" => "Release v2"}, hidden] = metadata(ctx.source)
+    assert %{"name" => "Release", "release" => "[REDACTED]"} = hidden
+    refute is_map_key(hidden, "url")
     assert changes(ctx.source) == [{"2", "raw"}, {"1", "raw"}]
-    assert [_ | _] = chunks = chunks(ctx.source)
+    chunks = chunks(ctx.source)
+    assert Enum.any?(chunks, &(&1.metadata["path"] == ".git/releases/1"))
     refute inspect(chunks, limit: :infinity, printable_limit: :infinity) =~ key
   end
 
