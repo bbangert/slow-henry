@@ -154,13 +154,14 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     do: source |> Source.update_changeset(%{config: config}) |> Repo.update!()
 
   # A source whose full pass is done: only the feed is read.
-  defp passed!(source, due_in_s \\ 3600) do
+  defp passed!(source, due_in_s \\ 3600, account \\ "static") do
     Repo.insert!(%SyncState{
       source_id: source.id,
       cursor: %{
         "start_page_token" => "t0",
         "full_pass_due" => DateTime.utc_now() |> DateTime.add(due_in_s) |> DateTime.to_iso8601(),
-        "scope" => DrivePolicy.scope(source.config)
+        "scope" => DrivePolicy.scope(source.config),
+        "account" => account
       }
     })
   end
@@ -530,13 +531,12 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       assert "drive:b" in staged(source, "raw")
     end
 
-    test "a cursor from before accounts were kept goes on", %{source: source} do
-      passed!(source)
-      connect("one")
+    test "may have made a cursor that doesn't say whose it is", %{source: source} do
+      passed!(source, 3600, nil)
       drive([doc("a")])
       assert {:ok, _} = run(source)
-      assert staged(source, "raw") == []
-      assert cursor(source)["account"]
+      assert staged(source, "raw") == ["drive:a"]
+      assert cursor(source)["account"] == "static"
     end
 
     test "the same one goes on", %{source: source} do

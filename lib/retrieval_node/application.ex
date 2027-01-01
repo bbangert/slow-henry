@@ -19,6 +19,8 @@ defmodule RetrievalNode.Application do
         {Finch, name: RetrievalNode.Finch},
         # The only writer of secrets.toml.
         RetrievalNode.Secrets,
+        # Holds GitHub requests back during a rate limit.
+        RetrievalNode.GitHub.Cooldown,
         # Owns the Drive source's cached Google access token.
         RetrievalNode.Google.OAuth,
         # Runs tree-sitter parses (see Chunking.TreeSitterImpl) isolated from

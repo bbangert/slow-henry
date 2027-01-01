@@ -301,10 +301,18 @@ defmodule RetrievalNode.Ingest.Drive do
     end
   end
 
-  @doc "Whether there are credentials to send: OAuth's, or the static access token."
+  @doc """
+  Whether there are credentials to send: OAuth's, or the static access token. That
+  one doesn't stand in for an account whose token can't be read.
+  """
   @spec configured?() :: boolean()
-  def configured?,
-    do: match?({:ok, _source}, OAuth.status()) or config()[:access_token] not in [nil, ""]
+  def configured? do
+    case OAuth.status() do
+      {:ok, _source} -> true
+      {:error, {:secrets, _reason}} -> false
+      {:error, _not_configured} -> config()[:access_token] not in [nil, ""]
+    end
+  end
 
   @doc """
   Whose Drive this is: what positions in it (cursors, pages) belong to. nil without
@@ -464,6 +472,9 @@ defmodule RetrievalNode.Ingest.Drive do
     case {OAuth.status(), config()[:access_token]} do
       {{:ok, _source}, _} ->
         with {:ok, token} <- access_token(), do: {:ok, :oauth, token}
+
+      {{:error, {:secrets, _reason}} = error, _} ->
+        error
 
       {error, static} when static in [nil, ""] ->
         error

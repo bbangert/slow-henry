@@ -237,7 +237,7 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira Cloud (`https://you.atlassian.net`), instead of the settings page; all three are needed. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; the last one can come from the settings page. See [below](#connecting-a-google-account). |
 | `DRIVE_ACCESS_TOKEN` | unset | Static Drive token instead of the three above; expires after about an hour. |
-| `GITHUB_TOKEN` | unset | Token for private GitHub repositories; see [below](#private-repositories). |
+| `GITHUB_TOKEN` | unset | Token for private GitHub repositories and for pull requests; see [below](#private-repositories). |
 | `POOL_SIZE`, `ECTO_IPV6` | `20`, unset | Database connection settings. |
 | `GIT_MIRROR_ROOT` | `/data/git-mirrors` | Bare git mirrors. |
 | `BUMBLEBEE_CACHE_DIR` | `/data/bumblebee` | Downloaded models. |
@@ -291,9 +291,9 @@ a large project fills in over several hours. Only issues with a resolution date
 are picked up after the first pass.
 
 Syncs never remove an issue. One that is reopened, moved or deleted in Jira
-keeps what was indexed, names included, even after a field is turned off. The same
-goes for connecting another Jira site: the projects are then fetched from the start,
-next to what was indexed of the old one.
+keeps what was indexed, names included, even after a field is turned off. When
+another Jira site or user is connected, the projects are fetched from the start.
+Its issues replace those of the old site that have the same key; the others stay.
 
 The file deactivates Jira (or Drive) sources it does not list only while it has
 a `[[jira]]` (or `[drive]`) table. Sources registered earlier by `mix rn.seed`
@@ -451,9 +451,18 @@ Enterprise Server. When set, it replaces any credential helper `git` itself has
 for github.com. A password written in a source's URL, a `.netrc` entry or a
 configured `http.extraHeader` still wins over it.
 
+To index merged pull requests, set `pull_requests = true` on the `[[git]]` table.
+That needs the token even for a public repository, and a fine-grained one also
+needs read-only **Pull requests** on a private one. They are synced hourly,
+through GitHub's GraphQL API. The first sync reads the whole history: 8 pull
+requests at a time, 480 per run, then the job continues where it stopped. A
+rate limit makes it wait. Of each, the first 100 comments and 50 reviews are
+indexed, but not the comments on lines of the diff. After the option is turned
+off, the next sync removes them from the index.
+
 The token is read at startup, so restart the server to change it. A repository
 it can't read fails its syncs with a warning that names the repository; the
-error is also on the `RepoSync` job. Fine-grained tokens can expire: note the
+error is also on the `RepoSync` or `PullRequestSync` job. Fine-grained tokens can expire: note the
 date.
 
 #### Other hosts

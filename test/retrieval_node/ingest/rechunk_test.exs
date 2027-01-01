@@ -117,6 +117,7 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       drive = source(:drive_folder, "drive", %{config: scope})
       due = DateTime.utc_now() |> DateTime.add(1, :hour) |> DateTime.to_iso8601()
       cursor = %{"start_page_token" => "tok-0", "full_pass_due" => due, "scope" => scope}
+      cursor = Map.put(cursor, "account", "static")
       Repo.insert!(%SyncState{source_id: drive.id, cursor: cursor})
       chunk(drive, %{"doc_id" => "d1", "name" => "One"})
       chunk(drive, %{"doc_id" => "d1", "name" => "One"})

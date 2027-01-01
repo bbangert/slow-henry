@@ -33,8 +33,10 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
     * `fields` — the optional fields (`Ingest.Jira.optional_fields/0`) the
       stored issues were rendered with. When the source's differ, every issue
       is fetched again.
-    * `site` — the Jira site all of this is about. When another one is connected,
-      every issue is fetched. What is indexed of the old one stays.
+    * `account` — a hash of the site and the user all of this was read with. When
+      another one is connected, every issue is fetched. A source is one project of
+      the connected site, so an issue replaces the one that had its key on the old
+      site. The other ones of the old site stay.
 
   `args["rechunk"]` (`Ingest.Rechunk`) first fetches every issue the source
   already holds again and stages it with `force: true`, one batch of keys per run
@@ -147,7 +149,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   defp sync(%Source{id: source_id} = source) do
     state = get_or_create_sync_state(source_id)
     fields = Jira.enabled_fields(source.config)
-    cursor = cursor_for(state.cursor || %{}, fields, site())
+    cursor = cursor_for(state.cursor || %{}, fields, account())
 
     {since, page_token} =
       case cursor do
@@ -161,19 +163,24 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
   # Turning optional fields on or off changes every issue's text: start over.
   # The old watermark goes too, so an interrupted pass resumes inside the new one.
-  # So it does on another site. A cursor from before the site was kept is this one's.
-  defp cursor_for(cursor, fields, site) do
-    same_site? = site == nil or cursor["site"] in [nil, site]
-    same? = same_site? and Map.get(cursor, "fields", []) == fields
-    cursor = if same?, do: cursor, else: %{"fields" => fields}
-    if site, do: Map.put(cursor, "site", site), else: cursor
+  # So it does for another site, or a user who may see other issues. A cursor that
+  # doesn't say whose it is counts as another's.
+  defp cursor_for(cursor, fields, account) do
+    same? = cursor["account"] == account and Map.get(cursor, "fields", []) == fields
+
+    if account == nil or same?,
+      do: cursor,
+      else: %{"fields" => fields, "account" => account}
   end
 
   # nil without credentials, which the first request reports.
-  defp site do
+  defp account do
     case Credentials.get() do
-      {:ok, credentials} -> Credentials.site_url(credentials) || credentials.base_url
-      {:error, _reason} -> nil
+      {:ok, %{base_url: url, email: email}} ->
+        :sha256 |> :crypto.hash([url, 0, email]) |> Base.encode16() |> binary_part(0, 16)
+
+      {:error, _reason} ->
+        nil
     end
   end
 
@@ -276,11 +283,19 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
         source_type: "jira_project",
         lang: "markdown",
         natural_key: "jira:#{issue.key}",
-        content_hash: :crypto.hash(:sha256, issue.text) |> Base.encode16(case: :lower),
+        content_hash: content_hash(issue),
         raw_content: issue.text,
         metadata: issue.metadata
       }
     end
+  end
+
+  # An issue whose hash is the indexed one is skipped, so it covers what isn't in the
+  # text too: the same issue on another site has another URL.
+  defp content_hash(%{text: text, metadata: metadata}) do
+    :sha256
+    |> :crypto.hash([text, 0, :erlang.term_to_binary(metadata, [:deterministic])])
+    |> Base.encode16(case: :lower)
   end
 
   defp deletion_row(source, issue) do

@@ -96,11 +96,8 @@ defmodule RetrievalNode.Google.OAuth do
   @spec account(keyword()) :: String.t() | nil
   def account(config \\ app_config()) do
     case load(config) do
-      {:ok, _source, config} ->
-        :sha256 |> :crypto.hash(config[:refresh_token]) |> Base.encode16() |> binary_part(0, 16)
-
-      _ ->
-        nil
+      {:ok, _source, config} -> fingerprint(config)
+      _ -> nil
     end
   end
 
@@ -144,17 +141,23 @@ defmodule RetrievalNode.Google.OAuth do
   def disconnect(server \\ __MODULE__), do: GenServer.call(server, :disconnect, @call_timeout)
 
   @impl true
-  def init(opts), do: {:ok, %{opts: opts, token: nil, expires_at: 0, error: nil, consent: nil}}
+  def init(opts) do
+    {:ok, %{opts: opts, token: nil, account: nil, expires_at: 0, error: nil, consent: nil}}
+  end
 
   @impl true
   def handle_call(:access_token, _from, state) do
-    if state.token && now() < state.expires_at do
+    # The secrets file can be replaced by hand: another account needs another token.
+    account = account(config(state.opts))
+
+    if state.token && state.account == account && now() < state.expires_at do
       {:reply, {:ok, state.token}, state}
     else
       case refresh(state.opts) do
         {:ok, token, ttl} ->
           expires_at = now() + ttl - @expiry_margin_s
-          {:reply, {:ok, token}, %{state | token: token, expires_at: expires_at, error: nil}}
+          state = %{state | token: token, account: account, expires_at: expires_at, error: nil}
+          {:reply, {:ok, token}, state}
 
         {:error, reason} = error ->
           {:reply, error, %{state | token: nil, error: reason}}
@@ -363,6 +366,10 @@ defmodule RetrievalNode.Google.OAuth do
       {:error, {:not_configured, [@refresh_var]}} -> {:ok, config}
       error -> error
     end
+  end
+
+  defp fingerprint(config) do
+    :sha256 |> :crypto.hash(config[:refresh_token]) |> Base.encode16() |> binary_part(0, 16)
   end
 
   defp missing_vars(config), do: for({key, var} <- @vars, config[key] in [nil, ""], do: var)

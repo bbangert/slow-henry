@@ -305,25 +305,21 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     if args != job.args, do: {:ok, _job} = Oban.update_job(job, %{args: args})
   end
 
-  # A cursor from before the account was kept is taken for this one's.
+  # A cursor that doesn't say whose it is counts as another account's: the pass costs
+  # little, and a wrong guess would leave Docs out.
   defp for_account(%{state: %{cursor: cursor}} = run) do
     account = Drive.account()
 
-    cond do
-      account == nil or cursor["account"] == account ->
-        run
-
-      cursor["account"] == nil ->
-        update_cursor!(run, %{"account" => account})
-
-      true ->
-        Logger.info("source=#{run.source.name} another Google account: starting over")
-        run = %{run | pass: nil, tried: nil, parents: %{}}
-        # The job's position goes first: a run that dies in between finds the old
-        # account still in the cursor, and starts over again.
-        save_position(run)
-        cursor = %{"start_page_token" => nil, "full_pass_due" => nil, "scope" => nil}
-        update_cursor!(run, Map.put(cursor, "account", account))
+    if account == nil or cursor["account"] == account do
+      run
+    else
+      Logger.info("source=#{run.source.name} Google account not seen before: starting over")
+      run = %{run | pass: nil, tried: nil, parents: %{}}
+      # The job's position goes first: a run that dies in between finds the old
+      # account still in the cursor, and starts over again.
+      save_position(run)
+      cursor = %{"start_page_token" => nil, "full_pass_due" => nil, "scope" => nil}
+      update_cursor!(run, Map.put(cursor, "account", account))
     end
   end
 

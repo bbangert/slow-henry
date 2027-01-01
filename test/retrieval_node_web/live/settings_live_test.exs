@@ -432,6 +432,10 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
 
       put_env(:drive, access_token: "static")
       {:ok, view, _html} = live(conn, ~p"/settings")
+      assert status(view, "google") == "unusable"
+
+      File.rm!(Secrets.path())
+      {:ok, view, _html} = live(conn, ~p"/settings")
       assert status(view, "google") == "static token"
     end
 

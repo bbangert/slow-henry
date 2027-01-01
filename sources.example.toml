@@ -31,6 +31,14 @@ name = "core"
 url = "https://github.com/home-assistant/core.git"
 exclude = ["homeassistant/components/*", "!homeassistant/components/cloud"]
 
+# Also index the merged pull requests of a github.com repo: title, description,
+# comments and reviews, with the author and reviewers. Needs GITHUB_TOKEN, also
+# for a public repo. Turned off, the next sync removes them from the index.
+[[git]]
+name = "app"
+url = "https://github.com/my-org/app.git"
+pull_requests = true
+
 # Resolved issues of a Jira project. Set JIRA_BASE_URL, JIRA_EMAIL and
 # JIRA_API_TOKEN in the server's environment, or connect Jira on the settings page
 # (see "Settings page" in deploy/README.md).
