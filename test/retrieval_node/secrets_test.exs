@@ -77,6 +77,7 @@ defmodule RetrievalNode.SecretsTest do
           ~s("my key" = "s3cret"),
           ~s(a.b = "s3cret"),
           "a = 1",
+          ~s(a = "first"\na = "s3cret"),
           "[table]\na = \"s3cret\"",
           ~S(a = "s3cret\Uzz"),
           ~S(a = "s3cret\u),

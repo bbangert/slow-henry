@@ -21,7 +21,7 @@ defmodule RetrievalNode.Secrets do
 
   The file has mode 0600. It must be a regular file: a symbolic link in its place
   is neither read nor replaced. A file that can't be read, or holds anything else
-  than the lines above, is an error for reads and changes alike, and stays as it
+  than the lines above (or a name twice), is an error for reads and changes alike, and stays as it
   is until the operator repairs or removes it.
   """
 
@@ -96,12 +96,17 @@ defmodule RetrievalNode.Secrets do
   defp parse([], secrets), do: {:ok, secrets}
 
   defp parse([line | rest], secrets) do
-    with false <- line =~ ~r/\A\s*(#.*)?\z/,
-         [_, name, json] <- Regex.run(~r/\A\s*(#{@name})\s*=\s*(".*")\s*\z/, line),
+    if line =~ ~r/\A\s*(#.*)?\z/,
+      do: parse(rest, secrets),
+      else: parse_secret(line, rest, secrets)
+  end
+
+  defp parse_secret(line, rest, secrets) do
+    with [_, name, json] <- Regex.run(~r/\A\s*(#{@name})\s*=\s*(".*")\s*\z/, line),
+         false <- is_map_key(secrets, name),
          {:ok, value} <- Jason.decode(json) do
       parse(rest, Map.put(secrets, name, value))
     else
-      true -> parse(rest, secrets)
       _ -> {:error, :unreadable}
     end
   end
