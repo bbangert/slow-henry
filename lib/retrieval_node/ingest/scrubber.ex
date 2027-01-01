@@ -18,7 +18,7 @@ defmodule RetrievalNode.Ingest.Scrubber do
       a plain password or a connection string, which the regexes find. Both scan
       the text as it is and without its markdown escapes: Drive exports `ghp_x`
       as `ghp\\_x`, which neither would recognise.
-    * **GitHub** documents (`Ingest.GitHubDocs`: pull requests) → like Drive
+    * **GitHub** documents (`Ingest.GitHubDocs`: pull requests, issues) → like Drive
       text: prose, in markdown.
     * **jira** text → the regex scanner directly.
 

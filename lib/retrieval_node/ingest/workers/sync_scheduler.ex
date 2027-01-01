@@ -5,22 +5,26 @@ defmodule RetrievalNode.Ingest.Workers.SyncScheduler do
   fans out one `*Sync` job per active, allow-policy source of that kind. The `*Sync`
   workers' `unique` constraint collapses any overlap with webhook triggers.
 
-  The `git_prs` kind takes only the git sources `PullRequestSync.due/1` selects.
+  The `git_prs` and `git_issues` kinds take only the git sources that have those to
+  sync or to remove (`GitHubSync.due/2`).
   """
   use Oban.Worker, queue: :sync, max_attempts: 3
 
   import Ecto.Query
 
-  alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, PullRequestSync, RepoSync}
+  alias RetrievalNode.Ingest.Workers.{DriveSync, IssueSync, JiraSync, PullRequestSync, RepoSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.Source
 
   @kinds %{
     "git" => {:git_repo, RepoSync},
     "git_prs" => {:git_repo, PullRequestSync},
+    "git_issues" => {:git_repo, IssueSync},
     "jira" => {:jira_project, JiraSync},
     "drive" => {:drive_folder, DriveSync}
   }
+
+  @github [PullRequestSync, IssueSync]
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"kind" => kind}}) do
@@ -41,9 +45,9 @@ defmodule RetrievalNode.Ingest.Workers.SyncScheduler do
     end)
   end
 
-  defp due(query, PullRequestSync), do: PullRequestSync.due(query)
+  defp due(query, worker) when worker in @github, do: worker.due(query)
   defp due(query, _worker), do: query
 
-  defp job(PullRequestSync, source_id), do: PullRequestSync.now(source_id)
+  defp job(worker, source_id) when worker in @github, do: worker.now(source_id)
   defp job(worker, source_id), do: worker.new(%{"source_id" => source_id})
 end

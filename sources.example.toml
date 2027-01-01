@@ -32,15 +32,17 @@ url = "https://github.com/home-assistant/core.git"
 exclude = ["homeassistant/components/*", "!homeassistant/components/cloud"]
 
 # Also index the merged pull requests of a github.com repo: title, description,
-# comments and reviews, with the author and reviewers. Needs GITHUB_TOKEN, also
-# for a public repo. Turned off, the next sync removes them from the index.
+# comments and reviews, with the author and reviewers; or its issues, open and
+# closed, with labels, assignees and comments. Needs GITHUB_TOKEN, also for a public
+# repo. Turned off, the next sync removes them from the index.
 [[git]]
 name = "app"
 url = "https://github.com/my-org/app.git"
 pull_requests = true
 # open_pull_requests = true   # also the open ones, drafts included
 # bot_pull_requests = true    # also the open ones of bots (needs the line above)
-# max_age = "2y"              # only those merged, or open and updated, since:
+# issues = true               # with or without pull requests
+# max_age = "2y"              # only what was merged or closed, or is open and updated, since:
 #                             # a number and d, w, m or y
 
 # Resolved issues of a Jira project. Set JIRA_BASE_URL, JIRA_EMAIL and
