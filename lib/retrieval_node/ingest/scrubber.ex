@@ -16,8 +16,8 @@ defmodule RetrievalNode.Ingest.Scrubber do
     * **drive** text → `gitleaks` and the regex scanner, both. `gitleaks` knows
       many more token formats, but its rules are made for code: in prose it misses
       a plain password or a connection string, which the regexes find. Both scan
-      the text without its markdown escapes: Drive exports `ghp_x` as `ghp\\_x`,
-      which neither would recognise.
+      the text as it is and without its markdown escapes: Drive exports `ghp_x`
+      as `ghp\\_x`, which neither would recognise.
     * **jira** text → the regex scanner directly.
 
   A high-confidence secret that survives redaction — or content that no scanner
@@ -98,11 +98,9 @@ defmodule RetrievalNode.Ingest.Scrubber do
   end
 
   def scrub(content, :drive_folder) when is_binary(content) do
-    text = unescape(content)
-
-    case gitleaks_or_degrade(text) do
-      {:ok, findings} -> regex_scrub(content, "gitleaks+regex", text, findings)
-      :degraded -> regex_scrub(content, "gitleaks_degraded_regex", text)
+    case gitleaks_or_degrade(both_readings(content)) do
+      {:ok, found} -> markdown_scrub(content, "gitleaks+regex", found)
+      :degraded -> markdown_scrub(content, "gitleaks_degraded_regex", [])
     end
   end
 
@@ -119,14 +117,18 @@ defmodule RetrievalNode.Ingest.Scrubber do
     end
   end
 
-  # `text` is what is scanned: `content`, or that without its markdown escapes.
-  # `found` are another scanner's findings in it, redacted with the regexes'.
-  defp regex_scrub(content, scrub_mode, text \\ nil, found \\ []) do
-    findings = found ++ regex_scan(text || content)
+  defp markdown_scrub(content, scrub_mode, found) do
+    regex_scrub(content, scrub_mode, &markdown_findings(&1, found), &both_readings/1)
+  end
 
-    if text,
-      do: finish(content, escaped_spans(findings, content), scrub_mode, &unescape/1),
-      else: finish(content, findings, scrub_mode)
+  # `reading` of the redacted content is what is checked for surviving secrets.
+  defp regex_scrub(
+         content,
+         scrub_mode,
+         scan \\ &regex_scan/1,
+         reading \\ &Function.identity/1
+       ) do
+    finish(content, scan.(content), scrub_mode, reading)
   rescue
     # The regex scanner is pure Elixir and should never raise; if it does, NOTHING
     # scanned this content — the true fail-closed terminal state. Log the exception
@@ -164,6 +166,26 @@ defmodule RetrievalNode.Ingest.Scrubber do
   @escape ~r/\\([!-\/:-@\[-`{-~])/
 
   defp unescape(markdown), do: Regex.replace(@escape, markdown, "\\1")
+
+  # Neither alone is enough: an escape may split a token, or be what sets it off
+  # from the text around it (`\_` after a key that must end at a word boundary).
+  defp both_readings(markdown), do: markdown <> "\n" <> unescape(markdown)
+
+  # The regexes' findings in either reading, and the places of the secrets
+  # gitleaks `found` in both of them.
+  defp markdown_findings(content, found) do
+    text = unescape(content)
+    secrets = Enum.uniq_by(found, &{&1.rule_id, &1.match})
+
+    scan = fn reading ->
+      Enum.flat_map(secrets, &occurrences(&1, reading)) ++ regex_scan(reading)
+    end
+
+    Enum.uniq_by(
+      escaped_spans(scan.(text), content) ++ scan.(content),
+      &{&1.detector, &1.secret_type, &1.start, &1.length}
+    )
+  end
 
   # Moves findings in `unescape(content)` to where they are in `content`. Their
   # `match` stays the secret itself, which is what the audit log hashes.
@@ -359,6 +381,11 @@ defmodule RetrievalNode.Ingest.Scrubber do
     |> Enum.flat_map(&entry_to_findings(&1, content))
   end
 
+  defp occurrences(%{match: secret} = finding, content) do
+    for {start, length} <- :binary.matches(content, secret),
+        do: Map.merge(finding, %{start: start, length: length})
+  end
+
   defp entry_to_findings(entry, content) do
     secret = entry["Secret"] || entry["Match"] || ""
     rule_id = entry["RuleID"] || "gitleaks"
@@ -366,18 +393,10 @@ defmodule RetrievalNode.Ingest.Scrubber do
     if secret == "" do
       []
     else
-      content
-      |> :binary.matches(secret)
-      |> Enum.map(fn {start, length} ->
-        %{
-          detector: :gitleaks,
-          rule_id: rule_id,
-          secret_type: rule_id,
-          start: start,
-          length: length,
-          match: secret
-        }
-      end)
+      occurrences(
+        %{detector: :gitleaks, rule_id: rule_id, secret_type: rule_id, match: secret},
+        content
+      )
     end
   end
 

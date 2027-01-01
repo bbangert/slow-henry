@@ -199,6 +199,27 @@ defmodule RetrievalNode.Ingest.ScrubberTest do
                Scrubber.scrub("#{token} \\_#{escaped}\\_", :drive_folder)
     end
 
+    test "an escape that sets a secret off from its surroundings doesn't hide it" do
+      token = "ghp_" <> String.duplicate("a1B2", 9)
+
+      for gitleaks <- [:stub, :missing],
+          secret <- [@aws_key, token],
+          {before, rest} <- [{"", "\\_"}, {"", "\\_x"}, {"x\\_ ", "\\_"}] do
+        if gitleaks == :stub,
+          do: stub_gitleaks!("no-such-secret"),
+          else: Application.put_env(:retrieval_node, :gitleaks_cmd, "no-such-gitleaks")
+
+        assert {:ok, result} = Scrubber.scrub(before <> secret <> rest, :drive_folder)
+        refute result.redacted_content =~ secret
+        assert String.ends_with?(result.redacted_content, rest)
+      end
+
+      stub_gitleaks!("glx-only")
+      assert {:ok, result} = Scrubber.scrub("glx-only\\_ and glx\\-only", :drive_folder)
+      assert result.redacted_content == "[REDACTED:stub]\\_ and [REDACTED:stub]"
+      assert length(result.findings) == 2
+    end
+
     test "every one of many escaped secrets is redacted in place" do
       # Quadratic in either number, this would take minutes.
       count = 20_000
