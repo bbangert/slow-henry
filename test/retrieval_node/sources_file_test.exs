@@ -64,7 +64,7 @@ defmodule RetrievalNode.SourcesFileTest do
              "duplicate url"},
             {git.("https://me:s3cret@h/a", "https://h"), "invalid name"},
             {git.("a", "https://" <> String.duplicate("s3cret", 50)), "longer than 255"},
-            {git.("a", "https://s3cret\\u0000"), "control character"},
+            {git.("a", "https://h/s3cret\\u0000"), "control character"},
             {git.("a", "https://me:s3cret"), "invalid url"},
             {git.("a", "https://me:s3cret/h/a"), "invalid url"},
             {~s([[git]]\nname = "a"\nurl = "file:me:s3cret://x@h"\n), "invalid url"},

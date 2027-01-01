@@ -245,8 +245,33 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
         ],
         do: assert(shown.("https://me:" <> password) == "https://…")
 
-    assert shown.("https://m[e:s3cret") == "https://…"
+    for url <- [
+          "https://m[e:s",
+          "https://[me:s",
+          "https://[me:s]",
+          "https://[me:s]:1/a",
+          "https://me n:s/a"
+        ] do
+      assert shown.(url) == "https://…"
+      assert Source.hide_password("fatal: '#{url}/': no") == "fatal: 'https://…"
+    end
+
     assert shown.("https://me:s3'cret@h:1/a") == "https://…@h:1/a"
+  end
+
+  test "no mark around the colon gets a password shown" do
+    marks = ["", "1", "é", "\n" | String.graphemes(~S{[]:'"()!.,;?#%| })]
+
+    for a <- ["", "["], b <- marks, c <- marks, d <- marks do
+      url = "https://#{a}me#{b}:#{c}#{d}s3cret"
+
+      for shown <- [
+            Source.shown_identifier(%{identifier: url}),
+            Source.hide_password(url),
+            Source.hide_password("fatal: '#{url}/': no")
+          ],
+          do: refute(shown =~ "s3cret", url)
+    end
   end
 
   test "only what may be a password is hidden in a message" do
@@ -256,8 +281,8 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
           "file:///srv/a:b",
           "git://[::1]:22/a",
           "drive:me",
-          "unable to access 'https://h:8443': timeout",
-          "https://h:80: refused (https://h:1)"
+          "unable to access 'https://h:8443/': timeout",
+          "see https://h:1/, 'https://h/a' and https://h:80"
         ],
         do: assert(Source.hide_password(text) == text)
 

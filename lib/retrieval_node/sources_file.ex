@@ -102,9 +102,6 @@ defmodule RetrievalNode.SourcesFile do
   # default mirror slug; GitMirror.mirror_path/1 adds Path.safe_relative/1.
   @name_format ~r/\A\.?[A-Za-z0-9][A-Za-z0-9._-]*\z/
   @url_schemes ~w(https:// http:// ssh:// git:// file://)
-  # `https://me:s3cret`, with the host forgotten, would pass for a url without a password
-  # and be shown as it is.
-  @url_host ~r{\A[a-z]+://(?:.*@)?(?:\[[^\]/]*\]|[^:/\[]*)(?::\d*)?(?:/|\z)}s
   # Also keeps the key safe to interpolate into JQL.
   @project_format ~r/\A[A-Z][A-Z0-9_]*\z/
   @drive_id_format ~r/\A[A-Za-z0-9_-]+\z/
@@ -587,8 +584,9 @@ defmodule RetrievalNode.SourcesFile do
         {:error,
          "invalid url for #{inspect(name)}, it must start with #{Enum.join(@url_schemes, " ")}"}
 
-      not Regex.match?(@url_host, url) ->
-        {:error, "invalid url for #{inspect(name)}, after the host there can only be a port"}
+      not Source.host?(url) ->
+        {:error,
+         "invalid url for #{inspect(name)}, it needs a host, with nothing after it but a port"}
 
       not PathFilter.valid?(Map.get(item, "exclude", [])) ->
         {:error, "`exclude` must be a list of path patterns"}

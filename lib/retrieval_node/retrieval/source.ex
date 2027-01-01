@@ -47,33 +47,39 @@ defmodule RetrievalNode.Retrieval.Source do
     |> cast(attrs, [:name, :policy, :active, :config])
   end
 
+  # What may stand between `://` (and a hidden user) and the path: a name or an address,
+  # and a port. Anything else may be a password whose host was forgotten, as in
+  # `https://me:password`. (`https://me:123` can't be told from a port.)
+  @host "(?:…@)?(?:[[][0-9A-Fa-f:.]*[]]|[A-Za-z0-9._-]*)(?::[0-9]{0,5})?"
+  @url_with_host Regex.compile!("\\A[a-z]+://#{@host}(?:/|\\z)")
+  # In a message, where no quote or space is taken for the end of a url without a path: a
+  # password can hold either, and a text cut short is the smaller harm.
+  @url_without_host Regex.compile!("://(?!#{@host}(?:/|\\z)).*", "s")
+
+  @doc "Whether a clone url names its host, or has none for a path."
+  @spec host?(String.t()) :: boolean()
+  def host?(url), do: url |> hide_userinfo() |> String.match?(@url_with_host)
+
   @doc """
   The identifier of a source as it can be shown: without the password (or token) that a
-  clone url may hold. A source from before `SourcesFile` refused it can also have a url
-  without its host, like `https://me:password`: unless a port follows the colon, and then
-  a path or nothing, all after `://` goes. (`https://me:123` can't be told from a port.)
+  clone url may hold. Of one without a proper host, which `SourcesFile` refuses but once
+  accepted, only the scheme is left.
   """
   @spec shown_identifier(t() | %{identifier: String.t()}) :: String.t()
   def shown_identifier(%{identifier: identifier}) do
-    identifier
-    |> hide_userinfo()
-    |> String.replace(~r{\A([a-z]+://)(?!\[)[^/@:]*:(?!\d?\d?\d?\d?\d?(?:/|\z)).*}s, "\\1…")
+    case String.split(identifier, "://", parts: 2) do
+      [scheme, _rest] ->
+        if host?(identifier), do: hide_userinfo(identifier), else: scheme <> "://…"
+
+      [_no_url] ->
+        identifier
+    end
   end
 
-  @doc """
-  A message without the passwords in its urls, as `shown_identifier/1` does for a whole
-  url. Here one can also end at a quote or bracket, with more text or nothing after it.
-  """
+  @doc "A message without the passwords in its urls, by the rule of `shown_identifier/1`."
   @spec hide_password(String.t()) :: String.t()
-  def hide_password(text) do
-    text
-    |> hide_userinfo()
-    # Not at a space: a password can have one, and a text cut short is the smaller harm.
-    |> String.replace(
-      ~r{://(?!\[)[^\s/@:]*:(?!\d?\d?\d?\d?\d?(?:/|['"):](?:[\s.,:;)]|\z)|\z)).*}s,
-      "://…"
-    )
-  end
+  def hide_password(text),
+    do: text |> hide_userinfo() |> String.replace(@url_without_host, "://…")
 
   # Up to the last `@`, since a password may hold any character.
   defp hide_userinfo(text), do: String.replace(text, ~r{://.*@}s, "://…@")
