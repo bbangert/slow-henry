@@ -8,7 +8,9 @@ defmodule RetrievalNode.Ingest.Jira do
   Each issue is rendered as markdown: a `# KEY: summary` heading, lines for
   type, status, resolution and the optional fields the project turns on
   (`assignee`, `reporter`, `parent`: the epic, for a story), then its
-  description (`Jira.Adf`). The same fields are kept as chunk metadata.
+  description (`Jira.Adf`). The same fields are kept as chunk metadata, except
+  the summaries: only the text is scrubbed for secrets, so metadata holds no
+  free text from an issue.
 
   Config: `config :retrieval_node, :jira, base_url:, email:, api_token:` (from
   `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`). The Req
@@ -143,7 +145,6 @@ defmodule RetrievalNode.Ingest.Jira do
   defp metadata(key, fields, site_url, optional) do
     %{
       "issue_key" => key,
-      "name" => join([key, fields["summary"]], ": "),
       "url" => site_url && "#{String.trim_trailing(site_url, "/")}/browse/#{key}",
       "resolutiondate" => fields["resolutiondate"],
       "issue_type" => get_in(fields, ["issuetype", "name"]),
@@ -159,8 +160,7 @@ defmodule RetrievalNode.Ingest.Jira do
   defp optional_metadata("parent", fields) do
     %{
       "parent" => get_in(fields, ["parent", "key"]),
-      "parent_type" => get_in(fields, ["parent", "fields", "issuetype", "name"]),
-      "parent_summary" => get_in(fields, ["parent", "fields", "summary"])
+      "parent_type" => get_in(fields, ["parent", "fields", "issuetype", "name"])
     }
   end
 
@@ -172,7 +172,8 @@ defmodule RetrievalNode.Ingest.Jira do
       if is_binary(m["resolutiondate"]), do: String.slice(m["resolutiondate"], 0, 10)
 
     parent_type = if m["parent_type"], do: " (#{m["parent_type"]})"
-    parent = if m["parent"], do: join(["#{m["parent"]}#{parent_type}", m["parent_summary"]], ": ")
+    parent_summary = get_in(fields, ["parent", "fields", "summary"])
+    parent = if m["parent"], do: join(["#{m["parent"]}#{parent_type}", parent_summary], ": ")
 
     header =
       join(

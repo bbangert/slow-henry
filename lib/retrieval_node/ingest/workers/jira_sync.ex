@@ -24,8 +24,9 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   ## The cursor
 
     * `resolutiondate_watermark` — the latest resolution date staged.
-    * `resume` — while a pass is unfinished: the next page token, and the
-      watermark the pass started from (`since`). A run takes at most
+    * `resume` — while a pass is unfinished: the next page token (nil to ask for
+      the first page again), and the watermark the pass started from (`since`,
+      nil for a full backfill). A run takes at most
       #{@max_pages} pages; the next one continues there. The watermark alone
       can't do that: a pass starts a day before it, and more issues than one
       run takes may have been resolved within that day.
@@ -35,6 +36,9 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
   A 429 returns `{:snooze, seconds}` (parsed from `Retry-After`) so rate
   limits don't burn attempts; the snoozed run continues from `resume`.
+
+  A run is killed after 18 minutes, before Lifeline (20) would start a second
+  one beside it.
   """
   use Oban.Worker,
     queue: :sync,
@@ -57,6 +61,9 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   alias RetrievalNode.Ingest.{Jira, PendingChunks, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
+
+  @impl Oban.Worker
+  def timeout(_job), do: :timer.minutes(18)
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"source_id" => source_id}}) do
@@ -94,8 +101,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
   defp pull(source, run, page) do
     case Jira.fetch_resolved_page(source.identifier, run.since, run.page_token, run.fields) do
       {:ok, issues, next} ->
-        # A token handed back unchanged would repeat this page for ever.
-        next = if next != run.page_token, do: next
+        next = unless repeated?(source, run.page_token, next), do: next
         run = stage!(source, run, issues, next)
 
         cond do
@@ -120,13 +126,25 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
     end
   end
 
+  # A token handed back unchanged would repeat this page for ever.
+  defp repeated?(source, token, token) when is_binary(token) do
+    Logger.warning("source=#{source.name} Jira repeated a page token; ending this pass")
+    true
+  end
+
+  defp repeated?(_source, _token, _next), do: false
+
   # Jira refusing a request that carried a page token (expired, or issued for
-  # another query) would refuse it again: drop it, so the retry starts over from
-  # the watermark.
+  # another query) would refuse it again: drop it, so the retry starts the pass
+  # over. From `since`, not the watermark, which would leave out the issues
+  # without a resolution date that a backfill had not reached. Refused
+  # credentials (401, 403) say nothing about the token.
   defp failed(%{page_token: token} = run, {:jira_http, status, _body} = reason)
-       when is_binary(token) and status in 400..499 do
+       when is_binary(token) and status in 400..499 and status not in [401, 403] do
+    resume = %{"since" => run.since, "page_token" => nil}
+
     run.state
-    |> SyncState.changeset(%{cursor: Map.delete(run.cursor, "resume")})
+    |> SyncState.changeset(%{cursor: Map.put(run.cursor, "resume", resume)})
     |> Repo.update!()
 
     {:error, reason}

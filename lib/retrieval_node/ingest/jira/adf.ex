@@ -1,15 +1,18 @@
 defmodule RetrievalNode.Ingest.Jira.Adf do
   @moduledoc """
   Renders an Atlassian Document Format tree (a Jira Cloud description) as
-  markdown, so a chunker can split it on its headings and keep lists and code
-  blocks whole.
+  markdown, keeping its headings, lists, code blocks and tables.
 
   Covers the nodes Jira produces: headings, paragraphs, bullet, ordered and
   task lists (nested), code blocks (with their language), blockquotes,
-  panels, expands, rules, tables, and the inline nodes — text with its marks
-  (bold, italic, strike, code, link), mentions, emojis, dates, statuses,
-  inline cards. Media is dropped; an unknown node renders its children, so
-  its text is never lost.
+  panels, expands, rules, tables, and the inline nodes — text, links,
+  mentions, emojis, dates, statuses, inline cards. Media is dropped (its
+  caption isn't); an unknown node renders its children, so its text is never
+  lost.
+
+  Links are the only text mark rendered. Bold, italic, strike and inline code
+  are left as plain text: their delimiters would sit between a secret and what
+  identifies it (`**Password:** …`) and hide it from `Ingest.Scrubber`.
 
   `:heading_offset` pushes every heading down that many levels (capped at
   6), for a description that sits under the issue's own `#` heading.
@@ -57,8 +60,11 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
     |> children()
     |> Enum.map_join("\n", fn
       %{"type" => "taskItem"} = item ->
-        box = if attr(item, "state") == "DONE", do: "[x]", else: "[ ]"
-        "- #{box} " <> inline(children(item))
+        box(item) <> inline(children(item))
+
+      # Holds blocks where a `taskItem` holds inline nodes.
+      %{"type" => "blockTaskItem"} = item ->
+        indent(blocks(children(item), offset), "  ", box(item))
 
       %{"type" => "taskList"} = nested ->
         indent(block(nested, offset), "  ", "  ")
@@ -74,7 +80,7 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
 
   defp block(%{"type" => "codeBlock"} = node, _offset) do
     code = node |> children() |> Enum.map_join(&(&1["text"] || ""))
-    fence = backticks(code, 3)
+    fence = fence(code)
     "#{fence}#{attr(node, "language")}\n#{code}\n#{fence}"
   end
 
@@ -94,8 +100,7 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
   defp block(%{"type" => type} = node, _offset) when type in ["blockCard", "embedCard"],
     do: attr(node, "url") || ""
 
-  defp block(%{"type" => type}, _offset) when type in ["mediaSingle", "mediaGroup", "media"],
-    do: ""
+  defp block(%{"type" => "media"}, _offset), do: ""
 
   # Unknown block: keep its text. A node with inline children renders as a
   # paragraph, one with block children as blocks.
@@ -106,6 +111,8 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
   end
 
   defp block(node, _offset), do: inline([node])
+
+  defp box(item), do: if(attr(item, "state") == "DONE", do: "- [x] ", else: "- [ ] ")
 
   # A list item's first block follows the marker; its other blocks and nested
   # lists are indented under it.
@@ -198,53 +205,25 @@ defmodule RetrievalNode.Ingest.Jira.Adf do
 
   defp inline_node?(_node), do: false
 
-  # Code first: no other mark is rendered inside a code span.
   defp marks(text, marks) do
-    types = Enum.map(marks, & &1["type"])
+    case Enum.find(marks, &(&1["type"] == "link")) do
+      %{"attrs" => %{"href" => href}} when is_binary(href) and href != text ->
+        "[#{text}](#{href})"
 
-    if "code" in types do
-      wrap_link(code_span(text), marks)
-    else
-      text
-      |> wrap_if("strong" in types, "**")
-      |> wrap_if("em" in types, "_")
-      |> wrap_if("strike" in types, "~~")
-      |> wrap_link(marks)
+      _ ->
+        text
     end
   end
 
-  # A span holding backticks needs a longer delimiter, padded with spaces.
-  defp code_span(text) do
-    case backticks(text, 1) do
-      "`" -> "`#{text}`"
-      delimiter -> "#{delimiter} #{text} #{delimiter}"
-    end
-  end
-
-  # A run of backticks longer than any in `text`, and at least `min` long.
-  defp backticks(text, min) do
+  # A fence longer than any run of backticks in `code`, so the code can't close it.
+  defp fence(code) do
     longest =
       ~r/`+/
-      |> Regex.scan(text)
+      |> Regex.scan(code)
       |> Enum.map(fn [run] -> byte_size(run) end)
       |> Enum.max(fn -> 0 end)
 
-    String.duplicate("`", max(min, longest + 1))
-  end
-
-  defp wrap_if(text, true, delim) do
-    # Markdown emphasis can't open or close on whitespace.
-    trimmed = String.trim(text)
-    if trimmed == "", do: text, else: String.replace(text, trimmed, delim <> trimmed <> delim)
-  end
-
-  defp wrap_if(text, false, _delim), do: text
-
-  defp wrap_link(text, marks) do
-    case Enum.find(marks, &(&1["type"] == "link")) do
-      %{"attrs" => %{"href" => href}} when is_binary(href) -> "[#{text}](#{href})"
-      _ -> text
-    end
+    String.duplicate("`", max(3, longest + 1))
   end
 
   # ADF dates are epoch milliseconds, as a string.

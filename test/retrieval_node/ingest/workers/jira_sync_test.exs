@@ -10,10 +10,15 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
   @max_pages 50
 
   setup do
-    prev = Application.get_env(:retrieval_node, :jira_req_options)
+    prev = Application.fetch_env(:retrieval_node, :jira_req_options)
     Application.put_env(:retrieval_node, :jira_req_options, plug: {Req.Test, __MODULE__})
-    on_exit(fn -> Application.put_env(:retrieval_node, :jira_req_options, prev) end)
-    :ok
+
+    on_exit(fn ->
+      case prev do
+        {:ok, options} -> Application.put_env(:retrieval_node, :jira_req_options, options)
+        :error -> Application.delete_env(:retrieval_node, :jira_req_options)
+      end
+    end)
   end
 
   defp source!(config \\ %{}) do
@@ -155,18 +160,52 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
     assert staged_keys() == ["jira:ENG-1", "jira:ENG-2"]
   end
 
-  for {status, kept?} <- [{400, false}, {410, false}, {503, true}] do
+  for {status, kept?} <- [{400, false}, {410, false}, {401, true}, {403, true}, {503, true}] do
     test "a #{status} on a resumed page #{if kept?, do: "keeps", else: "drops"} the token" do
       source = source!()
-      resume = %{"since" => nil, "page_token" => "old"}
+      resume = %{"since" => "2026-02-01T00:00:00.000+0000", "page_token" => "old"}
       watermark = "2026-03-01T10:00:00.000+0000"
       cursor!(source, %{"resolutiondate_watermark" => watermark, "resume" => resume})
       stub(fn _ -> {unquote(status), %{"errorMessages" => ["no"]}} end)
 
       assert {:error, {:jira_http, unquote(status), _}} = run(source)
-      assert cursor(source)["resume"] == if(unquote(kept?), do: resume)
+      dropped = %{resume | "page_token" => nil}
+      assert cursor(source)["resume"] == if(unquote(kept?), do: resume, else: dropped)
       assert cursor(source)["resolutiondate_watermark"] == watermark
     end
+  end
+
+  test "a token refused mid-backfill restarts the backfill, not from the watermark" do
+    source = source!()
+
+    stub(fn
+      %{"nextPageToken" => "t1"} -> {400, %{}}
+      _ -> page([issue("ENG-1")], "t1")
+    end)
+
+    assert {:error, _} = run(source)
+    requests()
+
+    stub(fn _ -> page([issue("ENG-1"), issue("ENG-2", nil)], nil) end)
+    assert :ok = run(source)
+    assert [retry] = requests()
+    refute Map.has_key?(retry, "nextPageToken")
+    refute retry["jql"] =~ "resolutiondate >="
+    assert staged_keys() == ["jira:ENG-1", "jira:ENG-1", "jira:ENG-2"]
+  end
+
+  test "the watermark never goes backwards, and isLast wins over a token" do
+    source = source!()
+    watermark = "2026-05-01T00:00:00.000+0000"
+    cursor!(source, %{"resolutiondate_watermark" => watermark})
+
+    stub(fn _ ->
+      {200, %{"issues" => [issue("ENG-1")], "isLast" => true, "nextPageToken" => "t1"}}
+    end)
+
+    assert :ok = run(source)
+    assert length(requests()) == 1
+    assert cursor(source) == %{"resolutiondate_watermark" => watermark}
   end
 
   test "a token handed back unchanged ends the pass" do
@@ -230,7 +269,6 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
 
     assert row.metadata == %{
              "issue_key" => "ENG-1",
-             "name" => "ENG-1: S ENG-1",
              "url" => "https://jira.test/browse/ENG-1",
              "resolutiondate" => "2026-03-01T10:00:00.000+0000",
              "issue_type" => "Story",
@@ -238,11 +276,54 @@ defmodule RetrievalNode.Ingest.Workers.JiraSyncTest do
              "resolution" => "Fixed",
              "assignee" => "Ada",
              "parent" => "ENG-0",
-             "parent_type" => "Epic",
-             "parent_summary" => "Big thing"
+             "parent_type" => "Epic"
            }
 
     assert cursor(source)["fields"] == ["assignee", "parent"]
+  end
+
+  # The rule: only the text is scrubbed, so no summary may reach metadata.
+  test "no summary reaches chunk metadata, which is not scrubbed" do
+    source = source!(%{"parent" => true})
+    secret = "token=hunter2hunter2"
+    parent = %{"key" => "ENG-0", "fields" => %{"summary" => "epic #{secret}"}}
+    fields = %{"summary" => "leak #{secret}", "parent" => parent}
+
+    stub(fn _ -> page([issue("ENG-1", nil, fields)], nil) end)
+    assert :ok = run(source)
+
+    assert [row] = Repo.all(PendingChunk)
+    assert row.raw_content =~ "Parent: ENG-0: epic #{secret}"
+    refute inspect(row.metadata) =~ "hunter2"
+  end
+
+  test "an unset person or parent adds no line and no metadata" do
+    source = source!(%{"assignee" => true, "reporter" => true, "parent" => true})
+    unset = %{"assignee" => nil, "reporter" => %{"displayName" => "Grace"}}
+
+    stub(fn _ -> page([issue("ENG-1", nil, unset)], nil) end)
+    assert :ok = run(source)
+
+    assert [row] = Repo.all(PendingChunk)
+    assert row.raw_content == "# ENG-1: S ENG-1\nReporter: Grace"
+    assert row.metadata["reporter"] == "Grace"
+    assert Map.keys(row.metadata) == ["issue_key", "reporter", "url"]
+  end
+
+  test "a sync with unchanged fields is incremental; turning them off refetches" do
+    source = source!(%{"reporter" => true})
+    stub(fn _ -> page([issue("ENG-1")], nil) end)
+
+    assert :ok = run(source)
+    assert :ok = run(source)
+    assert [_, %{"jql" => second}] = requests()
+    assert second =~ "resolutiondate >="
+
+    source |> Source.update_changeset(%{config: %{}}) |> Repo.update!()
+    assert :ok = run(source)
+    assert [%{"jql" => third}] = requests()
+    refute third =~ "resolutiondate >="
+    assert cursor(source)["fields"] == []
   end
 
   test "changing the optional fields fetches every issue again" do

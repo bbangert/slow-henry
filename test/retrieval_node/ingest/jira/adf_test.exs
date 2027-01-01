@@ -2,6 +2,7 @@ defmodule RetrievalNode.Ingest.Jira.AdfTest do
   use ExUnit.Case, async: true
 
   alias RetrievalNode.Ingest.Jira.Adf
+  alias RetrievalNode.Ingest.Scrubber
 
   defp doc(content), do: %{"type" => "doc", "version" => 1, "content" => content}
   defp text(t, marks \\ []), do: %{"type" => "text", "text" => t, "marks" => marks}
@@ -119,23 +120,42 @@ defmodule RetrievalNode.Ingest.Jira.AdfTest do
     assert Adf.to_markdown(adf) == "| Region | Node |\n| --- | --- |\n| eu | a\\|b |"
   end
 
-  test "marks: bold, italic, strike, code, link" do
+  test "links are the only mark rendered; a bare link isn't repeated" do
+    link = &%{"type" => "link", "attrs" => %{"href" => &1}}
+
     adf =
       doc([
         p([
           text("bold", [%{"type" => "strong"}]),
           text(" "),
-          text("it", [%{"type" => "em"}]),
+          text("docs", [link.("https://x.dev")]),
           text(" "),
-          text("old", [%{"type" => "strike"}]),
-          text(" "),
-          text("mix test", [%{"type" => "code"}, %{"type" => "strong"}]),
-          text(" "),
-          text("docs", [%{"type" => "link", "attrs" => %{"href" => "https://x.dev"}}])
+          text("https://y.dev", [link.("https://y.dev")])
         ])
       ])
 
-    assert Adf.to_markdown(adf) == "**bold** _it_ ~~old~~ `mix test` [docs](https://x.dev)"
+    assert Adf.to_markdown(adf) == "bold [docs](https://x.dev) https://y.dev"
+  end
+
+  # The rule: nothing the renderer adds may hide a secret from the scrubber.
+  test "no mark, on the key or the value, hides a secret from the scrubber" do
+    for mark <- ~w(strong em strike code underline textColor subsup),
+        {key_marks, value_marks} <- [{[mark], []}, {[], [mark]}, {[mark], [mark]}] do
+      marked = fn t, types -> text(t, Enum.map(types, &%{"type" => &1})) end
+
+      rendered =
+        Adf.to_markdown(
+          doc([
+            p([
+              marked.("password:", key_marks),
+              text(" "),
+              marked.("hunter2hunter2", value_marks)
+            ])
+          ])
+        )
+
+      assert [%{secret_type: "generic_secret"}] = Scrubber.regex_scan(rendered), rendered
+    end
   end
 
   test "inline nodes: mention, emoji, inline card, status, date" do
@@ -179,14 +199,29 @@ defmodule RetrievalNode.Ingest.Jira.AdfTest do
     assert Adf.to_markdown(adf) == "- [ ] outer\n  - [ ] inner"
   end
 
-  test "code holding backticks can't close its own block or span" do
-    adf =
-      doc([
-        %{"type" => "codeBlock", "content" => [text("```\nnested\n```")]},
-        p([text("a`b", [%{"type" => "code"}])])
-      ])
+  test "code holding backticks can't close its own block" do
+    adf = doc([%{"type" => "codeBlock", "content" => [text("```\nnested\n```")]}])
 
-    assert Adf.to_markdown(adf) == "````\n```\nnested\n```\n````\n\n`` a`b ``"
+    assert Adf.to_markdown(adf) == "````\n```\nnested\n```\n````"
+  end
+
+  test "block task items keep their checkbox and their paragraphs" do
+    item = %{
+      "type" => "blockTaskItem",
+      "attrs" => %{"state" => "DONE"},
+      "content" => [p([text("one")]), p([text("two")])]
+    }
+
+    assert Adf.to_markdown(doc([%{"type" => "taskList", "content" => [item]}])) ==
+             "- [x] one\n\n  two"
+  end
+
+  test "a media caption is kept" do
+    caption = %{"type" => "caption", "content" => [text("the failing graph")]}
+    media = %{"type" => "media", "attrs" => %{"id" => "x"}}
+    adf = doc([%{"type" => "mediaSingle", "content" => [media, caption]}])
+
+    assert Adf.to_markdown(adf) == "the failing graph"
   end
 
   test "a list item's further blocks and code lines are indented under its marker" do
