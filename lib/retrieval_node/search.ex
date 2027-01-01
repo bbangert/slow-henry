@@ -28,6 +28,8 @@ defmodule RetrievalNode.Search do
     * `:source_id` / `:source_type` / `:repo` / `:lang` — optional filters applied
       inside both ranking CTEs (see `HybridQuery`). `:source_type` is the DB enum
       string (`"git_repo"`/`"jira_project"`/`"drive_folder"`)
+    * `:author` / `:reviewer` / `:involves` — a GitHub login, likewise applied inside
+      every leg (see `HybridQuery.search/1`)
     * `:top_k` — result count (default 20)
     * `:graph` — boolean; adds `HybridQuery`'s third entity-mention leg (default
       from config `:graph_leg_default`, currently `false`). Opt-in because its
@@ -66,7 +68,16 @@ defmodule RetrievalNode.Search do
 
     query_opts =
       opts
-      |> Keyword.take([:source_id, :source_type, :repo, :lang, :graph])
+      |> Keyword.take([
+        :source_id,
+        :source_type,
+        :repo,
+        :lang,
+        :author,
+        :reviewer,
+        :involves,
+        :graph
+      ])
       |> Keyword.merge(embedding: embedding, text_query: query_text, top_k: query_top_k)
 
     rows = HybridQuery.search(query_opts)

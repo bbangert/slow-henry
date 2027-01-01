@@ -8,9 +8,9 @@ defmodule RetrievalNode.Search.HybridQuery do
   at the edge of what the macro DSL expresses cleanly, and the load-bearing
   correctness property is far easier to read (and `EXPLAIN ANALYZE`) in plain
   SQL. That property: the optional `source_id`/`repo`/`lang`/`source_type`
-  filters are applied **inside each leg's own `WHERE`** — so the `row_number()`
-  window ranks only the already-filtered set. A filter applied after fusion
-  could let an out-of-scope chunk consume a rank-1 slot and starve an in-scope
+  filters, and those on people, are applied **inside each leg's own `WHERE`** —
+  so the `row_number()` window ranks only the already-filtered set. A filter
+  applied after fusion could let an out-of-scope chunk consume a rank-1 slot and starve an in-scope
   chunk, silently degrading filtered recall.
 
   The legs query `chunks` directly and do **not** share a `candidates` CTE. An
@@ -58,6 +58,14 @@ defmodule RetrievalNode.Search.HybridQuery do
   filtered rows are found while preserving exact distance order
   (`relaxed_order` was measured to reorder results). The settings are
   transaction-local.
+
+  That scan gives up after `hnsw.max_scan_tuples` (20,000) rows, so of a filter
+  that few chunks match it finds only those near the query. One person's
+  documents are such a few, hence with a filter on people the leg is exact: it
+  reads all that match, by the indexes on people, and sorts them by distance.
+  The planner can't be left to choose. It takes a fixed share of the table to
+  match, and so picks the HNSW index once the table is large: of 300 chunks
+  among 700,000, `involves` then found 15.
 
   Returns back-link projection maps (no `content`) ordered by fused score desc;
   full content is fetched separately (`get_file` / targeted `Repo.get`) only when
@@ -136,6 +144,9 @@ defmodule RetrievalNode.Search.HybridQuery do
           source_type: String.t() | nil,
           repo: String.t() | nil,
           lang: String.t() | nil,
+          author: String.t() | nil,
+          reviewer: String.t() | nil,
+          involves: String.t() | nil,
           top_k: pos_integer(),
           graph: boolean()
         ]
@@ -147,32 +158,45 @@ defmodule RetrievalNode.Search.HybridQuery do
   # query — no entity JOIN text appears in it at all.
   # ---------------------------------------------------------------------
 
-  # Filter predicates against a bare `chunks` FROM (vector_search, fts_search).
-  @filters_bare """
-  AND ($5::uuid IS NULL OR source_id = $5)
-      AND ($6::text IS NULL OR repo = $6)
-      AND ($7::text IS NULL OR lang = $7)
-      AND ($8::text IS NULL OR source_type = $8)\
-  """
+  # A GitHub login matches whatever its case, as on GitHub. Only the documents of GitHub
+  # have these fields. The expressions are those of `chunks_author_idx` and
+  # `chunks_reviewers_idx`: see their migration before changing one.
+  author = fn c, n -> "lower(#{c}metadata->>'author') = $#{n}" end
+  reviewer = fn c, n -> "lower((#{c}metadata->'reviewers')::text)::jsonb ? $#{n}" end
 
-  # Same four filters, qualified for the entity leg's joined `chunks c`.
-  @filters_c """
-  AND ($5::uuid IS NULL OR c.source_id = $5)
-      AND ($6::text IS NULL OR c.repo = $6)
-      AND ($7::text IS NULL OR c.lang = $7)
-      AND ($8::text IS NULL OR c.source_type = $8)\
-  """
+  filters = fn c ->
+    """
+    AND ($5::uuid IS NULL OR #{c}source_id = $5)
+        AND ($6::text IS NULL OR #{c}repo = $6)
+        AND ($7::text IS NULL OR #{c}lang = $7)
+        AND ($8::text IS NULL OR #{c}source_type = $8)
+        AND ($9::text IS NULL OR #{author.(c, 9)})
+        AND ($10::text IS NULL OR #{reviewer.(c, 10)})
+        AND ($11::text IS NULL OR #{author.(c, 11)} OR #{reviewer.(c, 11)})\
+    """
+  end
 
-  @vector_leg_sql """
-  vector_search AS (
-    SELECT id, row_number() OVER (ORDER BY embedding <=> $1::vector) AS rank
-    FROM chunks
-    WHERE embedding IS NOT NULL
-      #{@filters_bare}
-    ORDER BY embedding <=> $1::vector
-    LIMIT #{@candidate_pool}
-  )\
-  """
+  # Against a bare `chunks` FROM (vector_search, fts_search), and qualified for the
+  # entity leg's joined `chunks c`.
+  @filters_bare filters.("")
+  @filters_c filters.("c.")
+
+  vector_leg = fn distance ->
+    """
+    vector_search AS (
+      SELECT id, row_number() OVER (ORDER BY #{distance}) AS rank
+      FROM chunks
+      WHERE embedding IS NOT NULL
+        #{@filters_bare}
+      ORDER BY #{distance}
+      LIMIT #{@candidate_pool}
+    )\
+    """
+  end
+
+  @vector_leg_sql vector_leg.("embedding <=> $1::vector")
+  # No index serves an expression, so this is exact (see "Vector leg depth").
+  @exact_vector_leg_sql vector_leg.("(embedding <=> $1::vector) + 0")
 
   @fts_leg_sql """
   fts_search AS (
@@ -196,7 +220,7 @@ defmodule RetrievalNode.Search.HybridQuery do
   # matches is what made the leg cost hundreds of ms.
   @term_match_cap 200
 
-  # entity_search: each significant query term ($10+) is matched as an ILIKE
+  # entity_search: each significant query term ($13+) is matched as an ILIKE
   # substring of entities.qualified_name (trigram GIN index), then followed
   # through entity_mentions to the linked chunk. Two stages, and the split
   # matters: `entity_matches` pre-selects matching symbols FIRST, scores only
@@ -256,7 +280,7 @@ defmodule RetrievalNode.Search.HybridQuery do
   )\
   """
 
-  # entity_search contributes at weight $10 (config `:graph_leg_weight`)
+  # entity_search contributes at weight $12 (config `:graph_leg_weight`)
   # rather than 1.0 like the tuned vector/FTS pair — see moduledoc.
   @fused_three_leg_sql """
   fused AS (
@@ -266,7 +290,7 @@ defmodule RetrievalNode.Search.HybridQuery do
       UNION ALL
       SELECT id, rank, 1.0::float AS weight FROM fts_search
       UNION ALL
-      SELECT id, rank, $9::float AS weight FROM entity_search
+      SELECT id, rank, $12::float AS weight FROM entity_search
     ) ranked
     GROUP BY id
   )\
@@ -282,12 +306,17 @@ defmodule RetrievalNode.Search.HybridQuery do
   LIMIT $4\
   """
 
-  @sql """
-  WITH #{@vector_leg_sql},
-  #{@fts_leg_sql},
-  #{@fused_two_leg_sql}
-  #{@select_sql}
-  """
+  two_leg = fn vector_leg ->
+    """
+    WITH #{vector_leg},
+    #{@fts_leg_sql},
+    #{@fused_two_leg_sql}
+    #{@select_sql}
+    """
+  end
+
+  @sql two_leg.(@vector_leg_sql)
+  @people_sql two_leg.(@exact_vector_leg_sql)
 
   # One sub-select per significant term, text-built per call (the term count
   # varies, 1..8): each term's pattern is a bind parameter at its own position,
@@ -296,12 +325,12 @@ defmodule RetrievalNode.Search.HybridQuery do
   # planner, which then prefers a LIMIT-driven seq scan of the whole entities
   # table. A term matching more than @term_match_cap entities is dropped from
   # the leg (non-discriminating; see the cap's comment). Term i binds at
-  # $(10 + 2i) with its ILIKE pattern at $(11 + 2i).
+  # $(13 + 2i) with its ILIKE pattern at $(14 + 2i).
   defp entity_matches_sql(term_count) do
     per_term =
       Enum.map_join(0..(term_count - 1), "\n      UNION ALL\n", fn i ->
-        term = 10 + 2 * i
-        pat = 11 + 2 * i
+        term = 13 + 2 * i
+        pat = 14 + 2 * i
 
         """
         (SELECT #{i} AS term_idx, e.id, word_similarity($#{term}::text, e.qualified_name) AS sim
@@ -330,9 +359,12 @@ defmodule RetrievalNode.Search.HybridQuery do
     """
   end
 
-  defp graph_sql(term_count) do
+  defp plain_sql(true = _people?), do: @people_sql
+  defp plain_sql(false), do: @sql
+
+  defp graph_sql(people?, term_count) do
     """
-    WITH #{@vector_leg_sql},
+    WITH #{if people?, do: @exact_vector_leg_sql, else: @vector_leg_sql},
     #{@fts_leg_sql},
     #{entity_matches_sql(term_count)},
     #{@entity_leg_sql},
@@ -348,6 +380,10 @@ defmodule RetrievalNode.Search.HybridQuery do
   (default #{@default_top_k}). `:source_type` is the DB enum string
   (`"git_repo"`/`"jira_project"`/`"drive_folder"`).
 
+  `:author`, `:reviewer` and `:involves` (either of them) take a GitHub login, in any
+  case, with or without an `@`, and match only documents that have one: pull requests,
+  and for the author issues and releases too.
+
   `:graph` (default from config `:graph_leg_default`, currently `false`) adds
   the third entity-mention leg described in the moduledoc. The leg
   ships opt-in: its query cost is paid on every request it runs on,
@@ -356,7 +392,7 @@ defmodule RetrievalNode.Search.HybridQuery do
   the plain two-leg query runs instead.
   """
   @spec search(opts) :: [result]
-  # sobelow: the SQL is one compile-time attribute (@sql) or graph_sql/1,
+  # sobelow: the SQL is a compile-time attribute (plain_sql/1) or graph_sql/2,
   # whose only interpolation is compile-time constants and positional
   # placeholders; every runtime value — including the terms — travels as a
   # bind parameter.
@@ -381,17 +417,26 @@ defmodule RetrievalNode.Search.HybridQuery do
       dump_uuid(opts[:source_id]),
       opts[:repo],
       opts[:lang],
-      opts[:source_type]
+      opts[:source_type],
+      login(opts[:author]),
+      login(opts[:reviewer]),
+      login(opts[:involves])
     ]
 
-    plain = fn -> with_vector_scan_settings(fn -> Repo.query!(@sql, base_params) end) end
+    people? = Enum.any?([:author, :reviewer, :involves], &opts[&1])
+    sql = plain_sql(people?)
+    plain = fn -> with_vector_scan_settings(fn -> Repo.query!(sql, base_params) end) end
 
     result =
       if graph? do
         graph_params =
           base_params ++ [graph_leg_weight() | Enum.flat_map(terms, &[&1, like_pattern(&1)])]
 
-        case run_graph_query(graph_sql(length(terms)), graph_params, graph_leg_timeout_ms()) do
+        case run_graph_query(
+               graph_sql(people?, length(terms)),
+               graph_params,
+               graph_leg_timeout_ms()
+             ) do
           {:ok, result} ->
             result
 
@@ -410,6 +455,9 @@ defmodule RetrievalNode.Search.HybridQuery do
     %Postgrex.Result{rows: rows} = result
     Enum.map(rows, &row_to_result/1)
   end
+
+  defp login(nil), do: nil
+  defp login(name), do: name |> String.trim() |> String.trim_leading("@") |> String.downcase()
 
   @doc false
   # Runs the graph-leg query under a transaction-scoped statement_timeout so a
@@ -475,7 +523,7 @@ defmodule RetrievalNode.Search.HybridQuery do
   # ILIKE's default escape character.
   defp like_pattern(term), do: "%" <> String.replace(term, ~r/([%_\\])/, "\\\\\\1") <> "%"
 
-  # Normalized to a non-negative float: the SQL binds it as `$9::float`, and a
+  # Normalized to a non-negative float: the SQL binds it as `$12::float`, and a
   # misconfigured (negative/non-numeric) weight must not invert or break fusion.
   defp graph_leg_weight do
     case Application.get_env(:retrieval_node, :graph_leg_weight, 0.5) do
