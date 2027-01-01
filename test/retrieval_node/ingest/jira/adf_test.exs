@@ -149,8 +149,8 @@ defmodule RetrievalNode.Ingest.Jira.AdfTest do
       {left, right} = String.split_at(token, at)
 
       for run <- [[text(left, [mark]), text(right)], [text(left), text(right, [mark])]] do
-        {:ok, result} = doc([p(run)]) |> Adf.to_markdown() |> Scrubber.scrub(:jira_project)
-        assert [%{secret_type: "aws_access_key_id", match: ^token}] = result.findings
+        findings = doc([p(run)]) |> Adf.to_markdown() |> Scrubber.regex_scan()
+        assert [%{secret_type: "aws_access_key_id", match: ^token}] = findings
       end
     end
   end

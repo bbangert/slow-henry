@@ -436,11 +436,11 @@ work, and `RetrievalNode.Release.reembed_status()` shows progress.
 Go through `bin/docker-entrypoint` so the generated secret is loaded. Release
 `remote` and `rpc` do not work: Erlang distribution is disabled.
 
-### After a chunker change
+### After a change of the chunker or the secret scan
 
 A sync skips files that didn't change, so already indexed content keeps its old
-chunks until it is re-chunked. When a release changes the chunker, run this
-once, with the server up:
+chunks until it is re-chunked. When a release changes the chunker, or what is
+scanned for secrets, run this once, with the server up:
 
 ```
 docker compose exec app bin/docker-entrypoint eval 'RetrievalNode.Release.rechunk()'

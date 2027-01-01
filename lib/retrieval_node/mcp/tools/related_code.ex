@@ -40,6 +40,7 @@ defmodule RetrievalNode.MCP.Tools.RelatedCode do
 
   alias Anubis.Server.Response
   alias RetrievalNode.Graph
+  alias RetrievalNode.MCP.Args
 
   @relation_map %{
     "definitions" => :definitions,
@@ -48,11 +49,6 @@ defmodule RetrievalNode.MCP.Tools.RelatedCode do
     "imports" => :imports,
     "importers" => :importers
   }
-
-  # pg_trgm/word_similarity cost scales with input length; 256 bytes covers
-  # any real qualified name (no legitimate module/class/function path gets
-  # anywhere close). The same cap bounds the repo/lang filters.
-  @max_arg_bytes 256
 
   schema do
     field(:entity, :string,
@@ -79,9 +75,9 @@ defmodule RetrievalNode.MCP.Tools.RelatedCode do
 
   @impl true
   def execute(%{entity: entity} = params, frame) do
-    with :ok <- validate_text(:entity, entity),
-         :ok <- validate_optional_text(:repo, Map.get(params, :repo)),
-         :ok <- validate_optional_text(:lang, Map.get(params, :lang)),
+    with :ok <- Args.text(:entity, entity),
+         :ok <- Args.optional_text(:repo, Map.get(params, :repo)),
+         :ok <- Args.optional_text(:lang, Map.get(params, :lang)),
          {:ok, relation} <- normalize_relation(Map.get(params, :relation)),
          {:ok, hops} <- normalize_hops(Map.get(params, :hops)) do
       run(entity, relation, hops, params, frame)
@@ -89,27 +85,6 @@ defmodule RetrievalNode.MCP.Tools.RelatedCode do
       {:error, msg} -> {:reply, Response.error(Response.tool(), msg), frame}
     end
   end
-
-  defp validate_optional_text(_name, nil), do: :ok
-  defp validate_optional_text(name, value), do: validate_text(name, value)
-
-  defp validate_text(name, value) when is_binary(value) do
-    cond do
-      String.trim(value) == "" ->
-        {:error, "#{name} must not be blank"}
-
-      byte_size(value) > @max_arg_bytes ->
-        {:error, "#{name} too long (#{byte_size(value)} bytes, max #{@max_arg_bytes})"}
-
-      not String.valid?(value) or String.contains?(value, <<0>>) ->
-        {:error, "invalid #{name}"}
-
-      true ->
-        :ok
-    end
-  end
-
-  defp validate_text(name, _value), do: {:error, "#{name} must be a string"}
 
   defp run(entity, relation, hops, params, frame) do
     # Relations that read a definition site or outgoing edges need
