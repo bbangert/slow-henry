@@ -215,6 +215,27 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       assert keys(drive) == ["drive:a", "drive:d1"]
     end
 
+    test "a document that failed before a rate limit is logged when passed over", ctx do
+      chunk(ctx.drive, %{"doc_id" => "a", "name" => "A"})
+      limited = {429, "slow down"}
+      drive_stub(%{"a" => {200, "# A"}, "d1" => {500, "boom"}, "gone" => limited})
+
+      log =
+        capture_log(fn ->
+          assert {{:snooze, 60}, args} = run_job(DriveSync, ctx.args)
+          assert args["rechunk_from"] == "gone"
+        end)
+
+      assert log =~ "doc=d1 keeps its old chunks"
+    end
+
+    test "a rate limit after nothing but failures stays where it was", ctx do
+      drive_stub(%{"d1" => {500, "boom"}, "gone" => {429, "slow down"}})
+
+      assert {{:snooze, 60}, args} = run_job(DriveSync, ctx.args)
+      assert args == Map.put(ctx.args, "rechunk_from", "")
+    end
+
     test "a 403 that isn't a rate limit is a failed export", ctx do
       forbidden = {403, %{"error" => %{"errors" => [%{"reason" => "forbidden"}]}}}
       drive_stub(%{"d1" => forbidden, "gone" => {200, "# Back"}})
@@ -343,7 +364,9 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       chunk(jira, %{"issue_key" => "P-2"})
       jira_stub(fn _ -> 200 end, &Enum.map(&1, fn key -> String.replace(key, "P-2", "P-900") end))
 
-      assert {:ok, _} = run_job(JiraSync, args)
+      log = capture_log(fn -> assert {:ok, _} = run_job(JiraSync, args) end)
+
+      assert log =~ "didn't return (moved, deleted or hidden): P-2"
       assert [%{natural_key: "jira:P-1"}] = staged(jira)
     end
 

@@ -101,6 +101,7 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
 
         {:ok, _ids} = PendingChunks.insert_raw_all(rows)
         SourceOwner.notify(source.id)
+        log_missing(source, keys -- Enum.map(issues, & &1.key))
         {:ok, next}
 
       {:error, {:not_configured, vars}} ->
@@ -109,6 +110,15 @@ defmodule RetrievalNode.Ingest.Workers.JiraSync do
       stop ->
         {stop, hd(keys)}
     end
+  end
+
+  defp log_missing(_source, []), do: :ok
+
+  defp log_missing(source, keys) do
+    Logger.warning(
+      "source=#{source.name} rechunk: keeping the old chunks of issues the search " <>
+        "didn't return (moved, deleted or hidden): #{Enum.join(keys, ", ")}"
+    )
   end
 
   defp sync(%Source{id: source_id} = source) do

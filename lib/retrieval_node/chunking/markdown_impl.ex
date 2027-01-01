@@ -192,7 +192,7 @@ defmodule RetrievalNode.Chunking.MarkdownImpl do
   # {the run of backticks or tildes, the column it starts at}, or nil.
   defp fence_opener(line) do
     case Regex.run(@fence, line) do
-      [_, prefix | runs] -> {Enum.find(runs, &(&1 != "")), byte_size(prefix)}
+      [_, prefix | runs] -> {Enum.find(runs, &(&1 != "")), columns(prefix)}
       nil -> nil
     end
   end
@@ -201,12 +201,19 @@ defmodule RetrievalNode.Chunking.MarkdownImpl do
   # and indented at most three columns past the opener's: deeper than that it
   # is the fence's content.
   defp closes_fence?(line, {run, column}) do
-    unindented = String.trim_leading(line, " ")
-    closer = String.trim_trailing(unindented)
+    [indent] = Regex.run(~r/\A[ \t]*/, line)
+    closer = line |> String.replace_prefix(indent, "") |> String.trim_trailing()
 
-    byte_size(line) - byte_size(unindented) <= column + 3 and
+    columns(indent) <= column + 3 and
       String.starts_with?(closer, run) and
       String.trim_leading(closer, String.first(run)) == ""
+  end
+
+  # The column an ASCII line prefix ends at, with tab stops every four.
+  defp columns(prefix) do
+    for <<char <- prefix>>, reduce: 0 do
+      column -> if char == ?\t, do: column + 4 - rem(column, 4), else: column + 1
+    end
   end
 
   # Each block gets the heading trail it sits under (a heading, its own).

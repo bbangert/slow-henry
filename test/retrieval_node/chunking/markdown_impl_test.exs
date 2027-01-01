@@ -372,12 +372,20 @@ defmodule RetrievalNode.Chunking.MarkdownImplTest do
             {"  ```", "     ```"},
             {"- ```sh", "  ```"},
             {"1. ~~~", "   ~~~"},
-            {"10. ```", "    ```"}
+            {"10. ```", "    ```"},
+            # A tab runs to the next multiple of four columns.
+            {"-\t```", "      ```"},
+            {"- ```", "\t ```"}
           ] do
         assert "Next" in crumbs(fenced(opener, closer)), inspect({opener, closer})
       end
 
-      for {opener, closer} <- [{"```", "    ```"}, {"```", "\t```"}, {"  ```", "      ```"}] do
+      for {opener, closer} <- [
+            {"```", "    ```"},
+            {"```", "\t```"},
+            {"  ```", "      ```"},
+            {"- ```", "\t  ```"}
+          ] do
         refute "Next" in crumbs(fenced(opener, closer)), inspect({opener, closer})
       end
     end

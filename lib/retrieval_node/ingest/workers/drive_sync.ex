@@ -25,7 +25,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   (`Ingest.Rechunk.checkpoint/2`), then syncs as usual — so it can replace a
   waiting plain sync without losing it. A document that fails to export there
   keeps its old chunks and is logged; a batch in which nothing could be
-  exported fails the job, to be retried.
+  exported is not moved past, and fails the job (or snoozes it) to be retried.
 
   A rate limit, on the feed or on an export, returns `{:snooze, seconds}` and
   stops exporting; what was already exported is staged. In the usual sync, any
@@ -101,28 +101,36 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     {:ok, _ids} = PendingChunks.insert_raw_all(rows)
     SourceOwner.notify(source.id)
 
-    # A document gone since it was indexed is the Changes feed's to remove.
-    failures =
-      for {:error, {_id, reason} = failure} <- exports,
-          not match?({:drive_http, 404, _}, reason),
-          do: failure
+    failures = export_failures(exports)
 
     unconfigured = Enum.find_value(failures, &unconfigured_vars/1)
 
     cond do
-      snooze ->
-        {snooze, Enum.at(batch, length(exports)).doc_id}
-
       unconfigured ->
         {not_configured(source, unconfigured), from}
 
-      # Nothing came through: an outage, not one bad document.
+      # Nothing came through: an outage, not one bad document. Stay here.
       failures != [] and rows == [] ->
-        {{:error, :export_incomplete}, from}
+        {snooze || {:error, :export_incomplete}, from}
 
       true ->
         Enum.each(failures, &log_skipped(source, &1))
-        {:ok, rest |> List.first(%{}) |> Map.get(:doc_id)}
+        # The first document not tried: the rate-limited one, or the next batch's.
+        {snooze || :ok, doc_id_at(batch ++ rest, length(exports))}
+    end
+  end
+
+  # A document gone since it was indexed is the Changes feed's to remove.
+  defp export_failures(exports) do
+    for {:error, {_id, reason} = failure} <- exports,
+        not match?({:drive_http, 404, _}, reason),
+        do: failure
+  end
+
+  defp doc_id_at(docs, index) do
+    case Enum.at(docs, index) do
+      nil -> nil
+      doc -> doc.doc_id
     end
   end
 
