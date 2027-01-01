@@ -23,15 +23,17 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   ## Bounded runs
 
   Lifeline rescues a job after 20 minutes, which would start a second copy, so a
-  run stops after `@run_ms` and snoozes to go on. Docs are staged one by one, and
-  the position is the cursor in `sync_states` (one feed page at a time) plus, in
+  run stops after `@run_ms` and snoozes to go on. Docs are staged one by one, and the
+  position is the cursor in `sync_states` (one feed page at a time) plus, in
   the job's args:
 
-    * `"pass"`: the full pass under way: its `"scope"` and `"started_at"`, the
-      listings left (`"todo"`, `"page"`), the held Doc to go on `"from"`, and
-      whether a Doc `"failed"`;
-    * `"tried"`: the files of the current page that are dealt with
-      (id => hash of what Drive said of it).
+    * `"pass"`: the full pass under way: its `"scope"`, the listings left
+      (`"todo"`, `"page"`), the held Doc to go on `"from"`, and whether a Doc
+      `"failed"`;
+    * `"tried"`: the files dealt with (id => hash of what Drive said of it) `"of"`
+      a page, and of that page only;
+    * `"parents"`: the folders looked up, if the run stopped on its way up from a
+      Doc.
 
   Losing it is harmless: the pass starts over, and skips what is held by then.
 
@@ -115,8 +117,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   defp run_ms, do: Application.get_env(:retrieval_node, :drive, [])[:run_ms] || @run_ms
 
-  # --- re-chunk ----------------------------------------------------------------
-
   defp rechunk_and_sync(source, scope, job, deadline) do
     {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""), deadline)
     job = Rechunk.checkpoint(job, from)
@@ -198,8 +198,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     if expired?(deadline + extra), do: {:halt, acc}, else: {:cont, acc}
   end
 
-  # --- sync --------------------------------------------------------------------
-
   # `run` is what a run works on; each step returns {outcome, run}, and an
   # outcome other than :ok ends the run. `:more` means time is up.
   defp sync(source, scope, job, deadline) do
@@ -210,9 +208,10 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       deadline: deadline,
       state: get_or_create_sync_state(source.id),
       pass: job.args["pass"],
-      tried: job.args["tried"] || %{},
+      tried: job.args["tried"],
       # Folder ids => parents, looked up once per run.
-      parents: %{}
+      parents: job.args["parents"] || %{},
+      walked: nil
     }
 
     {outcome, run} = run |> seed_cursor() |> then_step(&full_pass/1) |> then_step(&changes/1)
@@ -232,9 +231,12 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   end
 
   defp save_position(%{job: job} = run) do
-    args = Map.drop(job.args, ["pass", "tried"])
-    args = if run.pass, do: Map.put(args, "pass", run.pass), else: args
-    args = if run.tried != %{}, do: Map.put(args, "tried", run.tried), else: args
+    position = %{"pass" => run.pass, "tried" => run.tried, "parents" => run.walked}
+
+    args =
+      for {key, value} <- position, reduce: job.args do
+        args -> if value, do: Map.put(args, key, value), else: Map.delete(args, key)
+      end
 
     if args != job.args, do: {:ok, _job} = Oban.update_job(job, %{args: args})
   end
@@ -249,8 +251,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
       stop -> {stop, run}
     end
   end
-
-  # --- full pass ---------------------------------------------------------------
 
   defp full_pass(%{scope: scope} = run) do
     cond do
@@ -273,61 +273,47 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   # The scope last passed is forgotten first: once this pass has changed
   # anything, going back to that scope needs a pass too.
   defp start_pass(%{scope: scope} = run) do
-    case included_listings(run.source, scope["include"]) do
-      {:ok, included} ->
-        own = for kind <- ["my_drive", "shared_with_me"], scope[kind], do: %{"kind" => kind}
-        Logger.info("source=#{run.source.name} full pass started")
+    Logger.info("source=#{run.source.name} full pass started")
+    own = for kind <- ["my_drive", "shared_with_me"], scope[kind], do: %{"kind" => kind}
+    included = for id <- scope["include"], do: %{"kind" => "include", "id" => id}
 
-        pass = %{
-          "scope" => scope,
-          "started_at" => from_now(0),
-          "todo" => own ++ included,
-          "page" => nil,
-          "from" => "",
-          "failed" => false
-        }
+    pass = %{
+      "scope" => scope,
+      "todo" => own ++ included,
+      "page" => nil,
+      "from" => "",
+      "failed" => false
+    }
 
-        run = update_cursor!(run, %{"full_pass_due" => nil, "scope" => nil})
-        list(%{run | pass: pass, tried: %{}})
-
-      stop ->
-        {stop, run}
-    end
+    run = update_cursor!(run, %{"full_pass_due" => nil, "scope" => nil})
+    list(%{run | pass: pass})
   end
 
   # An include that can't be read mustn't stop the rest from being synced. The
   # Docs held from it are looked up like any others.
-  defp included_listings(source, ids) do
-    Enum.reduce_while(ids, {:ok, []}, fn id, {:ok, listings} ->
-      case included_listing(source, id) do
-        {:ok, found} -> {:cont, {:ok, listings ++ found}}
-        stop -> {:halt, stop}
-      end
-    end)
-  end
-
   defp included_listing(source, id) do
-    case Drive.include_listing(id) do
-      {:ok, listing} -> {:ok, [listing]}
-      {:error, reason} = error -> if unreadable?(source, id, reason), do: {:ok, []}, else: error
-      snooze -> snooze
+    with {:error, reason} = error <- Drive.include_listing(id) do
+      if reason == :not_a_folder or Drive.refused?(reason) do
+        Logger.warning(
+          "source=#{source.name} include #{id} passed over, not a shared drive or " <>
+            "folder this account can see: #{inspect(reason)}"
+        )
+
+        {:ok, nil}
+      else
+        error
+      end
     end
-  end
-
-  defp unreadable?(source, id, reason) do
-    unreadable? = reason == :not_a_folder or Drive.refused?(reason)
-
-    if unreadable? do
-      Logger.warning(
-        "source=#{source.name} include #{id} passed over, not a shared drive or " <>
-          "folder this account can see: #{inspect(reason)}"
-      )
-    end
-
-    unreadable?
   end
 
   defp list(%{pass: %{"todo" => []}} = run), do: check_held(run)
+
+  defp list(%{pass: %{"todo" => [%{"kind" => "include", "id" => id} | rest]}} = run) do
+    case included_listing(run.source, id) do
+      {:ok, found} -> go_on(put_in(run.pass["todo"], List.wrap(found) ++ rest), &list/1)
+      stop -> {stop, run}
+    end
+  end
 
   defp list(%{pass: %{"todo" => [listing | rest], "page" => page}} = run) do
     case Drive.list(listing, page) do
@@ -335,15 +321,15 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
         todo = if next, do: [listing | rest ++ folders], else: rest ++ folders
 
         run
-        |> ingest(Enum.map(files, &{&1.doc_id, &1}))
+        |> ingest([listing, page], Enum.map(files, &{&1.doc_id, &1}))
         |> then_step(fn run ->
           pass = %{run.pass | "todo" => todo, "page" => next}
-          go_on(%{run | pass: pass, tried: %{}}, &list/1)
+          go_on(%{run | pass: pass}, &list/1)
         end)
 
       # A listing's page tokens only last some hours: the retry starts it again.
       {:error, {:drive_http, 400, _body}} = error when is_binary(page) ->
-        {error, %{put_in(run.pass["page"], nil) | tried: %{}}}
+        {error, put_in(run.pass["page"], nil)}
 
       stop ->
         {stop, run}
@@ -360,46 +346,40 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   end
 
   defp check_held(%{pass: %{"from" => from}} = run) do
-    {held, later} =
-      run.source.id |> Ingest.drive_docs(from, @held_batch + 1) |> Enum.split(@held_batch)
-
-    {outcome, run, files, left} = look_up(run, held, [])
-    from = Enum.find_value(left ++ later, & &1.doc_id)
-
-    run
-    |> ingest(files)
-    |> then_step(fn run ->
-      run = %{put_in(run.pass["from"], from) | tried: %{}}
-      if outcome == :ok, do: go_on(run, &check_held/1), else: {outcome, run}
-    end)
-  end
-
-  # Looks the documents up in order until the run has to stop or time is up.
-  # Returns the outcome, the run, what was found and the documents left.
-  defp look_up(run, [], files), do: {:ok, run, files, []}
-
-  defp look_up(run, [%{doc_id: id} = doc | rest], files) do
-    case Drive.get_file(id) do
-      {:ok, file} -> look_up_next(run, rest, [{id, file} | files])
-      {:error, {:drive_http, 404, _body}} -> look_up_next(run, rest, [{id, nil} | files])
-      stop -> stop |> pass_over(run, id) |> looked_up(doc, rest, files)
+    case Ingest.drive_docs(run.source.id, from, @held_batch + 1) do
+      [] -> check_held(put_in(run.pass["from"], nil))
+      docs -> check_each(run, Enum.take(docs, @held_batch), docs)
     end
   end
 
-  defp look_up_next(run, rest, files),
-    do: if(expired?(run.deadline), do: {:ok, run, files, rest}, else: look_up(run, rest, files))
+  # Each Doc is moved past as soon as it is dealt with.
+  defp check_each(run, [], _docs), do: check_held(run)
 
-  defp looked_up({:ok, run}, _doc, rest, files), do: look_up_next(run, rest, files)
-  defp looked_up({stop, run}, doc, rest, files), do: {stop, run, files, [doc | rest]}
+  defp check_each(run, [held | rest], [_held | later]) do
+    case check(run, held) do
+      {:ok, run} ->
+        run = put_in(run.pass["from"], Enum.find_value(later, & &1.doc_id))
+        go_on(run, &check_each(&1, rest, later))
 
-  # --- changes -----------------------------------------------------------------
+      stopped ->
+        stopped
+    end
+  end
+
+  defp check(run, %{doc_id: id} = held) do
+    case Drive.get_file(id) do
+      {:ok, file} -> ingest_file(run, id, file, held)
+      {:error, {:drive_http, 404, _body}} -> ingest_file(run, id, nil, held)
+      stop -> pass_over(stop, run, id)
+    end
+  end
 
   # The next page's token is as good a cursor as the one for future changes, so
   # every page is moved past as soon as it is dealt with.
   defp changes(%{state: %{cursor: %{"start_page_token" => token}}} = run) do
     case Drive.changes(token) do
       {:ok, %{files: files, next: next, last?: last?}} ->
-        run |> ingest(files) |> then_step(&page_done(&1, next, last?))
+        run |> ingest(token, files) |> then_step(&page_done(&1, next, last?))
 
       stop ->
         {stop, run}
@@ -408,26 +388,27 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   defp page_done(run, next, true = _last?) do
     synced = %{last_synced_at: DateTime.utc_now()}
-    {:ok, update_cursor!(%{run | tried: %{}}, %{"start_page_token" => next}, synced)}
+    {:ok, update_cursor!(run, %{"start_page_token" => next}, synced)}
   end
 
   defp page_done(run, next, false) do
-    run = update_cursor!(%{run | tried: %{}}, %{"start_page_token" => next})
-    go_on(run, &changes/1)
+    run |> update_cursor!(%{"start_page_token" => next}) |> go_on(&changes/1)
   end
 
-  # --- one page of files -------------------------------------------------------
-
   # Brings the index in line with `files`, a list of {doc_id, file | nil}, one at
-  # a time: each is dealt with, and noted as such, before time is checked.
-  defp ingest(run, files) do
+  # a time: each is dealt with, and noted as such, before time is checked. `page`
+  # is what was asked for to get them.
+  defp ingest(run, page, files) do
+    run =
+      if run.tried["of"] == page, do: run, else: %{run | tried: %{"of" => page, "files" => %{}}}
+
     held = Ingest.drive_docs_by_id(run.source.id, Enum.map(files, &elem(&1, 0)))
 
     files
-    |> Enum.reject(fn {id, file} -> run.tried[id] == version(file) end)
+    |> Enum.reject(fn {id, file} -> run.tried["files"][id] == version(file) end)
     |> Enum.reduce_while({:ok, run}, fn {id, file}, {:ok, run} ->
       case ingest_file(run, id, file, held[id]) do
-        {:ok, run} -> on_time(put_in(run.tried[id], version(file)))
+        {:ok, run} -> on_time(put_in(run.tried["files"][id], version(file)))
         stop -> {:halt, stop}
       end
     end)
@@ -451,23 +432,22 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
         {:ok, %{run | parents: parents}}
 
       # Whether it is in scope can't be told: leave it as it is.
-      stop ->
-        pass_over(stop, run, id)
+      {:stop, stop, parents} ->
+        pass_over(stop, %{run | parents: parents, walked: parents}, id)
     end
   end
 
   defp indexable(run, nil), do: {:ok, false, run.parents}
 
   defp indexable(run, file),
-    do: DrivePolicy.indexable(file, run.scope, run.parents, &parents_of/1)
+    do: DrivePolicy.indexable(file, run.scope, run.parents, &parents_of(run, &1, &2))
 
-  # A folder that is gone, or hidden from the account, has no parents to show.
-  defp parents_of(folder_id) do
-    case Drive.get_file(folder_id) do
-      {:ok, folder} -> {:ok, folder.parents}
-      {:error, {:drive_http, 404, _body}} -> {:ok, []}
-      stop -> stop
-    end
+  # `known` is what was looked up so far. Out of time, the run stops here, but
+  # not before it got one folder further.
+  defp parents_of(run, folder_id, known) do
+    if expired?(run.deadline) and map_size(known) > map_size(run.parents),
+      do: :more,
+      else: with({:ok, folder} <- Drive.get_file(folder_id), do: {:ok, folder.parents})
   end
 
   defp current?(file, held),
@@ -500,15 +480,13 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     end
   end
 
-  defp pass_over({:snooze, _seconds} = snooze, run, _doc_id), do: {snooze, run}
+  defp pass_over(snooze_or_more, run, _doc_id), do: {snooze_or_more, run}
 
   # During a full pass, the next one is scheduled when it is done.
   defp retry_soon(%{pass: nil, state: %{cursor: %{"full_pass_due" => due}}} = run),
     do: update_cursor!(run, %{"full_pass_due" => min(due, from_now(@full_pass_retry_s))})
 
   defp retry_soon(run), do: put_in(run.pass["failed"], true)
-
-  # --- rows --------------------------------------------------------------------
 
   # `doc` is a file from Drive or a held document: both name what a row records.
   # Forced, because an edit that leaves the text alone (or a rename) still has to
@@ -559,8 +537,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     {:ok, _ids} = PendingChunks.insert_raw_all([row])
     SourceOwner.notify(source.id)
   end
-
-  # --- state -------------------------------------------------------------------
 
   defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
   defp go_on(run, step), do: if(expired?(run.deadline), do: {:more, run}, else: step.(run))

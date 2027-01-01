@@ -25,8 +25,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     %{source: source!(%{"my_drive" => true})}
   end
 
-  # --- a Drive to sync from ------------------------------------------------------
-
   defp doc(id, attrs \\ %{}) do
     Map.merge(
       %{
@@ -127,22 +125,13 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     end
   end
 
-  defp exported(acc \\ []) do
+  defp exported(paths \\ []) do
     receive do
-      {:drive, "/files/" <> rest, _params} ->
-        case String.split(rest, "/") do
-          [id, "export"] -> exported([id | acc])
-          _ -> exported(acc)
-        end
-
-      {:drive, _path, _params} ->
-        exported(acc)
+      {:drive, path, _params} -> exported([String.split(path, "/") | paths])
     after
-      0 -> Enum.sort(acc)
+      0 -> Enum.sort(for ["", "files", id, "export"] <- paths, do: id)
     end
   end
-
-  # --- the source ------------------------------------------------------------------
 
   defp source!(config) do
     Repo.insert!(%Source{
@@ -220,12 +209,11 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     Application.put_env(:retrieval_node, :drive, Keyword.put(drive, :run_ms, ms))
   end
 
-  defp limited, do: {403, %{"error" => %{"errors" => [%{"reason" => "userRateLimitExceeded"}]}}}
+  defp forbidden(reasons),
+    do: {403, %{"error" => %{"errors" => for(r <- reasons, do: %{"reason" => r})}}}
 
-  defp too_large,
-    do: {403, %{"error" => %{"errors" => [%{"reason" => "exportSizeLimitExceeded"}]}}}
-
-  # --- what is indexed ---------------------------------------------------------------
+  defp limited, do: forbidden(~w(other userRateLimitExceeded))
+  defp too_large, do: forbidden(~w(exportSizeLimitExceeded))
 
   describe "the first sync" do
     test "indexes the Docs the account owns, and seeds the cursor", %{source: source} do
@@ -456,18 +444,22 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
 
     test "keeps a Doc, or what is below a folder, that Drive won't show", %{source: source} do
       source = scope!(source, %{"my_drive" => false, "include" => ["top"]})
-      for id <- ~w(hidden below), do: indexed!(source, id)
+      for id <- ~w(hidden below beneath), do: indexed!(source, id)
 
-      forbidden = fn conn ->
+      refuse = fn conn ->
         if conn.request_path in ["/drive/v3/files/hidden", "/drive/v3/files/sub"],
-          do: {403, %{"error" => %{"errors" => [%{"reason" => "somethingElse"}]}}}
+          do: forbidden(~w(somethingElse))
       end
 
-      drive([folder("top"), theirs("below", %{"parents" => ["sub"]})], fail: forbidden)
+      # Drive also answers 404, as for "unseen", when the account has no access.
+      below = theirs("below", %{"parents" => ["sub"]})
+      beneath = theirs("beneath", %{"parents" => ["unseen"]})
+      drive([folder("top"), below, beneath], fail: refuse)
       log = capture_log(fn -> assert {:ok, _} = run(source) end)
 
       assert log =~ "doc=hidden passed over"
       assert log =~ "doc=below passed over"
+      assert log =~ "doc=beneath passed over"
       assert Repo.all(PendingChunk) == []
       assert due_in(source) == 24
     end
@@ -522,7 +514,43 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     end
   end
 
-  # --- the feed ----------------------------------------------------------------------
+  # No page of work, however long, may be started over by every run.
+  test "a run stops between any two lookups, and the next asks nothing again", ctx do
+    chain = for n <- 1..8, do: folder("f#{n}", %{"parents" => ["f#{n + 1}"]})
+    source = scope!(ctx.source, %{"my_drive" => false, "include" => ~w(f9 i1 i2 i3)})
+    for id <- ~w(h1 h2 h3 h4), do: indexed!(source, id)
+    others = for id <- ~w(f9 i1 i2 i3), do: folder(id)
+    held = for id <- ~w(h1 h2 h3 h4), do: theirs(id, %{"parents" => ["i1"]})
+    deep = theirs("deep", %{"parents" => ["f1"]})
+    # In the feed only, so that its folders are looked up, not listed.
+    unlisted = &if(&1.request_path == "/drive/v3/files", do: {200, %{"files" => []}})
+    drive(chain ++ others ++ held, changes: feed([deep]), fail: unlisted)
+    run_ms(0)
+
+    assert run_until_done(source) >= 8 + 4 + 4
+    assert staged(source, "raw") == ["drive:deep"]
+    assert staged(source, "deleted") == []
+
+    for id <- ~w(f1 f2 f3 f4 f5 f6 f7 f8 h1 h2 h3 h4 i2 i3) do
+      path = "/files/" <> id
+      assert_received {:drive, ^path, _}
+      refute_received {:drive, ^path, _}
+    end
+  end
+
+  test "what was tried of one page says nothing about another", %{source: source} do
+    passed!(source)
+    drive([], changes: feed([doc("a"), doc("b")]), exports: %{"b" => limited()})
+    assert {{:snooze, 60}, %{"tried" => tried}} = run(source)
+
+    # A crash after the cursor moved on leaves the old page's note behind.
+    Repo.delete_all(SyncState)
+    Repo.delete_all(PendingChunk)
+    passed!(source)
+    drive([], changes: feed([doc("a")]))
+    assert {:ok, _} = run(source, %{"tried" => %{tried | "of" => "before"}})
+    assert staged(source, "raw") == ["drive:a"]
+  end
 
   describe "the changes feed" do
     setup %{source: source} do
@@ -573,8 +601,6 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       assert staged(source, "deleted") == ["drive:bin", "drive:gone"]
     end
   end
-
-  # --- failures ------------------------------------------------------------------------
 
   describe "a Doc that can't be exported" do
     setup %{source: source} do
@@ -653,7 +679,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     end
 
     test "refused credentials stop the run at the first Doc", ctx do
-      scopes = {403, %{"error" => %{"errors" => [%{"reason" => "insufficientPermissions"}]}}}
+      scopes = forbidden(~w(other insufficientPermissions))
 
       for answer <- [{401, "no"}, scopes] do
         drive([], changes: ctx.changes, exports: %{"a" => answer})

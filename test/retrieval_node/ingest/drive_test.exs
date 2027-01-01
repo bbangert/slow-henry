@@ -97,18 +97,21 @@ defmodule RetrievalNode.Ingest.DriveTest do
     test "looks each folder up once, ends on a loop, and passes a failure on" do
       scope = DrivePolicy.scope(%{"my_drive" => false, "include" => ["top"]})
       tree = %{"a" => ["b"], "b" => ["top"], "x" => ["y"], "y" => ["x"]}
-      fetch = fn id -> {:ok, Map.fetch!(tree, id)} end
+      fetch = fn id, _known -> {:ok, Map.fetch!(tree, id)} end
 
       assert {:ok, true, known} =
                DrivePolicy.indexable(file(%{parents: ["a"]}), scope, %{}, fetch)
 
       assert known == %{"a" => ["b"], "b" => ["top"]}
-      raises = fn _ -> raise "looked up again" end
+      raises = fn _, _ -> raise "looked up again" end
       assert {:ok, true, _} = DrivePolicy.indexable(file(%{parents: ["a"]}), scope, known, raises)
       assert {:ok, false, _} = DrivePolicy.indexable(file(%{parents: ["x"]}), scope, known, fetch)
 
-      limited = fn _ -> {:snooze, 5} end
-      assert {:snooze, 5} = DrivePolicy.indexable(file(%{parents: ["x"]}), scope, %{}, limited)
+      # Cut short, it can go on from what it learned.
+      limited = fn id, known -> if known == %{}, do: {:ok, [id <> "x"]}, else: {:snooze, 5} end
+
+      assert {:stop, {:snooze, 5}, %{"x" => ["xx"]}} =
+               DrivePolicy.indexable(file(%{parents: ["x"]}), scope, %{}, limited)
     end
   end
 end

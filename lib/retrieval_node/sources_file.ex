@@ -460,14 +460,9 @@ defmodule RetrievalNode.SourcesFile do
     shared = Map.get(table, "shared_with_me", false)
     include = Map.get(table, "include", [])
 
-    with {:ok, entry} <-
-           build(
-             table,
-             ~w(my_drive shared_with_me include),
-             :drive_folder,
-             @drive_identifier,
-             "Google Drive"
-           ),
+    keys = ~w(my_drive shared_with_me include)
+
+    with {:ok, entry} <- build(table, keys, :drive_folder, @drive_identifier, "Google Drive"),
          :ok <- drive_flags(my_drive, shared),
          :ok <- drive_include(include) do
       if my_drive or shared or include != [] do

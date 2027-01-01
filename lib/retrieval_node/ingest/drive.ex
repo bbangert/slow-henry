@@ -22,7 +22,6 @@ defmodule RetrievalNode.Ingest.Drive do
                  "ownedByMe,sharedWithMeTime"
   @page_size 100
   # Drive renders an export on the fly: a long Doc takes well over Req's 15 s.
-  # `receive_timeout` alone only bounds each wait for data, not the whole.
   @export_timeout :timer.minutes(2)
   # An image's alt text: escaped characters, balanced brackets, no blank line.
   @alt ~S/((?:\\.|\[[^\[\]\n]*\]|[^\[\]\\\n]|\n(?![ \t]*\n))*+)/
@@ -257,17 +256,20 @@ defmodule RetrievalNode.Ingest.Drive do
   @account_reasons ~w(insufficientPermissions accessNotConfigured domainPolicy)
 
   defp failure(%{status: status, body: body} = resp) do
-    reason = if status == 403, do: forbidden_reason(body)
+    reasons = if status == 403, do: forbidden_reasons(body), else: []
+    account = Enum.find(reasons, &(&1 in @account_reasons))
 
     cond do
-      status == 429 or reason in @limit_reasons -> {:snooze, retry_after(resp)}
-      reason in @account_reasons -> {:error, {:drive_forbidden, reason}}
+      status == 429 or Enum.any?(reasons, &(&1 in @limit_reasons)) -> {:snooze, retry_after(resp)}
+      account -> {:error, {:drive_forbidden, account}}
       true -> {:error, {:drive_http, status, truncate(body)}}
     end
   end
 
-  defp forbidden_reason(%{"error" => %{"errors" => [%{"reason" => reason} | _]}}), do: reason
-  defp forbidden_reason(_body), do: nil
+  defp forbidden_reasons(%{"error" => %{"errors" => errors}}) when is_list(errors),
+    do: for(%{"reason" => reason} <- errors, do: reason)
+
+  defp forbidden_reasons(_body), do: []
 
   # Retry-After may be absent, an HTTP-date (RFC-allowed), or garbage — none of
   # which are a delta-seconds integer. Parse defensively and fall back to 60s so a
@@ -327,6 +329,8 @@ defmodule RetrievalNode.Ingest.Drive do
       auth: {:bearer, token},
       # We handle 429 ourselves ({:snooze, _}); disable Req's own retry.
       retry: false,
+      # The whole answer, where `receive_timeout` bounds each wait for data.
+      request_timeout: :timer.minutes(1),
       # Real requests share the app-wide Finch pool started in the supervision
       # tree. Listed before the req_options() merge so a test override (a
       # Req.Test plug) wins — Req.Test doesn't use Finch at all.

@@ -289,6 +289,65 @@ defmodule RetrievalNode.SourcesFileTest do
     end
   end
 
+  describe "jira entries" do
+    test "a jira project's optional fields are written to its config, other keys kept" do
+      t = Enum.at(@types, 1)
+      jira = fn extra -> entries!(t, [table(t, t.a, extra)]) end
+
+      assert [%{fields: ["assignee", "parent"]}] =
+               jira.(%{"parent" => true, "reporter" => false, "assignee" => true})
+
+      assert {:ok, [{:add, _}]} = SourcesFile.apply(jira.(%{"assignee" => true}))
+      source = find(t, t.a)
+      assert source.config == %{"assignee" => true}
+
+      source
+      |> Source.update_changeset(%{config: %{"assignee" => true, "x" => 1}})
+      |> Repo.update!()
+
+      assert {:ok, [{:unchanged, _}]} = SourcesFile.apply(jira.(%{"assignee" => true}))
+
+      Repo.delete_all(Oban.Job)
+      assert {:ok, [change]} = SourcesFile.apply(jira.(%{"parent" => true}))
+
+      assert SourcesFile.describe_change(change) ==
+               ~s|~ Jira: ENG: fields ["assignee"] -> ["parent"], sync|
+
+      assert find(t, t.a).config == %{"parent" => true, "x" => 1}
+      assert_enqueued(worker: JiraSync, args: %{"source_id" => source.id})
+    end
+
+    test "changing the fields of an inactive jira project queues no sync" do
+      t = Enum.at(@types, 1)
+      off = fn extra -> entries!(t, [table(t, t.a, Map.put(extra, "active", false))]) end
+
+      assert {:ok, _} = SourcesFile.apply(off.(%{}))
+      assert {:ok, [{:update, _, _}]} = SourcesFile.apply(off.(%{"reporter" => true}))
+      assert find(t, t.a).config == %{"reporter" => true}
+      refute_enqueued(worker: JiraSync)
+    end
+
+    test "rejects a non-boolean jira field, and fields on other types" do
+      assert {:error, "[[jira]] #1: `parent` must be true or false"} =
+               SourcesFile.parse(%{"jira" => [%{"project" => "ENG", "parent" => "yes"}]})
+
+      assert {:error, "[[git]] #1: unknown key(s) assignee"} =
+               SourcesFile.parse(%{"git" => [git("adr", @url_a, %{"assignee" => true})]})
+    end
+
+    test "default to the name rn.seed uses, so a seeded source is adopted" do
+      assert {:ok, [%{name: "Jira: ENG"}]} =
+               SourcesFile.parse(%{"jira" => [%{"project" => "ENG"}]})
+    end
+
+    test "rejects malformed project keys" do
+      for project <- ["eng", "E N", ~s|E" OR project = "X|, ""] do
+        assert {:error, "[[jira]] #1: invalid project key " <> _} =
+                 SourcesFile.parse(%{"jira" => [%{"project" => project}]})
+      end
+    end
+  end
+
   defp drive_source!(id, attrs \\ %{}) do
     Repo.insert!(
       struct(
@@ -425,65 +484,6 @@ defmodule RetrievalNode.SourcesFileTest do
       assert {:ok, %{"drive" => table}} = Toml.decode("[drive]" <> toml)
       assert map_size(table) == 3
       assert {:ok, [_]} = SourcesFile.parse(%{"drive" => table})
-    end
-  end
-
-  describe "jira entries" do
-    test "a jira project's optional fields are written to its config, other keys kept" do
-      t = Enum.at(@types, 1)
-      jira = fn extra -> entries!(t, [table(t, t.a, extra)]) end
-
-      assert [%{fields: ["assignee", "parent"]}] =
-               jira.(%{"parent" => true, "reporter" => false, "assignee" => true})
-
-      assert {:ok, [{:add, _}]} = SourcesFile.apply(jira.(%{"assignee" => true}))
-      source = find(t, t.a)
-      assert source.config == %{"assignee" => true}
-
-      source
-      |> Source.update_changeset(%{config: %{"assignee" => true, "x" => 1}})
-      |> Repo.update!()
-
-      assert {:ok, [{:unchanged, _}]} = SourcesFile.apply(jira.(%{"assignee" => true}))
-
-      Repo.delete_all(Oban.Job)
-      assert {:ok, [change]} = SourcesFile.apply(jira.(%{"parent" => true}))
-
-      assert SourcesFile.describe_change(change) ==
-               ~s|~ Jira: ENG: fields ["assignee"] -> ["parent"], sync|
-
-      assert find(t, t.a).config == %{"parent" => true, "x" => 1}
-      assert_enqueued(worker: JiraSync, args: %{"source_id" => source.id})
-    end
-
-    test "changing the fields of an inactive jira project queues no sync" do
-      t = Enum.at(@types, 1)
-      off = fn extra -> entries!(t, [table(t, t.a, Map.put(extra, "active", false))]) end
-
-      assert {:ok, _} = SourcesFile.apply(off.(%{}))
-      assert {:ok, [{:update, _, _}]} = SourcesFile.apply(off.(%{"reporter" => true}))
-      assert find(t, t.a).config == %{"reporter" => true}
-      refute_enqueued(worker: JiraSync)
-    end
-
-    test "rejects a non-boolean jira field, and fields on other types" do
-      assert {:error, "[[jira]] #1: `parent` must be true or false"} =
-               SourcesFile.parse(%{"jira" => [%{"project" => "ENG", "parent" => "yes"}]})
-
-      assert {:error, "[[git]] #1: unknown key(s) assignee"} =
-               SourcesFile.parse(%{"git" => [git("adr", @url_a, %{"assignee" => true})]})
-    end
-
-    test "default to the name rn.seed uses, so a seeded source is adopted" do
-      assert {:ok, [%{name: "Jira: ENG"}]} =
-               SourcesFile.parse(%{"jira" => [%{"project" => "ENG"}]})
-    end
-
-    test "rejects malformed project keys" do
-      for project <- ["eng", "E N", ~s|E" OR project = "X|, ""] do
-        assert {:error, "[[jira]] #1: invalid project key " <> _} =
-                 SourcesFile.parse(%{"jira" => [%{"project" => project}]})
-      end
     end
   end
 
