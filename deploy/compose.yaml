@@ -45,6 +45,8 @@ services:
       # GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
       # GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
       # GOOGLE_REFRESH_TOKEN: ${GOOGLE_REFRESH_TOKEN}
+      # Private GitHub repositories (see README.md, "Private repositories"):
+      # GITHUB_TOKEN: ${GITHUB_TOKEN}
     ports:
       # The app has no authentication: widen this only on a network you trust.
       - "127.0.0.1:4000:4000"

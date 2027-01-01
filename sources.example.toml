@@ -11,6 +11,8 @@
 # a later rename only changes the display name (the original slug is kept).
 # Format and rules: RetrievalNode.SourcesFile.
 
+# A private GitHub repo needs an https:// url and GITHUB_TOKEN in the server's
+# environment.
 [[git]]
 name = "my-repo"                                  # display name (slug at creation)
 url = "https://github.com/my-org/my-repo.git"     # clone URL (the source identity)

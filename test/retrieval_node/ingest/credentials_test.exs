@@ -128,7 +128,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
 
   describe "config/runtime.exs" do
     @vars ~w(JIRA_BASE_URL JIRA_EMAIL JIRA_API_TOKEN GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET
-             GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN)
+             GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN GITHUB_TOKEN)
 
     setup do
       previous = Map.new(@vars, &{&1, System.get_env(&1)})
@@ -149,7 +149,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
       "config/runtime.exs"
       |> Config.Reader.read!(env: :dev)
       |> Keyword.get(:retrieval_node, [])
-      |> Keyword.take([:jira, :google, :drive])
+      |> Keyword.take([:jira, :google, :drive, :github])
     end
 
     test "blank variables behave like unset ones" do
@@ -174,6 +174,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
              ]
 
       assert config[:drive] == [access_token: "DRIVE_ACCESS_TOKEN"]
+      assert config[:github] == [token: "GITHUB_TOKEN"]
     end
 
     # A partial setup keeps what was given, so the refused sync names only the

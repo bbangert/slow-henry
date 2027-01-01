@@ -168,6 +168,10 @@ defmodule RetrievalNode.Ingest.Workers.RepoSync do
         Logger.info("source=#{source.name} repo has no commits yet — nothing to sync")
         :ok
 
+      {:error, {:github_access, message} = reason} ->
+        Logger.warning("source=#{source.name} not synced: #{message}")
+        {:error, reason}
+
       {:error, reason} ->
         {:error, reason}
     end

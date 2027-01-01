@@ -34,8 +34,8 @@ if config_env() != :test and embedding_endpoint not in [nil, ""] do
     endpoint: embedding_endpoint
 end
 
-# Jira and Google Drive credentials (see RetrievalNode.Ingest.Jira/Drive). A blank
-# variable counts as unset.
+# Jira, Google Drive and GitHub credentials (see RetrievalNode.Ingest.Jira/Drive
+# and RetrievalNode.GitHub). A blank variable counts as unset.
 if config_env() != :test do
   env = fn name ->
     value = System.get_env(name, "")
@@ -65,6 +65,8 @@ if config_env() != :test do
   # Static fallback; the refresh token above wins when complete.
   if token = env.("DRIVE_ACCESS_TOKEN"),
     do: config(:retrieval_node, :drive, access_token: token)
+
+  if token = env.("GITHUB_TOKEN"), do: config(:retrieval_node, :github, token: token)
 end
 
 if config_env() == :prod do
