@@ -27,7 +27,8 @@ exposed to clients as **MCP tools** over HTTP.
   secret; an append-only audit log records what was found (hash only).
 - **MCP tools:** `semantic_search`, `grep`, `get_file` (the files of a repository),
   `get_document` (the text of a pull request, issue, release, Jira issue or Drive
-  doc), `list_repos`, `related_code`.
+  doc), `list_releases` (a repository's releases, or those that have a pull request),
+  `list_repos`, `related_code`.
 
 ## Stack
 
