@@ -22,6 +22,13 @@ defmodule RetrievalNode.ReleaseTest do
     assert function_exported?(RetrievalNode.Release, :apply_sources, 1)
   end
 
+  test "exposes reembed/0 and /1, and reembed_status/0" do
+    assert Code.ensure_loaded?(RetrievalNode.Release)
+    assert function_exported?(RetrievalNode.Release, :reembed, 0)
+    assert function_exported?(RetrievalNode.Release, :reembed, 1)
+    assert function_exported?(RetrievalNode.Release, :reembed_status, 0)
+  end
+
   test "reads ecto_repos from application env, matching config.exs" do
     assert Application.fetch_env!(:retrieval_node, :ecto_repos) == [RetrievalNode.Repo]
   end

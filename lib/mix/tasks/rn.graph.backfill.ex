@@ -29,11 +29,11 @@ defmodule Mix.Tasks.Rn.Graph.Backfill do
 
   `force: true` re-chunks/re-extracts even though a file's content is
   unchanged, but `FileIngest` REUSES existing embeddings wherever
-  `(breadcrumb, content_hash)` matches an already-persisted chunk (see its
-  moduledoc's "Embedding reuse") — so this is now cheap despite touching the
-  whole corpus, unlike the old pipeline's full re-embed (which used to cost
-  hours). Chunks are keyed on `chunk_key` regardless, so
-  re-processing unchanged content upserts the same row rather than
+  `(breadcrumb, content_hash)` matches an already-persisted chunk on the
+  configured embedding profile (see its moduledoc's "Embedding reuse") — so
+  this is now cheap despite touching the whole corpus, unlike the old
+  pipeline's full re-embed (which used to cost hours). Chunks are keyed on
+  `chunk_key` regardless, so re-processing unchanged content upserts the same row rather than
   duplicating it.
 
   ## Where the work actually happens

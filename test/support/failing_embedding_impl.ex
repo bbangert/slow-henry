@@ -11,6 +11,9 @@ defmodule RetrievalNode.Embedding.FailingImpl do
   def dimensions, do: 384
 
   @impl true
+  def profile, do: RetrievalNode.Embedding.baseline_profile()
+
+  @impl true
   def embed(_text) do
     case Application.get_env(:retrieval_node, :embedding_failure) do
       :rejected -> raise Rejected, reason: :too_long

@@ -1,6 +1,7 @@
 defmodule RetrievalNode.Release do
   @moduledoc """
-  Release tasks (migrations, applying `sources.toml`) that run without Mix.
+  Release tasks (migrations, applying `sources.toml`, re-embedding,
+  re-chunking) that run without Mix.
 
   Mix isn't available in a `mix release` build, so this is the entrypoint
   ops invokes from the release script instead of `mix ecto.migrate`:
@@ -12,6 +13,7 @@ defmodule RetrievalNode.Release do
   and `deploy/README.md`.
   """
 
+  alias RetrievalNode.Embedding.Reembed
   alias RetrievalNode.Ingest.Rechunk
   alias RetrievalNode.SourcesFile
 
@@ -46,11 +48,36 @@ defmodule RetrievalNode.Release do
   """
   @spec apply_sources(Path.t()) :: :ok
   def apply_sources(path \\ SourcesFile.default_path()) do
+    start_admin_app()
+    sync_sources(path)
+  end
+
+  @doc """
+  `mix rn.reembed` for a release (see `RetrievalNode.Embedding.Reembed`): queues
+  the re-embed of every source with stale chunks, or of the one named. The
+  running server does the work.
+
+      bin/retrieval_node eval "RetrievalNode.Release.reembed()"
+      bin/retrieval_node eval "RetrievalNode.Release.reembed_status()"
+  """
+  @spec reembed(String.t() | nil) :: :ok
+  def reembed(source_name \\ nil) do
+    start_admin_app()
+    source_name |> Reembed.request!() |> IO.puts()
+  end
+
+  @doc "`mix rn.reembed --status` for a release."
+  @spec reembed_status() :: :ok
+  def reembed_status do
+    start_admin_app()
+    IO.puts(Reembed.status_report())
+  end
+
+  defp start_admin_app do
     load_app()
     disable_background_work()
     disable_server()
     {:ok, _} = Application.ensure_all_started(@app)
-    sync_sources(path)
   end
 
   @doc """
@@ -81,10 +108,7 @@ defmodule RetrievalNode.Release do
   """
   @spec rechunk() :: :ok
   def rechunk do
-    load_app()
-    disable_background_work()
-    disable_server()
-    {:ok, _} = Application.ensure_all_started(@app)
+    start_admin_app()
     enqueue_rechunk()
   end
 

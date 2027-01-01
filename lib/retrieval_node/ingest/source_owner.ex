@@ -20,6 +20,11 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   collapsing to the newest row per file — see `pass/1` below). Nothing about
   ordering lives in this process's memory; it lives in the table.
 
+  A `"reembed"` row (`Embedding.Reembed`) is handled here too, so re-embedding
+  stored chunks has the same single writer as ingest. It stays in the mailbox
+  until its last batch, and each pass does one batch of it, so files that
+  arrive meanwhile are applied between batches.
+
   ## Lifecycle
 
   Started on demand (`notify/1`/`drain/1`/`gc/1` all start-if-absent) under
@@ -70,7 +75,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
 
   require Logger
 
-  alias RetrievalNode.Embedding.Unavailable
+  alias RetrievalNode.Embedding.{Reembed, Unavailable}
   alias RetrievalNode.Graph
   alias RetrievalNode.Ingest.{FileIngest, PendingChunks}
 
@@ -279,7 +284,8 @@ defmodule RetrievalNode.Ingest.SourceOwner do
       stats: empty_stats(),
       retry_timer: nil,
       backoff_ms: nil,
-      waiters: []
+      waiters: [],
+      drain_queued?: false
     }
 
     {:ok, state, {:continue, :drain}}
@@ -294,6 +300,8 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     # mailbox after a `drain/1` call has ended paused. While paused, passes run
     # only on the retry timer or an explicit drain call, so drop it; the retry
     # picks the remaining rows up.
+    state = %{state | drain_queued?: false}
+
     if paused?(state),
       do: {:noreply, state, idle_timeout(state)},
       else: run_one_pass(state)
@@ -354,8 +362,8 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     {:reply, {:ok, deleted}, state, idle_timeout(state)}
   end
 
-  # A pass that came back full (rows_per_pass rows drained) means more may be
-  # waiting right behind it — send ourselves another :drain rather than
+  # A pass that left something drainable means more is waiting right behind it
+  # — send ourselves another :drain rather than
   # looping inline, so a :notify/:drain call arriving mid-drain still gets to
   # interleave (the mailbox stays responsive between passes). Every pass's
   # stats are merged into the owner's cumulative state.stats (see drain/1's
@@ -363,8 +371,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
   defp run_one_pass(state) do
     case settled_pass(state) do
       {state, :more} ->
-        send(self(), :drain)
-        {:noreply, state}
+        {:noreply, queue_drain(state)}
 
       {state, :done} ->
         state = release_waiters(state)
@@ -375,18 +382,23 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     end
   end
 
+  # At most one continuation is ever outstanding. Otherwise every notify that
+  # lands during a long multi-pass drain starts another self-sending chain, and
+  # a `gc/1` or `drain/1` call waits behind all of them.
+  defp queue_drain(%{drain_queued?: true} = state), do: state
+
+  defp queue_drain(state) do
+    send(self(), :drain)
+    %{state | drain_queued?: true}
+  end
+
   # Loops while a pass reports more work; stops once nothing is drainable, and
   # immediately on an outage (looping would spin). `paused?/1` on the returned
   # state says which.
   defp drain_loop(state) do
     case settled_pass(state) do
-      {state, {:unavailable, _}} ->
-        state
-
-      {state, status} ->
-        if status == :more or PendingChunks.drainable?(state.source_id),
-          do: drain_loop(state),
-          else: state
+      {state, :more} -> drain_loop(state)
+      {state, _done_or_unavailable} -> state
     end
   end
 
@@ -504,7 +516,8 @@ defmodule RetrievalNode.Ingest.SourceOwner do
     status =
       cond do
         outage != nil -> {:unavailable, outage}
-        length(rows) == @rows_per_pass -> :more
+        # Rows past this page, or a reembed row with batches left.
+        PendingChunks.drainable?(source_id) -> :more
         true -> :done
       end
 
@@ -529,7 +542,7 @@ defmodule RetrievalNode.Ingest.SourceOwner do
 
     result =
       try do
-        FileIngest.apply(row, force: force?, on_parse_crash: on_parse_crash)
+        apply_entry(row, force: force?, on_parse_crash: on_parse_crash)
       rescue
         error in Unavailable -> {:unavailable, error}
         error -> {:error, {error, __STACKTRACE__}}
@@ -567,6 +580,9 @@ defmodule RetrievalNode.Ingest.SourceOwner do
         {%{stats | failed: stats.failed + 1}, reap?}
     end
   end
+
+  defp apply_entry(%{status: "reembed"} = row, _opts), do: Reembed.apply(row)
+  defp apply_entry(row, opts), do: FileIngest.apply(row, opts)
 
   # Chunk removal strands entities in bulk, so it triggers a reap. An in-place
   # update can orphan one too (a dropped call target); the periodic sweep via

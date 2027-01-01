@@ -21,6 +21,14 @@ defmodule RetrievalNode.Embedding.NxServingImpl do
   # versus the native 768 at a <2% retrieval-quality cost (validated in Phase 9).
   @dimensions 384
 
+  # Texts are embedded as-is, without task prefixes. With the default model this
+  # is `Embedding.baseline_profile/0`; configuring another model changes it.
+  @impl true
+  def profile do
+    model = :retrieval_node |> Application.fetch_env!(Serving) |> Keyword.fetch!(:model)
+    "bumblebee:#{model}:no-prefix:#{@dimensions}"
+  end
+
   @impl true
   def dimensions, do: @dimensions
 

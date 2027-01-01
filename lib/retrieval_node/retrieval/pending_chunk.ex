@@ -6,6 +6,8 @@ defmodule RetrievalNode.Retrieval.PendingChunk do
   `JiraSync`) appends a `status: "raw"` row carrying a file's content plus
   source provenance, or a `status: "deleted"` row (via `deletion_changeset/2`)
   carrying just its identity, then calls `Ingest.SourceOwner.notify/1`.
+  `Embedding.Reembed` adds `status: "reembed"` rows: a source's stored chunks
+  to re-embed, with the batch cursor in `metadata`.
 
   `Ingest.SourceOwner` is the only reader: it drains a source's rows oldest
   first (the bigserial `id` is arrival order), collapsing to the newest row

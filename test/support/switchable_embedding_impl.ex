@@ -16,6 +16,9 @@ defmodule RetrievalNode.Embedding.SwitchableImpl do
   def dimensions, do: StubImpl.dimensions()
 
   @impl true
+  def profile, do: StubImpl.profile()
+
+  @impl true
   def embed(text) do
     check!()
     StubImpl.embed(text)
