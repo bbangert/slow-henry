@@ -223,7 +223,33 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
     end
   end
 
-  test "only what may be a password is hidden" do
+  test "only what may be a password is hidden in an identifier" do
+    shown = &Source.shown_identifier(%{identifier: &1})
+
+    for id <- ~w(https://h/a https://h:8443/a ssh://git@h:22/a file:///srv/a:b.git
+                 git://[::1]:22/a drive:me ENG 0A_-),
+        do: assert(shown.(id) == String.replace(id, "git@", "…@"))
+
+    # Whatever is between the colon and the end, unless it reads like a port.
+    for password <- [
+          "s3cret",
+          "12'!s",
+          "1:s",
+          "12)",
+          "12\"",
+          "1 s",
+          " s",
+          "123456",
+          "1\n/",
+          "'/s"
+        ],
+        do: assert(shown.("https://me:" <> password) == "https://…")
+
+    assert shown.("https://m[e:s3cret") == "https://…"
+    assert shown.("https://me:s3'cret@h:1/a") == "https://…@h:1/a"
+  end
+
+  test "only what may be a password is hidden in a message" do
     for text <- [
           "https://h/a",
           "https://h:8443/a",
@@ -243,6 +269,7 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
           {"https://me:1234567", "https://…"},
           {"https://me: s3cret", "https://…"},
           {"https://me:12 s3cret", "https://…"},
+          {"https://me:12'!s3cret", "https://…"},
           {"fatal: unable to access 'https://me: s3cret/': rejected",
            "fatal: unable to access 'https://…"},
           {"https://h/a and ssh://:s3 cret", "https://h/a and ssh://…"}

@@ -119,7 +119,7 @@ defmodule RetrievalNodeWeb.SourcesLive do
                   <span :if={!row.source.active} class="badge badge-warning badge-sm ml-1">
                     inactive
                   </span>
-                  <div class="text-xs opacity-60">{Source.hide_password(row.source.identifier)}</div>
+                  <div class="text-xs opacity-60">{Source.shown_identifier(row.source)}</div>
                 </td>
                 <td class="text-right tabular-nums">{row.files}</td>
                 <td class="text-right tabular-nums">

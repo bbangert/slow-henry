@@ -243,7 +243,7 @@ defmodule RetrievalNode.SourcesFile do
     state = if s.active, do: "active", else: "inactive"
 
     {:error,
-     "name #{inspect(e.name)} is already the mirror slug of #{Source.hide_password(s.identifier)} " <>
+     "name #{inspect(e.name)} is already the mirror slug of #{Source.shown_identifier(s)} " <>
        "(#{state}); a changed url is a new source, so give it a new name"}
   end
 

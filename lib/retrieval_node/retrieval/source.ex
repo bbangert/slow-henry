@@ -15,7 +15,7 @@ defmodule RetrievalNode.Retrieval.Source do
   schema "sources" do
     field :source_type, Ecto.Enum, values: [:git_repo, :jira_project, :drive_folder]
     field :name, :string
-    # A clone url may hold a password: see `hide_password/1`.
+    # A clone url may hold a password: see `shown_identifier/1`.
     field :identifier, :string, redact: true
     field :policy, Ecto.Enum, values: [:allow, :deny], default: :allow
     field :active, :boolean, default: true
@@ -48,21 +48,35 @@ defmodule RetrievalNode.Retrieval.Source do
   end
 
   @doc """
-  `text`, an identifier or a message with one in it, without the password (or token)
-  that a clone url may hold. Whatever is shown or logged goes through here. Takes
-  everything up to the last `@`, since a password may hold any character. A source from
-  before `SourcesFile` refused it can also have a url without its host, like
-  `https://me:password`: there, all that follows `://` goes.
+  The identifier of a source as it can be shown: without the password (or token) that a
+  clone url may hold. A source from before `SourcesFile` refused it can also have a url
+  without its host, like `https://me:password`: unless a port follows the colon, and then
+  a path or nothing, all after `://` goes. (`https://me:123` can't be told from a port.)
+  """
+  @spec shown_identifier(t() | %{identifier: String.t()}) :: String.t()
+  def shown_identifier(%{identifier: identifier}) do
+    identifier
+    |> hide_userinfo()
+    |> String.replace(~r{\A([a-z]+://)(?!\[)[^/@:]*:(?!\d?\d?\d?\d?\d?(?:/|\z)).*}s, "\\1…")
+  end
+
+  @doc """
+  A message without the passwords in its urls, as `shown_identifier/1` does for a whole
+  url. Here one can also end at a quote or bracket, with more text or nothing after it.
   """
   @spec hide_password(String.t()) :: String.t()
   def hide_password(text) do
     text
-    |> String.replace(~r{://.*@}s, "://…@")
-    # After the host and a colon, something else than a port that is followed by a path, a
-    # quote or bracket, or nothing. Not by a space: a password can have one, and a text
-    # that is cut short is the smaller harm.
-    |> String.replace(~r{://[^\s/@:\[]*:(?!\d?\d?\d?\d?\d?(?:/|['"):](?!\w)|\z)).*}s, "://…")
+    |> hide_userinfo()
+    # Not at a space: a password can have one, and a text cut short is the smaller harm.
+    |> String.replace(
+      ~r{://(?!\[)[^\s/@:]*:(?!\d?\d?\d?\d?\d?(?:/|['"):](?:[\s.,:;)]|\z)|\z)).*}s,
+      "://…"
+    )
   end
+
+  # Up to the last `@`, since a password may hold any character.
+  defp hide_userinfo(text), do: String.replace(text, ~r{://.*@}s, "://…@")
 
   @doc """
   The bare-mirror directory slug for a git source: an explicit `config["mirror_slug"]`
