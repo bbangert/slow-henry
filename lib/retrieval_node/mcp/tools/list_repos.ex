@@ -1,7 +1,8 @@
 defmodule RetrievalNode.MCP.Tools.ListRepos do
   @moduledoc """
   List the sources currently indexed and searchable. Returns `{repo, source_type,
-  default_ref}` entries — the repo slugs `grep`/`get_file` accept.
+  default_ref}` entries — the slugs that `get_document` accepts as `repo`
+  and, those of git sources, `grep`/`get_file` too.
   """
   use Anubis.Server.Component, type: :tool
 

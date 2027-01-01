@@ -24,7 +24,9 @@ exposed to clients as **MCP tools** over HTTP.
 - **Secrets-aware:** content is scanned (gitleaks, regex fallback) and secrets
   are redacted in-place before anything is embedded — never index a plaintext
   secret; an append-only audit log records what was found (hash only).
-- **MCP tools:** `semantic_search`, `grep`, `get_file`, `list_repos`.
+- **MCP tools:** `semantic_search`, `grep`, `get_file` (the files of a repository),
+  `get_document` (the text of a pull request, issue, release, Jira issue or Drive
+  doc), `list_repos`, `related_code`.
 
 ## Stack
 

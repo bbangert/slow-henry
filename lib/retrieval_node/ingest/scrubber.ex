@@ -18,9 +18,8 @@ defmodule RetrievalNode.Ingest.Scrubber do
       a plain password or a connection string, which the regexes find. Both scan
       the text as it is and without its markdown escapes: Drive exports `ghp_x`
       as `ghp\\_x`, which neither would recognise.
-    * **GitHub** documents (`Ingest.GitHubDocs`: pull requests, issues, releases) → like Drive
-      text: prose, in markdown.
-    * **jira** text → the regex scanner directly.
+    * **GitHub** documents (`Ingest.GitHubDocs`: pull requests, issues, releases) and
+      **jira** text → like Drive text: prose, in markdown.
 
   A high-confidence secret that survives redaction — or content that no scanner
   could run over at all — is discarded (`{:cancel, ...}`) rather than indexed —
@@ -129,15 +128,12 @@ defmodule RetrievalNode.Ingest.Scrubber do
     end
   end
 
-  def scrub(content, type) when is_binary(content) and type in [:drive_folder, :github_doc] do
+  def scrub(content, type)
+      when is_binary(content) and type in [:drive_folder, :github_doc, :jira_project] do
     case gitleaks_or_degrade(both_readings(content)) do
       {:ok, found} -> markdown_scrub(content, "gitleaks+regex", found)
       :degraded -> markdown_scrub(content, "gitleaks_degraded_regex", [])
     end
-  end
-
-  def scrub(content, :jira_project) when is_binary(content) do
-    regex_scrub(content, "regex")
   end
 
   defp gitleaks_or_degrade(text) do
