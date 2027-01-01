@@ -10,8 +10,15 @@ bin="$release_root/bin/retrieval_node"
 export DATA_DIR="${DATA_DIR:-/data}"
 data_dir="$DATA_DIR"
 secret_file="$data_dir/secret_key_base"
-# Exported: the server watches the same file.
-export SOURCES_FILE="${SOURCES_FILE:-/config/sources.toml}"
+# Exported: the server watches the same file, and its page can write it. When nothing is
+# mounted at the image's default, it is on the data volume, where the server may write.
+# A mounted directory without the file is waited for, not replaced by an old file there.
+SOURCES_FILE="${SOURCES_FILE:-/config/sources.toml}"
+if [ "$SOURCES_FILE" = /config/sources.toml ] && [ ! -e "$SOURCES_FILE" ] &&
+  ! grep -q ' /config ' /proc/self/mountinfo; then
+  SOURCES_FILE="$data_dir/sources.toml"
+fi
+export SOURCES_FILE
 sources_file="$SOURCES_FILE"
 
 log() { printf '==> %s\n' "$*"; }

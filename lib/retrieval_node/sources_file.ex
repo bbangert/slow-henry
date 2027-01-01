@@ -130,6 +130,14 @@ defmodule RetrievalNode.SourcesFile do
   @doc "The file to read: `SOURCES_FILE` if set, else `sources.toml`."
   def default_path, do: System.get_env("SOURCES_FILE") || @default_path
 
+  @doc "The options of a `[[git]]` table."
+  @spec git_options() :: [String.t()]
+  def git_options, do: @git_options
+
+  @doc "Whether a file with this content would be read."
+  @spec fits?(binary()) :: boolean()
+  def fits?(body), do: byte_size(body) <= @max_bytes
+
   @doc "Reads and validates the file."
   @spec load(Path.t()) :: {:ok, [entry()]} | {:error, String.t()}
   def load(path) do
@@ -155,10 +163,20 @@ defmodule RetrievalNode.SourcesFile do
   def parse(doc) do
     with :ok <- known_sections(doc),
          {:ok, sections} <- map_while(@sections, &section(doc, &1)),
-         {:ok, drive} <- drive(doc) do
+         {:ok, drive} <- drive(doc),
+         :ok <- storable(doc) do
       {:ok, Enum.concat(sections) ++ drive}
     end
   end
+
+  # Valid in TOML (as an escape) but not in the database: the file would be there and
+  # could not be applied.
+  defp storable(doc), do: if(nul?(doc), do: {:error, "a NUL character in a value"}, else: :ok)
+
+  defp nul?(text) when is_binary(text), do: String.contains?(text, <<0>>)
+  defp nul?(list) when is_list(list), do: Enum.any?(list, &nul?/1)
+  defp nul?(%{} = map) when not is_struct(map), do: map |> Map.values() |> nul?()
+  defp nul?(_value), do: false
 
   @doc """
   What `apply/1` would do, without writing anything. Errors when an added
@@ -187,6 +205,9 @@ defmodule RetrievalNode.SourcesFile do
     with :ok <- check_slugs(planned, existing) do
       {:ok, planned ++ retired}
     end
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] ->
+      {:error, "the database can't be read (#{inspect(error.__struct__)})"}
   end
 
   defp plan_entry(entry, by_key) do

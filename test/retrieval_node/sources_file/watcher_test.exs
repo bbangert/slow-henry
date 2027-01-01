@@ -165,7 +165,7 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
     File.write!(path, toml(["a"]))
     pid = start(path)
     Repo.query!("ALTER TABLE sources RENAME TO gone")
-    assert check(pid).error == "not written to the database (Postgrex.Error)"
+    assert check(pid).error == "the database can't be read (Postgrex.Error)"
     assert Process.alive?(pid)
   end
 

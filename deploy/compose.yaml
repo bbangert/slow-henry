@@ -42,7 +42,8 @@ services:
       # Embed through an external llama-server instead of in-process:
       # EMBEDDING_ENDPOINT: http://llama-server:8089
       # Let anyone who can open the web UI change credentials on its settings page
-      # (/settings), which is otherwise read-only. See README.md, "Settings page":
+      # (/settings), and the sources if their file is writable (see the volumes). Both
+      # are otherwise read-only. See README.md, "Settings page":
       # SETTINGS_WRITABLE: "true"
       # Jira and Drive sources (see sources.toml and README.md):
       # JIRA_BASE_URL: https://you.atlassian.net
@@ -64,6 +65,7 @@ services:
       - ./sources.toml:/config/sources.toml:ro
       # Or its directory, so that edits are applied without a restart (see README.md):
       # - ./config:/config:ro
+      # Or neither, to edit them in the web UI: they are then in /data/sources.toml.
     # The healthcheck is built into the image.
 
 volumes:

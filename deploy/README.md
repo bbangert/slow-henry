@@ -228,6 +228,34 @@ by replacing it, as most do, until it is restarted.
 Outside the container, set `SOURCES_FILE` to have the server apply the file.
 Otherwise apply it yourself.
 
+### Editing the sources in the browser
+
+"Edit sources" on the Sources page adds, changes and removes the git repositories in
+the file, shows what would change, then writes the file and applies it at once. Jira
+and Drive entries are kept as they are. **The comments in the file are lost**, and an
+URL with a password is shown without it. The page is read-only unless two things are
+set up:
+
+1. `SETTINGS_WRITABLE=true`, as for the [settings page](#settings-page).
+2. A file the server may replace. Either mount nothing at `/config/sources.toml`: the
+   file is then `/data/sources.toml`, on the data volume, and the page creates it when
+   there is none. To start from yours, which must be readable by all users:
+
+   ```
+   docker compose cp sources.toml app:/data/sources.toml
+   ```
+
+   then remove its line from `volumes` and run `docker compose up -d`. Or mount its
+   **directory**, writable by uid 10001: `./config:/config`. A file mounted by itself,
+   or `:ro`, can't be saved: the page says so.
+
+**There is no login**, so whoever can reach the port can then also choose what is
+indexed: remove your repositories, or add any the server can reach over `https://`.
+That includes private GitHub repositories its token or GitHub App can read, which
+become searchable, and hosts on its own network, with the error of a failed clone shown
+on the Sources page. An added URL can't be a local path or hold a password. Keep the
+file mounted `:ro` to allow changes of credentials only.
+
 ### What is in the image
 
 The release under `/app` with its tree-sitter grammars, `git`, `gitleaks`,
@@ -243,12 +271,12 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `DATABASE_URL` | (required) | Or `PGHOST` + `PGDATABASE` (with `PGUSER`, `PGPASSWORD`, `PGPORT`), which take the password as-is; in the URL, percent-encode any `/`, `@`, `:` or `#` in it. |
 | `SECRET_KEY_BASE` | generated | Generated on first boot and kept in `/data/secret_key_base`. |
 | `PHX_HOST` | `localhost` | Host name clients use to reach the server. |
-| `DATA_DIR` | `/data` | What the app writes itself: the generated secret and `secrets.toml`. |
+| `DATA_DIR` | `/data` | What the app writes itself: the generated secret, `secrets.toml`, and `sources.toml` unless it is mounted. |
 | `PORT` | `4000` | HTTP port inside the container. |
-| `SOURCES_FILE` | `/config/sources.toml` | Applied on every start, and when it [changes](#changing-the-sources). |
+| `SOURCES_FILE` | `/config/sources.toml`, or `/data/sources.toml` when nothing is mounted there | Applied on every start, and when it [changes](#changing-the-sources). |
 | `SKIP_MIGRATIONS` | unset | `true` or `1` to not migrate on start. |
 | `EMBEDDING_ENDPOINT` | unset | External llama-server for embeddings. |
-| `SETTINGS_WRITABLE` | unset (read-only) | `true` to allow changes on the [settings page](#settings-page), to anyone who can open it. |
+| `SETTINGS_WRITABLE` | unset (read-only) | `true` to allow changes on the [settings page](#settings-page), and of the [sources](#editing-the-sources-in-the-browser) if the file is writable, to anyone who can open them. |
 | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira Cloud (`https://you.atlassian.net`), instead of the settings page; all three are needed. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | unset | Google Drive; the last one can come from the settings page. See [below](#connecting-a-google-account). |
 | `DRIVE_ACCESS_TOKEN` | unset | Static Drive token instead of the three above; expires after about an hour. |
@@ -415,11 +443,13 @@ scope `https://www.googleapis.com/auth/drive.readonly`, and for label filters
 
 ### Volumes
 
-- `/data`: mirrors, models, the generated secret and `secrets.toml`, the
-  credentials stored by the app (mode 0600, not encrypted). A bind mount here
+- `/data`: mirrors, models, the generated secret, `sources.toml` unless it is
+  mounted, and `secrets.toml`, the credentials stored by the app (mode 0600, not
+  encrypted). A bind mount here
   must be writable by uid 10001.
 - `/config/sources.toml`: the source list, read-only. Mount its directory to
-  [change it](#changing-the-sources) without a restart.
+  [change it](#changing-the-sources) without a restart, or keep it in `/data` to
+  [edit it in the browser](#editing-the-sources-in-the-browser).
 
 Postgres holds the index and is backed up separately.
 

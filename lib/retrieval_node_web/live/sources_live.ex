@@ -61,7 +61,7 @@ defmodule RetrievalNodeWeb.SourcesLive do
       rows: rows,
       jobs: jobs,
       source_names: names,
-      # nil also while the file is being applied, for a moment.
+      file?: Watcher.status() != nil,
       file_error: with(%{error: error} <- Watcher.status(), do: error),
       totals: %{
         sources: length(rows),
@@ -93,7 +93,12 @@ defmodule RetrievalNodeWeb.SourcesLive do
       </div>
 
       <section>
-        <h2 class="mb-2 text-lg font-semibold">Sources</h2>
+        <div class="mb-2 flex items-center justify-between">
+          <h2 class="text-lg font-semibold">Sources</h2>
+          <.link :if={@file?} id="edit-sources" navigate={~p"/sources/edit"} class="btn btn-sm">
+            <.icon name="hero-pencil-square" class="size-4" /> Edit sources
+          </.link>
+        </div>
         <div class="overflow-x-auto rounded-box border border-base-300">
           <table id="sources" class="table table-sm">
             <thead>
