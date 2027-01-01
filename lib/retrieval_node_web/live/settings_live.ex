@@ -29,7 +29,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
 
   on_mount SettingsAccess
 
-  @unknown_app %{connected: nil, code: nil, refused: nil, error: nil}
+  @unknown_app %{connected: nil, working: false, code: nil, refused: nil, error: nil}
   @github_slow "GitHub takes too long to answer. Reload this page in a minute."
 
   @impl true

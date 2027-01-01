@@ -612,6 +612,24 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
       assert has_element?(view, "#github-failed", "Connect again")
     end
 
+    test "one that still works is connected, with a warning that it can't be refreshed", ctx do
+      RetrievalNode.SecretsCase.github_unreachable()
+      expires_at = Integer.to_string(System.os_time(:second) + 200)
+
+      :ok =
+        Secrets.put(%{
+          "github_access_token" => "gh-acc",
+          "github_access_token_expires_at" => expires_at,
+          "github_refresh_token" => "gh-ref-unreachable"
+        })
+
+      capture_log(fn -> assert {:ok, "gh-acc"} = App.token() end)
+      {:ok, view, _html} = live(ctx.conn, ~p"/settings")
+      render_async(view)
+      assert status(view, "github") == "connected"
+      assert has_element?(view, "#github-failed", "still works")
+    end
+
     test "a code isn't shown in read-only mode", %{conn: conn} do
       stub_github(@device)
       {:ok, _code} = App.connect()

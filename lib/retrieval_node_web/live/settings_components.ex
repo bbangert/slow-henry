@@ -42,8 +42,12 @@ defmodule RetrievalNodeWeb.SettingsComponents do
     ~H"""
     <.service id="github" title="GitHub" status={github_status(@app, @client, @env_token)}>
       <p class="opacity-70">{github_note(@app, @client, @env_token)}</p>
-      <p :if={@app.error && @client} id="github-failed" class="text-error">
-        {describe_github(@app.error)}
+      <p
+        :if={@app.error && @client}
+        id="github-failed"
+        class={if @app.working, do: "text-warning", else: "text-error"}
+      >
+        {if @app.working, do: "It still works, but not for long. "}{describe_github(@app.error)}
       </p>
 
       <div :if={@client and not @read_only} class="space-y-3">
@@ -84,7 +88,7 @@ defmodule RetrievalNodeWeb.SettingsComponents do
   end
 
   defp github_status(%{connected: nil}, true, _), do: {:off, "checking"}
-  defp github_status(%{connected: true, error: nil}, true, _), do: {:ok, "connected"}
+  defp github_status(%{working: true}, true, _), do: {:ok, "connected"}
   defp github_status(%{connected: true}, true, _), do: {:error, "not working"}
   defp github_status(%{error: {:secrets, _}}, true, false), do: {:error, "unusable"}
   defp github_status(_app, _client, true), do: {:ok, "token set"}

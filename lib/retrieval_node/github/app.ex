@@ -75,11 +75,12 @@ defmodule RetrievalNode.GitHub.App do
 
   @typedoc """
   `code` is for the user to enter on GitHub, nil when none is waited for; `refused`
-  why the last one wasn't used. `error` is why there is no token, or why it isn't
-  stored.
+  why the last one wasn't used. `error` is why there is no token, or what will become a
+  problem while there still is a valid one (`working`): it can't be refreshed or stored.
   """
   @type status :: %{
           connected: boolean(),
+          working: boolean(),
           code: String.t() | nil,
           refused: reason() | nil,
           error: reason() | nil
@@ -164,15 +165,23 @@ defmodule RetrievalNode.GitHub.App do
   end
 
   def handle_call(:status, _from, state) do
-    {connected?, error} =
+    {connected?, working?, error} =
       case tokens(state) do
-        {:ok, nil} -> {false, nil}
-        {:ok, tokens} -> {true, problem(tokens, state)}
-        error -> {false, reason(error)}
+        {:ok, nil} -> {false, false, nil}
+        {:ok, tokens} -> {true, working?(tokens, state), problem(tokens, state)}
+        error -> {false, false, reason(error)}
       end
 
     code = state.device && state.device.user_code
-    status = %{connected: connected?, code: code, refused: state.refused, error: error}
+
+    status = %{
+      connected: connected?,
+      working: working?,
+      code: code,
+      refused: state.refused,
+      error: error
+    }
+
     {:reply, status, state}
   end
 
@@ -341,6 +350,12 @@ defmodule RetrievalNode.GitHub.App do
       state.unsaved -> state.store_error
       true -> nil
     end
+  end
+
+  # An expired token that wasn't asked for since is refreshed when it is.
+  defp working?(tokens, state) do
+    not failed?(tokens, state) or
+      match?({:ok, _token}, unrefreshed(tokens, state.failure.reason))
   end
 
   defp problems(state), do: {state.store_error, last_failure(state)}

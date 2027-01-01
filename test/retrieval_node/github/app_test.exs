@@ -90,7 +90,7 @@ defmodule RetrievalNode.GitHub.AppTest do
       :ok = App.subscribe()
       refute_received {:github_app, :changed}
 
-      assert poll(app) == %{connected: true, code: nil, refused: nil, error: nil}
+      assert poll(app) == %{connected: true, working: true, code: nil, refused: nil, error: nil}
       assert_received {:github_app, :changed}
 
       assert_received {:request, "/login/oauth/access_token",
@@ -135,7 +135,15 @@ defmodule RetrievalNode.GitHub.AppTest do
         stub([@device, answer])
         {:ok, _code} = App.connect(app)
         flush_changes()
-        assert poll(app) == %{connected: true, code: nil, refused: error, error: nil}
+
+        assert poll(app) == %{
+                 connected: true,
+                 working: true,
+                 code: nil,
+                 refused: error,
+                 error: nil
+               }
+
         assert_received {:github_app, :changed}
       end
 
@@ -216,7 +224,7 @@ defmodule RetrievalNode.GitHub.AppTest do
       log = capture_log(fn -> assert App.token(app) == {:ok, "acc-2"} end)
       assert log =~ "eacces"
       refute log =~ "-2"
-      assert %{connected: true, error: {:secrets, :eacces}} = App.status(app)
+      assert %{working: true, error: {:secrets, :eacces}} = App.status(app)
       assert stored() == {"acc-1", "ref-1"}
 
       File.chmod!(dir, 0o700)
@@ -265,7 +273,7 @@ defmodule RetrievalNode.GitHub.AppTest do
       File.chmod!(dir, 0o700)
       assert App.token(app) == refused
       assert stored() == {"acc-2", "ref-2"}
-      assert %{connected: true, error: {:github_oauth, _}} = App.status(app)
+      assert %{connected: true, working: false, error: {:github_oauth, _}} = App.status(app)
       refute_received {:request, _, _}
     end
 
@@ -291,7 +299,7 @@ defmodule RetrievalNode.GitHub.AppTest do
       log = capture_log(fn -> for _ <- 1..3, do: assert(App.token(app) == {:error, refused}) end)
       assert length(String.split(log, "bad_refresh_token")) == 2
       refute log =~ "-1"
-      assert %{connected: true, error: ^refused} = App.status(app)
+      assert %{connected: true, working: false, error: ^refused} = App.status(app)
       assert_received {:request, _, _}
       refute_received {:request, _, _}
 
@@ -308,7 +316,7 @@ defmodule RetrievalNode.GitHub.AppTest do
 
       log = capture_log(fn -> for _ <- 1..3, do: assert(App.token(app) == {:ok, "acc-1"}) end)
       assert log =~ "503"
-      assert %{connected: true, error: {:github_http, 503}} = App.status(app)
+      assert %{working: true, error: {:github_http, 503}} = App.status(app)
       assert_received {:request, _, _}
       refute_received {:request, _, _}
       # Once for three calls.
@@ -317,6 +325,7 @@ defmodule RetrievalNode.GitHub.AppTest do
 
       store!(1, 0)
       assert App.token(app) == {:error, {:github_http, 503}}
+      assert %{connected: true, working: false} = App.status(app)
       :sys.replace_state(app, &put_in(&1.failure.retry_at, 0))
 
       capture_log(fn ->
@@ -374,7 +383,8 @@ defmodule RetrievalNode.GitHub.AppTest do
       ref = :sys.get_state(app).device.ref
       assert App.disconnect(app) == :ok
       send(app, {:poll, ref})
-      assert App.status(app) == %{connected: false, code: nil, refused: nil, error: nil}
+      none = %{connected: false, working: false, code: nil, refused: nil, error: nil}
+      assert App.status(app) == none
       assert App.token(app) == nil
       assert stored() == {nil, nil}
     end
