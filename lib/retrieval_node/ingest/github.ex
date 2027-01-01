@@ -6,7 +6,7 @@ defmodule RetrievalNode.Ingest.GitHub do
   GitHub's search, which returns at most 1,000 results, finds nothing (instead of
   failing) in a repository the token can't see, and doesn't follow a rename.
 
-  A document is the title, who wrote it and when it was merged, the description,
+  A document is the title, who wrote it, when it was merged or opened, the description,
   then the comments and the reviews that have a text, as long as the whole stays
   within 256 KB: anyone can comment on a public repository, and an oversized document
   would not be indexed at all. The description is never cut. The comments on lines of

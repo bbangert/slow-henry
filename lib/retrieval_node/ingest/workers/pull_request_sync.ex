@@ -151,7 +151,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
       pr.updated_at >= MaxAge.cutoff(scope)
   end
 
-  defp inside?(pr, scope), do: pr.merged_at >= MaxAge.cutoff(scope)
+  defp inside?(pr, scope), do: (pr.merged_at || "") >= MaxAge.cutoff(scope)
 
   defp outside(scope) do
     open? = scope["open_pull_requests"] == true

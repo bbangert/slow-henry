@@ -1,8 +1,8 @@
 defmodule RetrievalNode.Ingest.MaxAge do
   @moduledoc """
   The `max_age` of what is indexed from GitHub beside a repository's code
-  (`max_age = "2y"` in sources.toml): a number, up to 999, and `d`, `w`, `m` or `y`
-  for days, weeks, months or years.
+  (`max_age = "2y"` in sources.toml): a number from 1 to 999 and `d`, `w`, `m` or
+  `y`, for days, weeks, months or years.
   """
 
   @format ~r/\A([1-9][0-9]{0,2})([dwmy])\z/

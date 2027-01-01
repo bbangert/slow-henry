@@ -59,8 +59,8 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
           rows: ([item()] -> {:ok, [map()]} | term())
         }
 
-  @doc "The virtual path of a document."
-  @spec path(String.t(), term()) :: String.t()
+  @doc "The virtual path of a document. `id` is a number."
+  @spec path(String.t(), non_neg_integer()) :: String.t()
   def path(kind, id), do: "#{@root}#{kind}/#{id}"
 
   @doc "Whether `path` is virtual, rather than that of a file of the repository."
@@ -250,21 +250,43 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     source |> docs(there) |> paths() |> Enum.map(&deletion_row(source, &1))
   end
 
-  defp paths(docs), do: docs |> distinct(true) |> select([d], d.path) |> Repo.all()
+  defp paths(docs) do
+    docs
+    |> distinct(true)
+    |> select([d], d.path)
+    |> Repo.all(timeout: PendingChunks.insert_timeout())
+  end
 
-  defp under(kind),
-    do: dynamic([r], fragment("starts_with(?->>'path', ?)", r.metadata, ^path(kind, "")))
+  # The range is for the index on paths: a source may have a great many chunks of code.
+  # Ids are numbers, so it holds in any collation.
+  defp under(kind) do
+    dynamic(
+      [r],
+      fragment("starts_with(?->>'path', ?)", r.metadata, ^"#{@root}#{kind}/") and
+        fragment(
+          "?->>'path' BETWEEN ? AND ?",
+          r.metadata,
+          ^path(kind, 0),
+          ^path(kind, 999_999_999_999)
+        )
+    )
+  end
 
   # The documents that `match` takes, each as its newest version says: the staged one,
   # if any, since a pull request staged as merged may still be indexed as open. `dated`
   # is what its age counts from. One statement, so the owner moving a row from staged to
-  # indexed can't hide it. One with a deletion staged counts as long as it is indexed.
+  # indexed can't hide it. One with a deletion staged counts as long as it is indexed,
+  # and so does one whose staged version the owner gave up on, which has no content.
   defp docs(source, match) do
     of_source = &(&1 |> where(source_id: ^source.id) |> where(^match))
     newest = PendingChunk |> of_source.() |> distinct([p], p.natural_key)
     newest = from p in newest, order_by: [asc: p.natural_key, desc: p.id]
     staged = from p in subquery(newest), where: p.status == "raw", select: %{metadata: p.metadata}
-    staged_paths = from p in subquery(staged), select: fragment("?->>'path'", p.metadata)
+
+    staged_paths =
+      from p in subquery(newest),
+        where: p.status == "raw" and not is_nil(p.raw_content),
+        select: fragment("?->>'path'", p.metadata)
 
     indexed =
       from c in of_source.(Chunk),

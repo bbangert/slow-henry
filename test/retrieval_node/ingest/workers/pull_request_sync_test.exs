@@ -487,10 +487,12 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     end
 
     test "come and go with the options that let them in", %{source: source} do
+      by_bot = %{"author" => user("dependabot", "Bot")}
+
       serve([
-        pr(1, "2026-02-01T00:00:00Z"),
+        pr(1, "2026-02-01T00:00:00Z", by_bot),
         open(2, "2026-02-02T00:00:00Z"),
-        open(3, "2026-02-03T00:00:00Z", %{"author" => user("dependabot", "Bot")}),
+        open(3, "2026-02-03T00:00:00Z", by_bot),
         pr(4, "2026-02-04T00:00:00Z", %{"state" => "CLOSED", "mergedAt" => nil})
       ])
 
@@ -556,22 +558,32 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
       assert :ok = sync(source)
       assert [%{status: "raw"} | _] = staged(source)
       refute Enum.any?(staged(source), &(&1.status == "deleted"))
+
+      # Unless the owner gave up on it: then it is the open one that is searchable.
+      Repo.update_all(PendingChunk, set: [raw_content: nil])
+      assert :ok = sync(source)
+      assert Enum.any?(staged(source), &(&1.status == "deleted"))
     end
 
     test "closed between being listed and being read, it waits for the next pass",
          %{source: source} do
       source = configure!(source, @open)
+      listed = open(1, "2026-02-01T00:00:00Z")
+      serve([listed])
+      assert :ok = sync(source)
+      assert changes(source) == [{"1", "raw"}]
+      closed = open(1, "2026-02-02T00:00:00Z", %{"state" => "CLOSED"})
 
       github(fn
-        conn, %{"ids" => _} ->
-          read(conn, [open(1, "2026-02-01T00:00:00Z", %{"state" => "CLOSED"})])
-
-        conn, _variables ->
-          list(conn, [open(1, "2026-02-01T00:00:00Z")], nil)
+        conn, %{"ids" => _} -> read(conn, [closed])
+        conn, _variables -> list(conn, [listed], nil)
       end)
 
       assert :ok = sync(source)
       assert staged(source) == []
+      serve([closed])
+      assert :ok = sync(source)
+      assert changes(source) == [{"1", "deleted"}]
     end
   end
 

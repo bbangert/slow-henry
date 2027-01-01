@@ -3,7 +3,7 @@ defmodule RetrievalNode.Ingest.MaxAgeTest do
 
   alias RetrievalNode.Ingest.MaxAge
 
-  test "a number up to 999 and a unit" do
+  test "a number from 1 to 999 and a unit" do
     for good <- ~w(1d 30d 8w 18m 2y 999y), do: assert(MaxAge.valid?(good), good)
 
     for bad <- ["", "0d", "1000d", "2", "y", "-1y", "1.5y", "2 y", "2Y", "2y\n", 2, nil],

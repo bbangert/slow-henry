@@ -454,7 +454,7 @@ defmodule RetrievalNode.SourcesFile do
         "`#{not_boolean}` must be true or false"
 
       not MaxAge.valid?(Map.get(item, "max_age", "1y")) ->
-        "`max_age` must be a number up to 999 and d, w, m or y, like \"2y\""
+        "`max_age` must be a number from 1 to 999 and d, w, m or y, like \"2y\""
 
       unmet ->
         "`#{elem(unmet, 0)}` needs `#{elem(unmet, 1)} = true`"

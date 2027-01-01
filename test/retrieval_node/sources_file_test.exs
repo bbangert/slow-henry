@@ -597,7 +597,7 @@ defmodule RetrievalNode.SourcesFileTest do
              "`bot_pull_requests` needs `open_pull_requests = true`"},
             {%{"max_age" => "2y"}, "`max_age` needs `pull_requests = true`"},
             {Map.put(on, "max_age", "2 years"),
-             ~s(`max_age` must be a number up to 999 and d, w, m or y, like "2y")}
+             ~s(`max_age` must be a number from 1 to 999 and d, w, m or y, like "2y")}
           ],
           do: assert(parse.(options) == {:error, "[[git]] #1: " <> error})
     end
