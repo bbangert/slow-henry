@@ -420,6 +420,22 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       assert staged(source, "deleted") == ["drive:b"]
     end
 
+    test "starts without what was tried in another scope", %{source: source} do
+      # The same feed page is read in each scope, and never finished.
+      changes = feed([doc("a"), doc("b", %{"sharedWithMeTime" => @old})])
+      drive([doc("a")], changes: changes, exports: %{"b" => limited()})
+      passed!(source)
+      assert {{:snooze, 60}, args} = run(source)
+
+      shared = scope!(source, %{"my_drive" => false, "shared_with_me" => true})
+      assert {{:snooze, 60}, args} = run(shared, args)
+      assert staged(source, "deleted") == ["drive:a"]
+
+      Repo.delete_all(from p in PendingChunk, where: p.status == "raw")
+      assert {{:snooze, 60}, _} = run(scope!(shared, source.config), args)
+      assert staged(source, "raw") == ["drive:a"]
+    end
+
     test "restarts a listing whose page token has expired", %{source: source} do
       files = for n <- 1..3, do: doc("d#{n}")
       drive(files, page: 2, fail: &if(&1.query_params["pageToken"] == "2", do: {400, %{}}))
@@ -718,6 +734,20 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
     assert {{:snooze, 45}, _} = run(source)
     drive([], fail: fn _ -> {429, "slow"} end)
     assert {{:snooze, 60}, _} = run(source)
+  end
+
+  test "wakes the owner even when nothing changed", %{source: source} do
+    drive([doc("a")])
+    assert {:ok, _} = run(source)
+
+    # The notification was lost; the row waits, and counts as held.
+    Application.put_env(:retrieval_node, :source_owner_notify, true)
+    on_exit(fn -> Application.put_env(:retrieval_node, :source_owner_notify, false) end)
+    assert {:ok, _} = run(source)
+    assert exported() == ["a"]
+    assert is_pid(SourceOwner.whereis(source.id))
+    assert {:ok, _} = SourceOwner.drain(source.id)
+    assert [%{context_breadcrumb: _}] = Repo.all(Chunk)
   end
 
   # An edit that leaves the text alone has to reach the chunks, or the Doc would

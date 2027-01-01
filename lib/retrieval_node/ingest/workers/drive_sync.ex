@@ -215,6 +215,9 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     }
 
     {outcome, run} = run |> seed_cursor() |> then_step(&full_pass/1) |> then_step(&changes/1)
+    # Even if nothing was staged: an earlier notification may have been lost, and
+    # rows that wait count as held, so nothing would stage them again.
+    SourceOwner.notify(source.id)
     finish(outcome, run)
   end
 
@@ -271,7 +274,8 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     do: DateTime.utc_now() |> DateTime.add(seconds) |> DateTime.to_iso8601()
 
   # The scope last passed is forgotten first: once this pass has changed
-  # anything, going back to that scope needs a pass too.
+  # anything, going back to that scope needs a pass too. So is what was tried,
+  # which was decided by another scope.
   defp start_pass(%{scope: scope} = run) do
     Logger.info("source=#{run.source.name} full pass started")
     own = for kind <- ["my_drive", "shared_with_me"], scope[kind], do: %{"kind" => kind}
@@ -286,7 +290,7 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     }
 
     run = update_cursor!(run, %{"full_pass_due" => nil, "scope" => nil})
-    list(%{run | pass: pass})
+    list(%{run | pass: pass, tried: nil})
   end
 
   # An include that can't be read mustn't stop the rest from being synced. The
