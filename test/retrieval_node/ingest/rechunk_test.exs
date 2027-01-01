@@ -130,6 +130,8 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       end)
     end
 
+    defp respond(conn, slow) when is_function(slow), do: respond(conn, slow.())
+
     defp respond(conn, {status, %{} = body}),
       do: conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
 
@@ -282,6 +284,92 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       assert {:ok, _args} = run_job(DriveSync, args)
       assert keys(drive) == ["drive:x", "drive:x", "drive:y", "drive:z"]
       assert cursor(drive) == "tok-1"
+    end
+
+    # With no time at all, each run still exports one document.
+    defp no_time! do
+      prev = Application.fetch_env!(:retrieval_node, :drive)
+      on_exit(fn -> Application.put_env(:retrieval_node, :drive, prev) end)
+      Application.put_env(:retrieval_node, :drive, [run_ms: 0] ++ prev)
+    end
+
+    test "a re-chunk out of time goes on where it stopped", %{drive: drive} = ctx do
+      no_time!()
+      # Exporting "gone" would raise.
+      drive_stub(%{"d1" => {200, "# One"}})
+      assert {{:snooze, 1}, args} = run_job(DriveSync, ctx.args)
+      assert args == Map.put(ctx.args, "rechunk_from", "gone")
+      assert keys(drive) == ["drive:d1"]
+
+      # Out of time isn't a rate limit: with nothing exported, the job fails.
+      drive_stub(%{"gone" => {500, "boom"}})
+      assert {{:error, :export_incomplete}, ^args} = run_job(DriveSync, args)
+    end
+
+    test "a sync out of time goes on where it stopped", %{drive: drive} do
+      no_time!()
+
+      changes =
+        for id <- ["x", "y"] do
+          file = %{"id" => id, "name" => id, "mimeType" => "application/vnd.google-apps.document"}
+          %{"fileId" => id, "time" => "t1", "file" => file}
+        end
+
+      drive_stub(%{"x" => {200, "# X"}}, changes)
+      assert {{:snooze, 1}, args} = run_job(DriveSync, %{"source_id" => drive.id})
+      assert args["exported"] == %{"x" => "t1"}
+      assert cursor(drive) == "tok-0"
+
+      drive_stub(%{"y" => {500, "boom"}}, changes)
+      assert {{:error, :export_incomplete}, args} = run_job(DriveSync, args)
+
+      drive_stub(%{"y" => {200, "# Y"}}, changes)
+      assert {:ok, _args} = run_job(DriveSync, args)
+      assert keys(drive) == ["drive:x", "drive:y"]
+      assert cursor(drive) == "tok-1"
+    end
+
+    test "a sync out of time tries the rest before what failed", %{drive: drive} do
+      no_time!()
+
+      changes =
+        for id <- ["bad", "x"] do
+          file = %{"id" => id, "name" => id, "mimeType" => "application/vnd.google-apps.document"}
+          %{"fileId" => id, "time" => "t1", "file" => file}
+        end
+
+      # Exporting "x" would raise, then "bad".
+      drive_stub(%{"bad" => {500, "boom"}}, changes)
+      assert {{:snooze, 1}, args} = run_job(DriveSync, %{"source_id" => drive.id})
+      assert args["failed"] == %{"bad" => "t1"}
+
+      # Only with all of the page tried does the job fail, and start over.
+      drive_stub(%{"x" => {200, "# X"}}, changes)
+      assert {{:error, :export_incomplete}, args} = run_job(DriveSync, args)
+      assert %{"failed" => failed, "exported" => %{"x" => "t1"}} = args
+      assert failed == %{}
+      assert keys(drive) == ["drive:x"]
+      assert cursor(drive) == "tok-0"
+
+      drive_stub(%{"bad" => {200, "# Bad"}}, changes)
+      assert {:ok, _args} = run_job(DriveSync, args)
+      assert cursor(drive) == "tok-1"
+    end
+
+    test "a slow failure isn't an outage while there is time for another document", ctx do
+      prev = Application.fetch_env!(:retrieval_node, :drive)
+      on_exit(fn -> Application.put_env(:retrieval_node, :drive, prev) end)
+      Application.put_env(:retrieval_node, :drive, [run_ms: 500] ++ prev)
+
+      slow = fn ->
+        Process.sleep(600)
+        {500, "boom"}
+      end
+
+      drive_stub(%{"d1" => slow, "gone" => {200, "# Gone"}})
+      {_outcome, args} = run_job(DriveSync, ctx.args)
+      refute args["rechunk_from"] == ""
+      assert keys(ctx.drive) == ["drive:gone"]
     end
 
     test "the newest staged row decides a document's name, or drops it", %{drive: drive} do

@@ -13,7 +13,12 @@ defmodule RetrievalNode.Ingest.Scrubber do
       exit, or a missing/broken binary, is the *only* failure case: degrade to the
       regex scanner (a weaker but real scan) and emit a loud telemetry signal —
       never silently skip scanning.
-    * **jira/drive** text → the regex scanner directly.
+    * **drive** text → `gitleaks` and the regex scanner, both. `gitleaks` knows
+      many more token formats, but its rules are made for code: in prose it misses
+      a plain password or a connection string, which the regexes find. Both scan
+      the text without its markdown escapes: Drive exports `ghp_x` as `ghp\\_x`,
+      which neither would recognise.
+    * **jira** text → the regex scanner directly.
 
   A high-confidence secret that survives redaction — or content that no scanner
   could run over at all — is discarded (`{:cancel, ...}`) rather than indexed —
@@ -86,25 +91,42 @@ defmodule RetrievalNode.Ingest.Scrubber do
   end
 
   def scrub(content, :git_repo) when is_binary(content) do
-    case gitleaks_scan(content) do
-      {:ok, findings} ->
-        finish(content, findings, "gitleaks")
-
-      {:error, reason} ->
-        # Log only the reason tag/exit code — never content or captured tool output.
-        Logger.warning("gitleaks unavailable (#{inspect(reason)}); degrading to regex scan")
-        :telemetry.execute([:retrieval_node, :scrub, :degraded], %{count: 1}, %{reason: reason})
-        regex_scrub(content, "gitleaks_degraded_regex")
+    case gitleaks_or_degrade(content) do
+      {:ok, findings} -> finish(content, findings, "gitleaks")
+      :degraded -> regex_scrub(content, "gitleaks_degraded_regex")
     end
   end
 
-  def scrub(content, source_type)
-      when is_binary(content) and source_type in [:jira_project, :drive_folder] do
+  def scrub(content, :drive_folder) when is_binary(content) do
+    text = unescape(content)
+
+    case gitleaks_or_degrade(text) do
+      {:ok, findings} -> regex_scrub(content, "gitleaks+regex", text, findings)
+      :degraded -> regex_scrub(content, "gitleaks_degraded_regex", text)
+    end
+  end
+
+  def scrub(content, :jira_project) when is_binary(content) do
     regex_scrub(content, "regex")
   end
 
-  defp regex_scrub(content, scrub_mode) do
-    finish(content, regex_scan(content), scrub_mode)
+  defp gitleaks_or_degrade(text) do
+    with {:error, reason} <- gitleaks_scan(text) do
+      # Log only the reason tag/exit code — never content or captured tool output.
+      Logger.warning("gitleaks unavailable (#{inspect(reason)}); degrading to regex scan")
+      :telemetry.execute([:retrieval_node, :scrub, :degraded], %{count: 1}, %{reason: reason})
+      :degraded
+    end
+  end
+
+  # `text` is what is scanned: `content`, or that without its markdown escapes.
+  # `found` are another scanner's findings in it, redacted with the regexes'.
+  defp regex_scrub(content, scrub_mode, text \\ nil, found \\ []) do
+    findings = found ++ regex_scan(text || content)
+
+    if text,
+      do: finish(content, escaped_spans(findings, content), scrub_mode, &unescape/1),
+      else: finish(content, findings, scrub_mode)
   rescue
     # The regex scanner is pure Elixir and should never raise; if it does, NOTHING
     # scanned this content — the true fail-closed terminal state. Log the exception
@@ -121,11 +143,11 @@ defmodule RetrievalNode.Ingest.Scrubber do
   end
 
   # Common tail: redact, then fail-closed verify that no high-confidence secret
-  # survived, then build the result.
-  defp finish(content, findings, scrub_mode) do
+  # survived, in `reading` of the redacted text, then build the result.
+  defp finish(content, findings, scrub_mode, reading \\ &Function.identity/1) do
     redacted = redact(content, findings)
 
-    if redaction_left_secret?(findings, redacted) do
+    if redaction_left_secret?(findings, reading.(redacted)) do
       {:cancel, :unredactable_secret}
     else
       {:ok,
@@ -135,6 +157,28 @@ defmodule RetrievalNode.Ingest.Scrubber do
          scrub_mode: scrub_mode,
          secrets_status: if(findings == [], do: :clean, else: :redacted)
        }}
+    end
+  end
+
+  # CommonMark backslash escapes.
+  @escape ~r/\\([!-\/:-@\[-`{-~])/
+
+  defp unescape(markdown), do: Regex.replace(@escape, markdown, "\\1")
+
+  # Moves findings in `unescape(content)` to where they are in `content`. Their
+  # `match` stays the secret itself, which is what the audit log hashes.
+  defp escaped_spans(findings, content) do
+    # Where each dropped backslash would be in the unescaped text.
+    dropped =
+      @escape
+      |> Regex.scan(content, return: :index)
+      |> Enum.with_index(fn [{at, _length} | _], index -> at - index end)
+
+    original = fn at -> at + Enum.count(dropped, &(&1 < at)) end
+
+    for finding <- findings do
+      start = original.(finding.start)
+      %{finding | start: start, length: original.(finding.start + finding.length) - start}
     end
   end
 
