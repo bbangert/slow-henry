@@ -50,10 +50,17 @@ defmodule RetrievalNode.Retrieval.Source do
   @doc """
   `text`, an identifier or a message with one in it, without the password (or token)
   that a clone url may hold. Whatever is shown or logged goes through here. Takes
-  everything up to the last `@`, since a password may hold any character.
+  everything up to the last `@`, since a password may hold any character. A source from
+  before `SourcesFile` refused it can also have a url without its host, like
+  `https://me:password`: there, all that follows `://` goes.
   """
   @spec hide_password(String.t()) :: String.t()
-  def hide_password(text), do: String.replace(text, ~r{://.*@}s, "://…@")
+  def hide_password(text) do
+    text
+    |> String.replace(~r{://.*@}s, "://…@")
+    # After the host and a colon, something else than a port.
+    |> String.replace(~r{://[^\s/@:\[]*:(?!\d*(?:[/\s'")]|:\s|\z)).*}s, "://…")
+  end
 
   @doc """
   The bare-mirror directory slug for a git source: an explicit `config["mirror_slug"]`

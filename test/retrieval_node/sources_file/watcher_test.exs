@@ -205,14 +205,42 @@ defmodule RetrievalNode.SourcesFile.WatcherTest do
   end
 
   test "the pages of a source don't show the password of its url" do
-    url = "https://me:s3'cret@github.com/acme/a.git"
-    source = Repo.insert!(%Source{source_type: :git_repo, name: "a", identifier: url})
+    # The second was accepted once.
+    for {url, shown} <- [
+          {"https://me:s3'cret@github.com/acme/a.git", "https://…@github.com/acme/a.git"},
+          {"https://me:s3'cret", "https://…"}
+        ] do
+      source = Repo.insert!(%Source{source_type: :git_repo, name: "a", identifier: url})
 
-    for page <- ["/", "/sources/#{source.id}"] do
-      {:ok, _view, html} = live(build_conn(), page)
-      assert html =~ "https://…@github.com/acme/a.git"
-      refute html =~ "cret"
+      for page <- ["/", "/sources/#{source.id}"] do
+        {:ok, _view, html} = live(build_conn(), page)
+        assert html =~ shown
+        refute html =~ "cret"
+      end
+
+      Repo.delete!(source)
     end
+  end
+
+  test "only what may be a password is hidden" do
+    for text <- [
+          "https://h/a",
+          "https://h:8443/a",
+          "file:///srv/a:b",
+          "git://[::1]:22/a",
+          "drive:me",
+          "unable to access 'https://h:8443': timeout",
+          "https://h:80: refused, https://h: refused (https://h:1)"
+        ],
+        do: assert(Source.hide_password(text) == text)
+
+    for {text, shown} <- [
+          {"https://me:s3cret", "https://…"},
+          {"https://me:1s3cret/h/a", "https://…"},
+          {"https://me:1:s3cret", "https://…"},
+          {"https://h/a and ssh://:s3 cret", "https://h/a and ssh://…"}
+        ],
+        do: assert(Source.hide_password(text) == shown)
   end
 
   test "runs only where the ingest work is done, and a file is named" do
