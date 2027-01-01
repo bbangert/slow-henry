@@ -71,7 +71,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSync do
   defp rows(source, repo, scope, listed) do
     {closed, others} = Enum.split_with(listed, &(&1.state == "closed"))
 
-    with {:ok, prs} <- GitHub.read(repo, Enum.filter(others, &inside?(&1, scope))) do
+    with {:ok, prs} <- GitHub.read(repo, :pulls, Enum.filter(others, &inside?(&1, scope))) do
       rows =
         for pr <- prs,
             pr.metadata["state"] != "closed",

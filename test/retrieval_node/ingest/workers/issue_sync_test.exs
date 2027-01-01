@@ -49,6 +49,7 @@ defmodule RetrievalNode.Ingest.Workers.IssueSyncTest do
   defp open(number, updated, extra \\ %{}) do
     Map.merge(
       %{
+        "__typename" => "Issue",
         "id" => "I_#{number}",
         "number" => number,
         "title" => "Problem #{number}",
@@ -89,12 +90,15 @@ defmodule RetrievalNode.Ingest.Workers.IssueSyncTest do
   defp answer(query, %{"ids" => ids} = variables, issues) do
     [_, fields] = String.split(query, "... on Issue {")
     [_, comment_fields] = String.split(fields, "comments(")
-    assert fields =~ "issueState: state "
+    # A token that may only read issues is enough.
+    refute query =~ ~r/pull|review/i
+    # GitHub may refuse a variable the query doesn't declare.
+    for {name, _} <- variables, do: assert(query =~ "$#{name}: ")
     from = String.to_integer(variables["commentsAfter"] || "0")
 
     nodes =
       for id <- ids do
-        {state, issue} = issues |> Enum.find(&(&1["id"] == id)) |> Map.pop!("state")
+        issue = Enum.find(issues, &(&1["id"] == id))
         comments = issue["comments"]["nodes"]
         to = from + variables["comments"]
         info = %{"hasNextPage" => to < length(comments), "endCursor" => "#{to}"}
@@ -105,7 +109,7 @@ defmodule RetrievalNode.Ingest.Workers.IssueSyncTest do
             comment_fields
           )
 
-        issue |> Map.merge(%{"issueState" => state, "comments" => page}) |> asked(fields)
+        issue |> Map.put("comments", page) |> asked(fields)
       end
 
     %{"nodes" => nodes}

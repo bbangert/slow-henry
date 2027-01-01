@@ -60,7 +60,7 @@ defmodule RetrievalNode.Ingest.Workers.IssueSync do
   end
 
   defp rows(source, repo, cutoff, listed) do
-    with {:ok, issues} <- GitHub.read(repo, Enum.filter(listed, &(dated(&1) >= cutoff))) do
+    with {:ok, issues} <- GitHub.read(repo, :issues, Enum.filter(listed, &(dated(&1) >= cutoff))) do
       {:ok, for(i <- issues, do: GitHubDocs.row(source, @kind, i.number, i.text, i.metadata))}
     end
   end

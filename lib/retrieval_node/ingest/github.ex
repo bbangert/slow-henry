@@ -73,8 +73,7 @@ defmodule RetrievalNode.Ingest.GitHub do
     issues: {@list_issues, ~w(OPEN CLOSED)}
   }
 
-  # The two types of `state` differ, so they can't share a name.
-  @read """
+  @read_pulls """
   query($ids: [ID!]!, $comments: Int!, $reviews: Int!,
         $commentsAfter: String, $reviewsAfter: String,
         $moreComments: Boolean! = true, $moreReviews: Boolean! = true) {
@@ -91,8 +90,18 @@ defmodule RetrievalNode.Ingest.GitHub do
           nodes { body state isMinimized author { login __typename } }
         }
       }
+    }
+  }
+  """
+
+  # Not the same query, so that a token that may only read issues is not asked about
+  # pull requests.
+  @read_issues """
+  query($ids: [ID!]!, $comments: Int!, $commentsAfter: String,
+        $moreComments: Boolean! = true) {
+    nodes(ids: $ids) {
       ... on Issue {
-        id number title body url issueState: state stateReason createdAt updatedAt closedAt
+        __typename id number title body url state stateReason createdAt updatedAt closedAt
         author { login __typename }
         labels(first: 20) { nodes { name } }
         assignees(first: 10) { nodes { login } }
@@ -104,6 +113,13 @@ defmodule RetrievalNode.Ingest.GitHub do
     }
   }
   """
+
+  # With the variables each has.
+  @comment_variables ~w(ids comments commentsAfter moreComments)a
+  @reads %{
+    pulls: {@read_pulls, @comment_variables ++ ~w(reviews reviewsAfter moreReviews)a},
+    issues: {@read_issues, @comment_variables}
+  }
 
   # AI reviewers that may come as an ordinary account, not as a "Bot". Lowercase.
   @ai_logins ~w(copilot copilot-pull-request-reviewer copilot-swe-agent coderabbitai
@@ -163,24 +179,24 @@ defmodule RetrievalNode.Ingest.GitHub do
   end
 
   @doc """
-  Reads listed items of `repo`, all or none. One that GitHub can't return even in parts
+  Reads listed items of `repo`, all of a kind, all or none. One that GitHub can't return even in parts
   fails them all: skipping it would, when GitHub is down, skip every one.
   """
-  @spec read({String.t(), String.t()}, [listed()]) ::
+  @spec read({String.t(), String.t()}, :pulls | :issues, [listed()]) ::
           {:ok, [document()]} | Client.failure()
-  def read(repo, listed) do
-    listed |> Enum.map(& &1.id) |> read_sized(repo, @sizes)
+  def read(repo, kind, listed) do
+    listed |> Enum.map(& &1.id) |> read_sized(repo, kind, @sizes)
   end
 
   # Renders each answer before the next one is asked for: it is much smaller.
-  defp read_sized(ids, repo, [{size, comments, reviews} | smaller]) do
+  defp read_sized(ids, repo, kind, [{size, comments, reviews} | smaller]) do
     ids
     |> Enum.chunk_every(size)
     |> Enum.reduce_while({:ok, []}, fn ids, {:ok, done} ->
       result =
-        case nodes(%{ids: ids, comments: comments, reviews: reviews}) do
+        case nodes(%{kind: kind, ids: ids, comments: comments, reviews: reviews}) do
           {:ok, nodes} -> {:ok, Enum.map(nodes, &document(repo, &1))}
-          {:error, :too_costly} when smaller != [] -> read_sized(ids, repo, smaller)
+          {:error, :too_costly} when smaller != [] -> read_sized(ids, repo, kind, smaller)
           failure -> failure
         end
 
@@ -191,9 +207,14 @@ defmodule RetrievalNode.Ingest.GitHub do
     end)
   end
 
+  defp ask(%{kind: kind} = variables) do
+    {query, names} = @reads[kind]
+    Client.graphql(query, Map.take(variables, names))
+  end
+
   # One that is missing was listed a moment ago: list the page again.
   defp nodes(%{ids: ids} = variables) do
-    with {:ok, %{"nodes" => nodes}} <- Client.graphql(@read, variables) do
+    with {:ok, %{"nodes" => nodes}} <- ask(variables) do
       if Enum.map(nodes, & &1["id"]) == ids,
         do: complete(nodes, variables),
         else: {:error, :item_missing}
@@ -218,7 +239,7 @@ defmodule RetrievalNode.Ingest.GitHub do
   defp complete(nodes, _variables), do: {:ok, nodes}
 
   defp read_on(node, variables, rest) do
-    case Client.graphql(@read, Map.merge(variables, rest)) do
+    case variables |> Map.merge(rest) |> ask() do
       {:ok, %{"nodes" => [%{} = more]}} ->
         joined = node |> join(more, "comments", @comments) |> join(more, "reviews", @reviews)
 
@@ -254,8 +275,8 @@ defmodule RetrievalNode.Ingest.GitHub do
     })
   end
 
-  defp document(repo, %{"issueState" => state, "number" => number} = node) do
-    state = String.downcase(state)
+  defp document(repo, %{"__typename" => "Issue", "number" => number} = node) do
+    state = String.downcase(node["state"])
 
     metadata =
       Map.merge(issue_metadata(state, node), %{
@@ -316,7 +337,7 @@ defmodule RetrievalNode.Ingest.GitHub do
   defp render({owner, name}, node) do
     header =
       "# #{text(node["title"])}\n\n" <>
-        "#{if node["issueState"], do: "Issue", else: "Pull request"} ##{node["number"]} " <>
+        "#{if node["__typename"] == "Issue", do: "Issue", else: "Pull request"} ##{node["number"]} " <>
         "in #{owner}/#{name} by @#{login(node["author"])}, " <>
         status(node) <>
         named("Labels", for(label <- nodes(node, "labels"), do: text(label["name"]))) <>
@@ -335,9 +356,10 @@ defmodule RetrievalNode.Ingest.GitHub do
   defp named(_title, []), do: ""
   defp named(title, names), do: "\n#{title}: #{Enum.join(names, ", ")}"
 
-  defp status(%{"issueState" => "OPEN"} = node), do: "opened #{date(node["createdAt"])}"
+  defp status(%{"__typename" => "Issue", "state" => "OPEN"} = node),
+    do: "opened #{date(node["createdAt"])}"
 
-  defp status(%{"issueState" => _closed} = node) do
+  defp status(%{"__typename" => "Issue"} = node) do
     reason = if node["stateReason"], do: " as #{words(node["stateReason"])}"
     "opened #{date(node["createdAt"])}, closed #{date(node["closedAt"])}#{reason}"
   end
