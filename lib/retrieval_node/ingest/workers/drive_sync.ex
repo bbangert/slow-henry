@@ -1,47 +1,60 @@
 defmodule RetrievalNode.Ingest.Workers.DriveSync do
   @moduledoc """
-  Watermark-driven "discover work" job for a Google Drive folder/drive.
-  Append-only, same shape as `Ingest.Workers.RepoSync`: fetches Changes since
-  the stored `start_page_token`, exports each changed Doc to markdown and
-  stages it as a raw `pending_chunks` row, and stages a **deletion entry**
-  (`status: "deleted"`, `natural_key: "drive:<doc_id>"`) for each
-  removed/unshared doc id — never touches `chunks` directly.
+  Discovery job for the Google Drive source. Append-only, same shape as
+  `Ingest.Workers.RepoSync`: it exports Docs to markdown and stages them as
+  `pending_chunks` rows (`natural_key: "drive:<doc_id>"`), or stages a deletion
+  entry (`status: "deleted"`), and never touches `chunks`.
   `Ingest.SourceOwner` is the only process that does (see its moduledoc).
 
-  An exported Doc whose content is binary (`Chunking.binary_content?/1`) also
-  stages a deletion entry instead of a content row — `PendingChunks.
-  insert_raw_all/1`'s own binary guard would otherwise silently drop it,
-  leaving any previously-indexed chunks for that doc stuck in the index
-  forever.
+  `Ingest.DrivePolicy` says which Docs are to be indexed. Every file this job
+  meets gets the same treatment (`ingest/2`): exported when it is indexable and
+  its modified time or name isn't the one held, staged for deletion when it is
+  held and no longer indexable, and left alone otherwise. It meets them in two
+  ways:
 
-  Staging the rows and advancing the cursor happen in ONE `Repo.transaction`
-  (a plain write — this job's `unique` window on `source_id` makes it the
-  sole writer of its cursor, so no compare-and-set is needed). After commit,
-  `Ingest.SourceOwner.notify/1` wakes (or starts) the owner that applies the
-  batch.
+    * the **changes** feed, every run: what was touched since the cursor;
+    * a **full pass**, daily and for a new scope: everything in scope is listed,
+      then each Doc the source holds is looked up. This is the backfill, and it
+      catches what the feed doesn't report, like the contents of a folder moved
+      out of scope. A Doc is only ever dropped because Drive answered for that
+      very Doc, never for being missing from a listing. The feed's cursor is
+      taken before the first pass, so an edit made during it isn't lost.
+
+  ## Bounded runs
+
+  Lifeline rescues a job after 20 minutes, which would start a second copy, so a
+  run stops after `@run_ms` and snoozes to go on. Docs are staged one by one, and
+  the position is the cursor in `sync_states` (one feed page at a time) plus, in
+  the job's args:
+
+    * `"pass"`: the full pass under way: its `"scope"` and `"started_at"`, the
+      listings left (`"todo"`, `"page"`), the held Doc to go on `"from"`, and
+      whether a Doc `"failed"`;
+    * `"tried"`: the files of the current page that are dealt with
+      (id => hash of what Drive said of it).
+
+  Losing it is harmless: the pass starts over, and skips what is held by then.
+
+  ## Failures
+
+  A rate limit snoozes the job, and a failed listing or feed request, or refused
+  credentials, fail it. One Doc that can't be exported or looked up never does,
+  or it would hold up all the others: it is logged and passed over, and what is
+  indexed of it stays. If Drive refused it for good (`Drive.refused?/1`, such as
+  an export over its 10 MB limit), the daily pass tries it again; if not, the
+  next full pass is brought forward to an hour later.
+
+  A source without a scope, from before `[drive]` in `sources.toml`, is not
+  synced: its chunks stay as they are until the file takes it over.
+
+  ## Re-chunking
 
   `args["rechunk"]` (`Ingest.Rechunk`) first exports every document the source
-  already holds again and stages it with `force: true`, one batch per run
-  (`Ingest.Rechunk.checkpoint/2`), then syncs as usual — so it can replace a
-  waiting plain sync without losing it. A document that fails to export there
-  keeps its old chunks and is logged; a batch in which nothing could be
-  exported is not moved past, and fails the job (or snoozes it) to be retried.
-
-  A rate limit, on the feed or on an export, returns `{:snooze, seconds}` and
-  stops exporting; what was already exported is staged, and not exported again
-  when the job resumes (`args["exported"]`). In the usual sync, any
-  other export failure stages the successes (idempotent via `chunk_key` on the
-  owner's side) but does NOT advance the cursor — advancing past a Doc that
-  failed to export would skip it forever, since it won't reappear in a later
-  Changes page — and returns `{:error, :export_incomplete}` so Oban retries the
-  whole page.
-
-  Lifeline rescues a job after 20 minutes, which would start a second copy, and
-  one export may take minutes. So a run stops exporting after `@run_ms` and
-  snoozes, resuming like after a rate limit, or after twice that as long as
-  nothing came through: a few slow documents mustn't pass for an outage. A sync
-  that stops also notes what failed (`args["failed"]`) and tries the rest of the
-  page before those again, so they can't hold it back.
+  already holds again, one batch per run (`Ingest.Rechunk.checkpoint/2`), then
+  syncs as usual, so it can replace a waiting plain sync without losing it. A
+  document that fails to export there keeps its old chunks and is logged; a
+  batch in which nothing could be exported is not moved past, and fails the job
+  (or snoozes it) to be retried.
   """
   use Oban.Worker,
     queue: :sync,
@@ -62,49 +75,65 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
   alias RetrievalNode.Chunking
   alias RetrievalNode.Ingest
-  alias RetrievalNode.Ingest.{Drive, PendingChunks, Rechunk, SourceOwner}
+  alias RetrievalNode.Ingest.{Drive, DrivePolicy, PendingChunks, Rechunk, SourceOwner}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
-  # Overrun by at most the export under way, so far from Lifeline's rescue.
+  # Overrun by at most the request under way, so far from Lifeline's rescue.
   @run_ms :timer.minutes(5)
-  # Documents a re-chunking job exports per run.
-  @rechunk_batch 50
+  @full_pass_every_s 24 * 60 * 60
+  @full_pass_retry_s 60 * 60
+  # Held documents re-chunked per run, or looked up at a time by a full pass.
+  @held_batch 50
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"source_id" => source_id} = args} = job) do
     source = Repo.get!(Source, source_id)
+    scope = DrivePolicy.scope(source.config)
     deadline = System.monotonic_time(:millisecond) + run_ms()
 
-    if Source.syncable?(source) do
-      if args["rechunk"],
-        do: rechunk_and_sync(source, job, deadline),
-        else: sync(source, job, deadline)
-    else
-      Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
-      {:cancel, :ineligible}
+    cond do
+      not Source.syncable?(source) ->
+        Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
+        {:cancel, :ineligible}
+
+      is_nil(scope) ->
+        Logger.warning(
+          "source=#{source.name} not synced: it has no scope. Declare [drive] in " <>
+            "sources.toml, which takes this source over with its chunks"
+        )
+
+        {:cancel, :no_scope}
+
+      args["rechunk"] ->
+        rechunk_and_sync(source, scope, job, deadline)
+
+      true ->
+        sync(source, scope, job, deadline)
     end
   end
 
   defp run_ms, do: Application.get_env(:retrieval_node, :drive, [])[:run_ms] || @run_ms
 
-  defp rechunk_and_sync(source, job, deadline) do
+  # --- re-chunk ----------------------------------------------------------------
+
+  defp rechunk_and_sync(source, scope, job, deadline) do
     {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""), deadline)
     job = Rechunk.checkpoint(job, from)
 
     cond do
       outcome != :ok -> outcome
       from -> {:snooze, 1}
-      true -> sync(source, job, deadline)
+      true -> sync(source, scope, job, deadline)
     end
   end
 
   # Stages one batch of the documents from `from` on. Returns the outcome and
   # the first document a later run still has to export, nil when none is left.
   defp restage(source, from, deadline) do
-    docs = Ingest.drive_docs(source.id, from, @rechunk_batch + 1)
-    {exports, stopped} = export_all(source, Enum.take(docs, @rechunk_batch), deadline)
-    rows = for {:ok, row} <- exports, do: Map.put(row, :force, true)
+    docs = Ingest.drive_docs(source.id, from, @held_batch + 1)
+    {exports, snooze} = export_all(source, Enum.take(docs, @held_batch), deadline)
+    rows = for {:ok, row} <- exports, do: row
 
     {:ok, _ids} = PendingChunks.insert_raw_all(rows)
     SourceOwner.notify(source.id)
@@ -113,23 +142,25 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
     unconfigured = Enum.find_value(failures, &unconfigured_vars/1)
 
+    outage? =
+      rows == [] and Enum.any?(failures, fn {_id, reason} -> not Drive.refused?(reason) end)
+
     cond do
       unconfigured ->
         {not_configured(source, unconfigured), from}
 
       # Nothing came through: an outage, not one bad document. Stay here.
-      failures != [] and rows == [] ->
-        {rate_limit(stopped) || {:error, :export_incomplete}, from}
+      outage? ->
+        {snooze || {:error, :export_incomplete}, from}
 
       true ->
         Enum.each(failures, &log_skipped(source, &1))
-        # The first document not tried: the one it stopped at, or the next batch's.
-        {rate_limit(stopped) || :ok,
-         docs |> Enum.drop(length(exports)) |> Enum.find_value(& &1.doc_id)}
+        # The first document not tried: the rate-limited one, or the next batch's.
+        {snooze || :ok, docs |> Enum.drop(length(exports)) |> Enum.find_value(& &1.doc_id)}
     end
   end
 
-  # A document gone since it was indexed is the Changes feed's to remove.
+  # A document gone since it was indexed is the sync's to remove.
   defp export_failures(exports) do
     for {:error, {_id, reason} = failure} <- exports,
         not match?({:drive_http, 404, _}, reason),
@@ -146,79 +177,372 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     )
   end
 
-  # Exports in order up to the first rate limit, or until time is up:
-  # {results, nil | {:snooze, seconds} | :timeout}. Always tries one, and has
-  # twice the time while nothing came through.
+  # Exports in order up to the first rate limit or the deadline, or twice the
+  # time while nothing came through, so that a few slow documents don't pass for
+  # an outage: {results, nil | snooze}.
   defp export_all(source, docs, deadline) do
-    {results, stopped} =
+    {results, snooze} =
       Enum.reduce_while(docs, {[], nil}, fn doc, {results, nil} ->
-        case out_of_time?(results, deadline) || raw_row(source, doc) do
-          true -> {:halt, {results, :timeout}}
+        case export(source, doc) do
           {:snooze, _} = snooze -> {:halt, {results, snooze}}
-          result -> {:cont, {[result | results], nil}}
+          {:error, reason} -> next({[{:error, {doc.doc_id, reason}} | results], nil}, deadline)
+          result -> next({[result | results], nil}, deadline)
         end
       end)
 
-    {Enum.reverse(results), stopped}
+    {Enum.reverse(results), snooze}
   end
 
-  defp out_of_time?([], _deadline), do: false
-
-  defp out_of_time?(results, deadline) do
+  defp next({results, nil} = acc, deadline) do
     extra = if Enum.any?(results, &match?({:ok, _}, &1)), do: 0, else: run_ms()
-    System.monotonic_time(:millisecond) >= deadline + extra
+    if expired?(deadline + extra), do: {:halt, acc}, else: {:cont, acc}
   end
 
-  defp rate_limit({:snooze, _seconds} = snooze), do: snooze
-  defp rate_limit(_nil_or_timeout), do: nil
+  # --- sync --------------------------------------------------------------------
 
-  defp sync(%Source{id: source_id} = source, job, deadline) do
-    state = get_or_create_sync_state(source_id)
-    cursor = Map.get(state.cursor || %{}, "start_page_token")
+  # `run` is what a run works on; each step returns {outcome, run}, and an
+  # outcome other than :ok ends the run. `:more` means time is up.
+  defp sync(source, scope, job, deadline) do
+    run = %{
+      source: source,
+      scope: scope,
+      job: job,
+      deadline: deadline,
+      state: get_or_create_sync_state(source.id),
+      pass: job.args["pass"],
+      tried: job.args["tried"] || %{},
+      # Folder ids => parents, looked up once per run.
+      parents: %{}
+    }
 
-    case Drive.fetch_changes(cursor) do
-      {:ok, changes} -> ingest(source, job, state, changes, deadline)
-      {:snooze, seconds} -> {:snooze, seconds}
-      {:error, {:not_configured, vars}} -> not_configured(source, vars)
-      {:error, reason} -> {:error, reason}
+    {outcome, run} = run |> seed_cursor() |> then_step(&full_pass/1) |> then_step(&changes/1)
+    finish(outcome, run)
+  end
+
+  defp then_step({:ok, run}, step), do: step.(run)
+  defp then_step(stopped, _step), do: stopped
+
+  defp finish(:ok, _run), do: :ok
+
+  defp finish({:error, {:not_configured, vars}}, run), do: not_configured(run.source, vars)
+
+  defp finish(outcome, run) do
+    save_position(run)
+    if outcome == :more, do: {:snooze, 1}, else: outcome
+  end
+
+  defp save_position(%{job: job} = run) do
+    args = Map.drop(job.args, ["pass", "tried"])
+    args = if run.pass, do: Map.put(args, "pass", run.pass), else: args
+    args = if run.tried != %{}, do: Map.put(args, "tried", run.tried), else: args
+
+    if args != job.args, do: {:ok, _job} = Oban.update_job(job, %{args: args})
+  end
+
+  defp seed_cursor(%{state: %{cursor: %{"start_page_token" => token}}} = run)
+       when is_binary(token),
+       do: {:ok, run}
+
+  defp seed_cursor(run) do
+    case Drive.start_page_token() do
+      {:ok, token} -> {:ok, update_cursor!(run, %{"start_page_token" => token})}
+      stop -> {stop, run}
     end
   end
 
-  defp ingest(source, job, state, changes, deadline) do
-    %{changed: changed, removed: removed, cursor: new_cursor} = changes
-    deletion_rows = Enum.map(removed, &deletion_row(source, &1))
-    exported = Map.get(job.args, "exported", %{})
-    failed = Map.get(job.args, "failed", %{})
-    # By change time too: a Doc edited again since has to be exported again.
-    done? = &(&1.time && &1.time in [exported[&1.doc_id], failed[&1.doc_id]])
-    {passed, changed} = Enum.split_with(changed, done?)
-    failed_before? = Enum.any?(passed, &(failed[&1.doc_id] == &1.time))
-    {results, stopped} = export_all(source, changed, deadline)
-    content_rows = for {:ok, row} <- results, do: row
+  # --- full pass ---------------------------------------------------------------
 
-    failed? = failed_before? or Enum.any?(results, &match?({:error, _}, &1))
-    outcome = page_outcome(stopped, failed?)
-
-    stage_and_maybe_advance(source, state, new_cursor, deletion_rows ++ content_rows, outcome)
-
-    if stopped || failed_before? do
-      {ok, errors} = changed |> Enum.zip(results) |> Enum.split_with(&match?({_, {:ok, _}}, &1))
-      # Once all of the page was tried, the retry tries the failed ones again.
-      failed = if stopped, do: note(failed, errors), else: %{}
-      args = Map.merge(job.args, %{"exported" => note(exported, ok), "failed" => failed})
-      {:ok, _job} = Oban.update_job(job, %{args: args})
+  defp full_pass(%{scope: scope} = run) do
+    cond do
+      not full_pass_due?(run) -> {:ok, %{run | pass: nil}}
+      match?(%{"scope" => ^scope}, run.pass) -> list(run)
+      true -> start_pass(run)
     end
-
-    outcome
   end
 
-  defp page_outcome({:snooze, _seconds} = snooze, _failed?), do: snooze
-  defp page_outcome(:timeout, _failed?), do: {:snooze, 1}
-  defp page_outcome(nil, true), do: {:error, :export_incomplete}
-  defp page_outcome(nil, false), do: :ok
+  # Both are UTC timestamps in one format, so they compare as strings.
+  defp full_pass_due?(%{state: %{cursor: %{"full_pass_due" => due, "scope" => scope}}} = run)
+       when is_binary(due),
+       do: scope != run.scope or due <= from_now(0)
 
-  defp note(noted, results),
-    do: for({doc, _result} <- results, into: noted, do: {doc.doc_id, doc.time})
+  defp full_pass_due?(_run), do: true
+
+  defp from_now(seconds),
+    do: DateTime.utc_now() |> DateTime.add(seconds) |> DateTime.to_iso8601()
+
+  # The scope last passed is forgotten first: once this pass has changed
+  # anything, going back to that scope needs a pass too.
+  defp start_pass(%{scope: scope} = run) do
+    case included_listings(run.source, scope["include"]) do
+      {:ok, included} ->
+        own = for kind <- ["my_drive", "shared_with_me"], scope[kind], do: %{"kind" => kind}
+        Logger.info("source=#{run.source.name} full pass started")
+
+        pass = %{
+          "scope" => scope,
+          "started_at" => from_now(0),
+          "todo" => own ++ included,
+          "page" => nil,
+          "from" => "",
+          "failed" => false
+        }
+
+        run = update_cursor!(run, %{"full_pass_due" => nil, "scope" => nil})
+        list(%{run | pass: pass, tried: %{}})
+
+      stop ->
+        {stop, run}
+    end
+  end
+
+  # An include that can't be read mustn't stop the rest from being synced. The
+  # Docs held from it are looked up like any others.
+  defp included_listings(source, ids) do
+    Enum.reduce_while(ids, {:ok, []}, fn id, {:ok, listings} ->
+      case included_listing(source, id) do
+        {:ok, found} -> {:cont, {:ok, listings ++ found}}
+        stop -> {:halt, stop}
+      end
+    end)
+  end
+
+  defp included_listing(source, id) do
+    case Drive.include_listing(id) do
+      {:ok, listing} -> {:ok, [listing]}
+      {:error, reason} = error -> if unreadable?(source, id, reason), do: {:ok, []}, else: error
+      snooze -> snooze
+    end
+  end
+
+  defp unreadable?(source, id, reason) do
+    unreadable? = reason == :not_a_folder or Drive.refused?(reason)
+
+    if unreadable? do
+      Logger.warning(
+        "source=#{source.name} include #{id} passed over, not a shared drive or " <>
+          "folder this account can see: #{inspect(reason)}"
+      )
+    end
+
+    unreadable?
+  end
+
+  defp list(%{pass: %{"todo" => []}} = run), do: check_held(run)
+
+  defp list(%{pass: %{"todo" => [listing | rest], "page" => page}} = run) do
+    case Drive.list(listing, page) do
+      {:ok, %{files: files, folders: folders, next: next}} ->
+        todo = if next, do: [listing | rest ++ folders], else: rest ++ folders
+
+        run
+        |> ingest(Enum.map(files, &{&1.doc_id, &1}))
+        |> then_step(fn run ->
+          pass = %{run.pass | "todo" => todo, "page" => next}
+          go_on(%{run | pass: pass, tried: %{}}, &list/1)
+        end)
+
+      # A listing's page tokens only last some hours: the retry starts it again.
+      {:error, {:drive_http, 400, _body}} = error when is_binary(page) ->
+        {error, %{put_in(run.pass["page"], nil) | tried: %{}}}
+
+      stop ->
+        {stop, run}
+    end
+  end
+
+  # Everything in scope has been met by now; what the source holds besides is
+  # only dropped if Drive says so, one document at a time.
+  defp check_held(%{pass: %{"from" => nil} = pass} = run) do
+    Logger.info("source=#{run.source.name} full pass done")
+    in_s = if pass["failed"], do: @full_pass_retry_s, else: @full_pass_every_s
+    done = %{"full_pass_due" => from_now(in_s), "scope" => pass["scope"]}
+    {:ok, update_cursor!(%{run | pass: nil}, done)}
+  end
+
+  defp check_held(%{pass: %{"from" => from}} = run) do
+    {held, later} =
+      run.source.id |> Ingest.drive_docs(from, @held_batch + 1) |> Enum.split(@held_batch)
+
+    {outcome, run, files, left} = look_up(run, held, [])
+    from = Enum.find_value(left ++ later, & &1.doc_id)
+
+    run
+    |> ingest(files)
+    |> then_step(fn run ->
+      run = %{put_in(run.pass["from"], from) | tried: %{}}
+      if outcome == :ok, do: go_on(run, &check_held/1), else: {outcome, run}
+    end)
+  end
+
+  # Looks the documents up in order until the run has to stop or time is up.
+  # Returns the outcome, the run, what was found and the documents left.
+  defp look_up(run, [], files), do: {:ok, run, files, []}
+
+  defp look_up(run, [%{doc_id: id} = doc | rest], files) do
+    case Drive.get_file(id) do
+      {:ok, file} -> look_up_next(run, rest, [{id, file} | files])
+      {:error, {:drive_http, 404, _body}} -> look_up_next(run, rest, [{id, nil} | files])
+      stop -> stop |> pass_over(run, id) |> looked_up(doc, rest, files)
+    end
+  end
+
+  defp look_up_next(run, rest, files),
+    do: if(expired?(run.deadline), do: {:ok, run, files, rest}, else: look_up(run, rest, files))
+
+  defp looked_up({:ok, run}, _doc, rest, files), do: look_up_next(run, rest, files)
+  defp looked_up({stop, run}, doc, rest, files), do: {stop, run, files, [doc | rest]}
+
+  # --- changes -----------------------------------------------------------------
+
+  # The next page's token is as good a cursor as the one for future changes, so
+  # every page is moved past as soon as it is dealt with.
+  defp changes(%{state: %{cursor: %{"start_page_token" => token}}} = run) do
+    case Drive.changes(token) do
+      {:ok, %{files: files, next: next, last?: last?}} ->
+        run |> ingest(files) |> then_step(&page_done(&1, next, last?))
+
+      stop ->
+        {stop, run}
+    end
+  end
+
+  defp page_done(run, next, true = _last?) do
+    synced = %{last_synced_at: DateTime.utc_now()}
+    {:ok, update_cursor!(%{run | tried: %{}}, %{"start_page_token" => next}, synced)}
+  end
+
+  defp page_done(run, next, false) do
+    run = update_cursor!(%{run | tried: %{}}, %{"start_page_token" => next})
+    go_on(run, &changes/1)
+  end
+
+  # --- one page of files -------------------------------------------------------
+
+  # Brings the index in line with `files`, a list of {doc_id, file | nil}, one at
+  # a time: each is dealt with, and noted as such, before time is checked.
+  defp ingest(run, files) do
+    held = Ingest.drive_docs_by_id(run.source.id, Enum.map(files, &elem(&1, 0)))
+
+    files
+    |> Enum.reject(fn {id, file} -> run.tried[id] == version(file) end)
+    |> Enum.reduce_while({:ok, run}, fn {id, file}, {:ok, run} ->
+      case ingest_file(run, id, file, held[id]) do
+        {:ok, run} -> on_time(put_in(run.tried[id], version(file)))
+        stop -> {:halt, stop}
+      end
+    end)
+  end
+
+  # Everything that was decided on: a move, a share or the trash leave the
+  # modified time alone.
+  defp version(file), do: :erlang.phash2(file)
+
+  defp on_time(run),
+    do: if(expired?(run.deadline), do: {:halt, {:more, run}}, else: {:cont, {:ok, run}})
+
+  defp ingest_file(run, id, file, held) do
+    case indexable(run, file) do
+      {:ok, true, parents} ->
+        run = %{run | parents: parents}
+        if current?(file, held), do: {:ok, run}, else: export_and_stage(run, file)
+
+      {:ok, false, parents} ->
+        if held, do: stage!(run.source, deletion_row(run.source, id))
+        {:ok, %{run | parents: parents}}
+
+      # Whether it is in scope can't be told: leave it as it is.
+      stop ->
+        pass_over(stop, run, id)
+    end
+  end
+
+  defp indexable(run, nil), do: {:ok, false, run.parents}
+
+  defp indexable(run, file),
+    do: DrivePolicy.indexable(file, run.scope, run.parents, &parents_of/1)
+
+  # A folder that is gone, or hidden from the account, has no parents to show.
+  defp parents_of(folder_id) do
+    case Drive.get_file(folder_id) do
+      {:ok, folder} -> {:ok, folder.parents}
+      {:error, {:drive_http, 404, _body}} -> {:ok, []}
+      stop -> stop
+    end
+  end
+
+  defp current?(file, held),
+    do: held != nil and held.modified_time == file.modified_time and held.name == file.name
+
+  defp export_and_stage(run, file) do
+    case export(run.source, file) do
+      {:ok, row} ->
+        stage!(run.source, row)
+        {:ok, run}
+
+      {:error, {:drive_http, 404, _body}} ->
+        stage!(run.source, deletion_row(run.source, file.doc_id))
+        {:ok, run}
+
+      stop ->
+        pass_over(stop, run, file.doc_id)
+    end
+  end
+
+  # One document's request failed. {:ok, run} to go on without it, unless every
+  # other request would fail the same way. Logs the id only: a title may be
+  # confidential.
+  defp pass_over({:error, reason} = error, run, doc_id) do
+    if Drive.unauthorized?(reason) do
+      {error, run}
+    else
+      Logger.warning("source=#{run.source.name} doc=#{doc_id} passed over: #{inspect(reason)}")
+      {:ok, if(Drive.refused?(reason), do: run, else: retry_soon(run))}
+    end
+  end
+
+  defp pass_over({:snooze, _seconds} = snooze, run, _doc_id), do: {snooze, run}
+
+  # During a full pass, the next one is scheduled when it is done.
+  defp retry_soon(%{pass: nil, state: %{cursor: %{"full_pass_due" => due}}} = run),
+    do: update_cursor!(run, %{"full_pass_due" => min(due, from_now(@full_pass_retry_s))})
+
+  defp retry_soon(run), do: put_in(run.pass["failed"], true)
+
+  # --- rows --------------------------------------------------------------------
+
+  # `doc` is a file from Drive or a held document: both name what a row records.
+  # Forced, because an edit that leaves the text alone (or a rename) still has to
+  # reach the chunks' metadata, or the Doc would look outdated for good. Chunks
+  # whose text is the same keep their embedding.
+  defp export(source, doc) do
+    with {:ok, text} <- Drive.export_doc(doc.doc_id) do
+      if Chunking.binary_content?(text) do
+        # Present but unstageable as text — reconcile away whatever chunks this
+        # doc had under its previous (text) content instead of letting
+        # insert_raw_all/1's own guard silently drop the row.
+        {:ok, deletion_row(source, doc.doc_id)}
+      else
+        {:ok,
+         %{
+           source: "drive",
+           source_id: source.id,
+           source_type: "drive_folder",
+           lang: "markdown",
+           natural_key: "drive:#{doc.doc_id}",
+           content_hash: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower),
+           raw_content: text,
+           metadata: metadata(doc),
+           force: true
+         }}
+      end
+    end
+  end
+
+  defp metadata(doc) do
+    for key <- [:doc_id, :name, :modified_time, :url], value = doc[key], into: %{} do
+      {Atom.to_string(key), value}
+    end
+  end
 
   defp deletion_row(source, doc_id) do
     %{
@@ -231,69 +555,15 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     }
   end
 
-  defp raw_row(source, doc) do
-    case Drive.export_doc(doc.doc_id) do
-      {:ok, text} ->
-        if Chunking.binary_content?(text) do
-          # Present but unstageable as text — reconcile away whatever chunks
-          # this doc had under its previous (text) content instead of
-          # letting insert_raw_all/1's own guard silently drop the row.
-          {:ok, deletion_row(source, doc.doc_id)}
-        else
-          {:ok,
-           %{
-             source: "drive",
-             source_id: source.id,
-             source_type: "drive_folder",
-             lang: "markdown",
-             natural_key: "drive:#{doc.doc_id}",
-             content_hash: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower),
-             raw_content: text,
-             metadata: %{"doc_id" => doc.doc_id, "name" => doc.name}
-           }}
-        end
-
-      {:snooze, seconds} ->
-        {:snooze, seconds}
-
-      {:error, reason} ->
-        {:error, {doc.doc_id, reason}}
-    end
-  end
-
-  # Advancing the cursor past a Doc we didn't export would skip it forever (it
-  # won't reappear in the next Changes page), so unless `outcome` is :ok the
-  # successes are still staged (idempotent via chunk_key on the owner's side)
-  # but the cursor is left put, for Oban to re-run the page. Either way,
-  # whatever WAS staged is committed and notified — a partial page isn't held
-  # back waiting for the whole page to succeed.
-  defp stage_and_maybe_advance(source, state, new_cursor, rows, outcome) do
-    {:ok, :ok} =
-      Repo.transaction(
-        fn ->
-          if rows != [], do: {:ok, _ids} = PendingChunks.insert_raw_all(rows)
-
-          if outcome == :ok, do: advance_watermark!(state, new_cursor)
-
-          :ok
-        end,
-        timeout: PendingChunks.insert_timeout()
-      )
-
+  defp stage!(source, row) do
+    {:ok, _ids} = PendingChunks.insert_raw_all([row])
     SourceOwner.notify(source.id)
   end
 
-  defp advance_watermark!(_state, nil), do: :ok
+  # --- state -------------------------------------------------------------------
 
-  defp advance_watermark!(state, cursor) do
-    state
-    |> SyncState.changeset(%{
-      cursor: Map.put(state.cursor || %{}, "start_page_token", cursor),
-      status: :idle,
-      last_synced_at: DateTime.utc_now()
-    })
-    |> Repo.update!()
-  end
+  defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
+  defp go_on(run, step), do: if(expired?(run.deadline), do: {:more, run}, else: step.(run))
 
   # Retrying can't help until the server restarts with credentials. Cancelling
   # records the reason on the job and leaves `last_synced_at` alone; the next
@@ -304,6 +574,12 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     )
 
     {:cancel, {:not_configured, vars}}
+  end
+
+  # A plain write: this job's `unique` makes it the sole writer of its cursor.
+  defp update_cursor!(%{state: state} = run, changes, attrs \\ %{}) do
+    attrs = Map.merge(attrs, %{cursor: Map.merge(state.cursor || %{}, changes), status: :idle})
+    %{run | state: state |> SyncState.changeset(attrs) |> Repo.update!()}
   end
 
   defp get_or_create_sync_state(source_id) do

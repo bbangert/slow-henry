@@ -35,10 +35,15 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
 
       for {worker, type, identifier, var} <- [
             {JiraSync, :jira_project, "ENG", "JIRA_API_TOKEN"},
-            {DriveSync, :drive_folder, "root", "GOOGLE_REFRESH_TOKEN"}
+            {DriveSync, :drive_folder, "drive:me", "GOOGLE_REFRESH_TOKEN"}
           ] do
         source =
-          Repo.insert!(%Source{source_type: type, name: identifier, identifier: identifier})
+          Repo.insert!(%Source{
+            source_type: type,
+            name: identifier,
+            identifier: identifier,
+            config: %{"my_drive" => true}
+          })
 
         log =
           capture_log(fn ->
@@ -91,7 +96,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
     test "wins over the static token and retries once with a new one after a 401" do
       stub_google("tok-2")
 
-      assert {:ok, %{cursor: "page-1"}} = Drive.fetch_changes(nil)
+      assert {:ok, "page-1"} = Drive.start_page_token()
       assert_received {:drive_request, "tok-1"}
       assert_received {:drive_request, "tok-2"}
       refute_received {:drive_request, _}
@@ -100,7 +105,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
     test "gives up after that one retry" do
       stub_google("never")
 
-      assert {:error, {:drive_http, 401, _}} = Drive.fetch_changes(nil)
+      assert {:error, {:drive_http, 401, _}} = Drive.start_page_token()
       assert_received {:drive_request, "tok-1"}
       assert_received {:drive_request, "tok-2"}
       refute_received {:drive_request, _}
@@ -113,14 +118,14 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
 
       allow_owner()
 
-      assert {:error, {:google_oauth, 400, "invalid_grant"}} = Drive.fetch_changes(nil)
+      assert {:error, {:google_oauth, 400, "invalid_grant"}} = Drive.start_page_token()
     end
 
     test "an incomplete client falls back to the static token, which is not retried" do
       Application.put_env(:retrieval_node, :google, client_id: "cid")
       stub_google("never")
 
-      assert {:error, {:drive_http, 401, _}} = Drive.fetch_changes(nil)
+      assert {:error, {:drive_http, 401, _}} = Drive.start_page_token()
       assert_received {:drive_request, "test-token"}
       refute_received {:drive_request, _}
     end

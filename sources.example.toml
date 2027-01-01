@@ -1,11 +1,11 @@
-# Git repos, Jira projects and Drive folders indexed by Slow Henry.
+# Git repos, Jira projects and Google Docs indexed by Slow Henry.
 # Copy to sources.toml (git-ignored) and apply with `mix rn.sources`
 # (--dry-run to preview). SOURCES_FILE=path points at another file.
 #
 # Removing an entry deactivates the source (its chunks stay searchable);
 # `active = false` does the same while keeping it listed here.
-# Jira and Drive sources are only touched while the file has at least one table
-# of that type (so ones registered by `mix rn.seed` survive a git-only file).
+# Jira and Drive sources are only touched while the file has a table of that
+# type (so Jira ones registered by `mix rn.seed` survive a git-only file).
 # To stop the last one, keep its table with `active = false`.
 # `name` sets the mirror slug + MCP `repo` filter when the source is created;
 # a later rename only changes the display name (the original slug is kept).
@@ -30,8 +30,14 @@ active = false
 # parent = true     # the project's issues
 
 # Google Docs. Needs GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and
-# GOOGLE_REFRESH_TOKEN. The folder id does NOT restrict what is synced: every
-# Doc the account sees change is indexed, so declare only one.
-# [[drive]]
-# folder = "root"
-# name = "handbook"
+# GOOGLE_REFRESH_TOKEN. One table, naming what to index: every Doc in scope is
+# indexed, edits follow within half an hour, and a Doc that leaves the scope (or
+# a scope you narrow here) is dropped from the index.
+# [drive]
+# my_drive = true          # Docs the account owns (default true)
+# shared_with_me = false   # Docs shared directly with it (default false)
+#
+# Shared drives and folders, with everything below them, by id: the last part of
+# https://drive.google.com/drive/folders/<id>. The contents of a folder someone
+# shared with you are only indexed when it is listed here.
+# include = ["0AbCdEfGhIjKlMnOpQ", "1aBcDeFgHiJkLmNoPqRsTuVwXyZ"]

@@ -250,12 +250,41 @@ Syncs never remove an issue. One that is reopened, moved or deleted in Jira
 keeps what was indexed, names included, even after a field is turned off.
 
 The file deactivates Jira (or Drive) sources it does not list only while it has
-at least one `[[jira]]` (or `[[drive]]`) table. Sources registered earlier by
-`mix rn.seed` are otherwise left alone; to stop the last one, keep its table
-with `active = false`.
+a `[[jira]]` (or `[drive]`) table. Sources registered earlier by `mix rn.seed`
+are otherwise left alone; to stop the last one, keep its table with
+`active = false`.
 
-Drive indexes every Google Doc the account sees change after the first sync; the
-`folder` id does not restrict it.
+`[drive]` says which Google Docs are indexed: the account's own (`my_drive`, on
+by default), those shared directly with it (`shared_with_me`) and everything in
+the shared drives and folders listed in `include`. The first sync indexes all of
+them; after that a sync every 30 minutes follows the changes, and once a day
+everything in scope is checked again. That daily pass is what notices a folder
+moved into or out of an included one. Narrowing the scope removes what left it
+from the index. Only Google Docs are read, not Sheets, Slides or PDFs, and Drive
+refuses to export a Doc over 10 MB: it is logged and skipped.
+
+#### Coming from [[drive]] folder tables
+
+Until this release Drive was declared as `[[drive]]` tables with a `folder`,
+which did not restrict anything. That form is now an error that stops the
+container from starting, and the old release doesn't know the new form: stop the
+container, replace those tables with one `[drive]`, then start the new image. On
+a tarball install, apply the file after the upgrade with `bin/retrieval_node eval
+"RetrievalNode.Release.apply_sources()"`. The existing Drive source is converted in place and keeps
+its chunks for now. Its next sync is a full pass: every Doc in scope is exported again
+(once, reusing the embeddings of text that didn't change), and Docs that are
+indexed but out of the declared scope are removed. So declare the scope you
+want before the first start.
+
+If several Drive sources were registered, one is converted: the oldest active one
+whose policy isn't `deny`, else an inactive one, else a denied one, which stays
+denied. The others are deactivated, and the start-up output names those that were
+active. Their chunks are kept and stay searchable. If the file has no `[drive]`, an old Drive source is left as
+it is but no longer syncs, and each sync logs a warning that says so.
+
+To go back to the previous release, remove `[drive]` and declare no `[[drive]]`
+either, which would register a second source. The converted one then syncs as
+before, without a scope, until `[drive]` is back.
 
 #### Getting a Google refresh token
 

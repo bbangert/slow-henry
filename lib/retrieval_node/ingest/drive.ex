@@ -1,9 +1,11 @@
 defmodule RetrievalNode.Ingest.Drive do
   @moduledoc """
-  Thin Google Drive client for incremental ingest via the **Changes API** cursor
-  (`startPageToken`). Each sync fetches changes since the last cursor: changed Docs
-  are exported as `text/markdown`; removed/unshared files are surfaced as deletions
-  so their chunks can be pruned.
+  Thin Google Drive client for `Ingest.Workers.DriveSync`. Each call fetches one
+  page or one object, from My Drive and shared drives alike, so the caller
+  decides how far to go; which files count is `Ingest.DrivePolicy`'s.
+
+  Results are `{:ok, _}`, `{:snooze, seconds}` when rate limited, or
+  `{:error, reason}`.
 
   Auth: an access token refreshed by `Google.OAuth` when its client and refresh
   token are all configured (retried once after a 401), else the static
@@ -14,91 +16,190 @@ defmodule RetrievalNode.Ingest.Drive do
 
   alias RetrievalNode.Google.OAuth
 
-  @type doc :: %{
-          doc_id: String.t(),
-          name: String.t(),
-          text: String.t(),
-          time: String.t() | nil
-        }
-  @type changes :: %{changed: [doc], removed: [String.t()], cursor: String.t() | nil}
-
-  @doc """
-  Fetch changes since `cursor` (an opaque `startPageToken`). With `cursor == nil`
-  (first run) there is no valid token to page from — Drive tokens are opaque, so we
-  can't fabricate one — so we seed it from `changes/getStartPageToken` and return an
-  empty page carrying that cursor; the next run pages real changes from it. Returns
-  `{:ok, %{changed:, removed:, cursor:}}`, `{:snooze, seconds}` when rate limited, or
-  `{:error, reason}`.
-  """
-  @spec fetch_changes(String.t() | nil) ::
-          {:ok, changes} | {:snooze, pos_integer()} | {:error, term()}
-  def fetch_changes(nil) do
-    case get(url: "/drive/v3/changes/startPageToken") do
-      {:ok, %{status: 200, body: %{"startPageToken" => token}}} ->
-        {:ok, %{changed: [], removed: [], cursor: token}}
-
-      {:ok, resp} ->
-        failure(resp)
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  def fetch_changes(cursor) do
-    params = [
-      pageToken: cursor,
-      fields: "newStartPageToken,changes(fileId,time,removed,file(id,name,mimeType))"
-    ]
-
-    case get(url: "/drive/v3/changes", params: params) do
-      {:ok, %{status: 200, body: body}} -> {:ok, parse_changes(body)}
-      {:ok, resp} -> failure(resp)
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  @doc "Split a Changes response into changed docs + removed ids + the next cursor."
-  @spec parse_changes(map()) :: changes
-  def parse_changes(body) do
-    changes = body["changes"] || []
-
-    {removed, present} =
-      Enum.split_with(changes, fn c -> c["removed"] == true or is_nil(c["file"]) end)
-
-    %{
-      changed: present |> Enum.filter(&doc?/1) |> Enum.map(&to_doc/1),
-      removed: Enum.map(removed, & &1["fileId"]),
-      cursor: body["newStartPageToken"]
-    }
-  end
-
+  @doc_mime "application/vnd.google-apps.document"
+  @folder_mime "application/vnd.google-apps.folder"
+  @file_fields "id,name,mimeType,parents,driveId,trashed,modifiedTime,webViewLink," <>
+                 "ownedByMe,sharedWithMeTime"
+  @page_size 100
   # Drive renders an export on the fly: a long Doc takes well over Req's 15 s.
   # `receive_timeout` alone only bounds each wait for data, not the whole.
   @export_timeout :timer.minutes(2)
-
   # An image's alt text: escaped characters, balanced brackets, no blank line.
   @alt ~S/((?:\\.|\[[^\[\]\n]*\]|[^\[\]\\\n]|\n(?![ \t]*\n))*+)/
 
-  @doc """
-  Export a Google Doc as markdown text without its images, or
-  `{:snooze, seconds}` when rate limited.
-  """
-  @spec export_doc(String.t()) :: {:ok, String.t()} | {:snooze, pos_integer()} | {:error, term()}
-  def export_doc(file_id) do
-    case get(
-           # Encode the id as a single path segment — it comes from a Drive API
-           # response, so don't let it inject extra path/query structure.
-           url: "/drive/v3/files/#{URI.encode(file_id, &URI.char_unreserved?/1)}/export",
-           params: [mimeType: "text/markdown"],
-           receive_timeout: @export_timeout,
-           request_timeout: @export_timeout
-         ) do
-      {:ok, %{status: 200, body: body}} -> {:ok, body |> to_string() |> strip_images()}
-      {:ok, resp} -> failure(resp)
-      {:error, reason} -> {:error, reason}
+  @type file :: %{
+          doc_id: String.t(),
+          name: String.t() | nil,
+          mime_type: String.t() | nil,
+          modified_time: String.t() | nil,
+          url: String.t() | nil,
+          parents: [String.t()],
+          drive_id: String.t() | nil,
+          trashed: boolean(),
+          owned_by_me: boolean(),
+          shared_with_me: boolean()
+        }
+  @typedoc "Something to list, JSON-shaped because a job carries it in its args."
+  @type listing :: %{String.t() => String.t() | nil}
+  @type failure :: {:snooze, pos_integer()} | {:error, term()}
+
+  @doc "The token marking \"now\" in the changes feed."
+  @spec start_page_token() :: {:ok, String.t()} | failure()
+  def start_page_token do
+    with {:ok, body} <- get_body("/changes/startPageToken", supportsAllDrives: true) do
+      {:ok, body["startPageToken"]}
     end
   end
+
+  @doc """
+  One page of the changes since `token`: what each touched file is now (`nil`
+  once it is gone for this account), the token to read on from, and whether that
+  was the last page. A page token stays valid, so each one can be kept as the
+  cursor.
+  """
+  @spec changes(String.t()) ::
+          {:ok, %{files: [{String.t(), file() | nil}], next: String.t(), last?: boolean()}}
+          | failure()
+  def changes(token) do
+    params = [
+      pageToken: token,
+      pageSize: @page_size,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+      # Show a file that left the feed, but that the account can still read.
+      includeCorpusRemovals: true,
+      fields:
+        "nextPageToken,newStartPageToken,changes(fileId,changeType,removed,file(#{@file_fields}))"
+    ]
+
+    with {:ok, body} <- get_body("/changes", params) do
+      files = touched(body["changes"] || [])
+
+      case body do
+        %{"nextPageToken" => next} -> {:ok, %{files: files, next: next, last?: false}}
+        %{"newStartPageToken" => next} -> {:ok, %{files: files, next: next, last?: true}}
+        _ -> {:error, :changes_without_cursor}
+      end
+    end
+  end
+
+  # A change to a shared drive itself has no fileId. Of several changes to one
+  # file, the last one counts.
+  defp touched(changes) do
+    for(%{"fileId" => id} = change <- changes, do: {id, current_file(change)})
+    |> Enum.reverse()
+    |> Enum.uniq_by(&elem(&1, 0))
+    |> Enum.reverse()
+  end
+
+  # Even a `removed` file comes along while the account can still read it.
+  defp current_file(change), do: change["file"] && to_file(change["file"])
+
+  @doc """
+  One page of a listing: its Docs, its direct sub-folders (as listings) and the
+  next page's token. Something that no longer exists lists nothing.
+  """
+  @spec list(listing(), String.t() | nil) ::
+          {:ok, %{files: [file()], folders: [listing()], next: String.t() | nil}} | failure()
+  def list(listing, page_token) do
+    params =
+      [
+        q: query(listing),
+        pageSize: @page_size,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+        fields: "nextPageToken,files(#{@file_fields})"
+      ] ++ corpus(listing) ++ if(page_token, do: [pageToken: page_token], else: [])
+
+    case get_body("/files", params) do
+      {:ok, body} ->
+        {folders, files} =
+          (body["files"] || [])
+          |> Enum.map(&to_file/1)
+          |> Enum.split_with(&(&1.mime_type == @folder_mime))
+
+        {:ok, %{files: files, folders: Enum.map(folders, &folder/1), next: body["nextPageToken"]}}
+
+      {:error, {:drive_http, 404, _}} ->
+        {:ok, %{files: [], folders: [], next: nil}}
+
+      other ->
+        other
+    end
+  end
+
+  defp query(%{"kind" => "my_drive"}), do: "'me' in owners and #{docs()}"
+  defp query(%{"kind" => "shared_with_me"}), do: "sharedWithMe = true and #{docs()}"
+  defp query(%{"kind" => "drive"}), do: docs()
+
+  defp query(%{"kind" => "folder", "id" => id}) do
+    "'#{escape(id)}' in parents and trashed = false and " <>
+      "(mimeType = '#{@doc_mime}' or mimeType = '#{@folder_mime}')"
+  end
+
+  defp docs, do: "mimeType = '#{@doc_mime}' and trashed = false"
+
+  # Google advises against `allDrives`, which can also answer incompletely.
+  defp corpus(%{"drive_id" => id}) when is_binary(id), do: [corpora: "drive", driveId: id]
+  defp corpus(_listing), do: [corpora: "user"]
+
+  defp folder(file), do: %{"kind" => "folder", "id" => file.doc_id, "drive_id" => file.drive_id}
+
+  @doc "The listing for an `include` id: a shared drive's or a folder's."
+  @spec include_listing(String.t()) :: {:ok, listing()} | {:error, :not_a_folder} | failure()
+  def include_listing(id) do
+    case get_body("/drives/#{segment(id)}", fields: "id") do
+      {:ok, _drive} ->
+        {:ok, %{"kind" => "drive", "drive_id" => id}}
+
+      {:error, {:drive_http, 404, _}} ->
+        with {:ok, file} <- get_file(id), do: folder_listing(file)
+
+      other ->
+        other
+    end
+  end
+
+  defp folder_listing(%{mime_type: @folder_mime} = file), do: {:ok, folder(file)}
+  defp folder_listing(_file), do: {:error, :not_a_folder}
+
+  @spec get_file(String.t()) :: {:ok, file()} | failure()
+  def get_file(id) do
+    params = [supportsAllDrives: true, fields: @file_fields]
+    with {:ok, body} <- get_body("/files/#{segment(id)}", params), do: {:ok, to_file(body)}
+  end
+
+  @doc "A Google Doc as markdown, without its images."
+  @spec export_doc(String.t()) :: {:ok, String.t()} | failure()
+  def export_doc(id) do
+    with {:ok, body} <-
+           get_body("/files/#{segment(id)}/export", [mimeType: "text/markdown"],
+             receive_timeout: @export_timeout,
+             request_timeout: @export_timeout
+           ) do
+      {:ok, body |> to_string() |> strip_images()}
+    end
+  end
+
+  @doc """
+  Whether a request failed for good because of the object it asked for (gone,
+  forbidden, too large to export). Asking again won't help, and other objects
+  may still work.
+  """
+  @spec refused?(term()) :: boolean()
+  def refused?({:drive_http, status, _body}), do: status in 400..499 and status not in [401, 408]
+  def refused?(_reason), do: false
+
+  @doc """
+  Whether a request failed because of the credentials, or of what they or the
+  Cloud project may do: every other request would fail too.
+  """
+  @spec unauthorized?(term()) :: boolean()
+  def unauthorized?({:not_configured, _vars}), do: true
+  def unauthorized?({:google_oauth, _status, _code}), do: true
+  def unauthorized?({:drive_http, 401, _body}), do: true
+  def unauthorized?({:drive_forbidden, _reason}), do: true
+  def unauthorized?(_reason), do: false
 
   @doc """
   Replaces the images Google inlines in a markdown export as base64 `data:` URIs
@@ -118,25 +219,55 @@ defmodule RetrievalNode.Ingest.Drive do
     end)
   end
 
-  defp doc?(change),
-    do: get_in(change, ["file", "mimeType"]) == "application/vnd.google-apps.document"
-
-  defp to_doc(change) do
-    file = change["file"]
-    %{doc_id: file["id"], name: file["name"], text: "", time: change["time"]}
+  defp to_file(file) do
+    %{
+      doc_id: file["id"],
+      name: file["name"],
+      mime_type: file["mimeType"],
+      modified_time: file["modifiedTime"],
+      url: file["webViewLink"],
+      parents: file["parents"] || [],
+      drive_id: file["driveId"],
+      trashed: file["trashed"] == true,
+      owned_by_me: file["ownedByMe"] == true,
+      shared_with_me: is_binary(file["sharedWithMeTime"])
+    }
   end
 
-  # Drive reports a rate limit as a 429, or as a 403 naming it as the reason.
+  @doc "Whether a file is a Google Doc that isn't in the trash."
+  @spec live_doc?(file()) :: boolean()
+  def live_doc?(file), do: file.mime_type == @doc_mime and not file.trashed
+
+  # Ids come from API responses and sources.toml: keep each one a single path
+  # segment, or a single string literal in a query.
+  defp segment(id), do: URI.encode(id, &URI.char_unreserved?/1)
+  defp escape(id), do: id |> String.replace("\\", "\\\\") |> String.replace("'", "\\'")
+
+  defp get_body(path, params, options \\ []) do
+    case get([url: "/drive/v3" <> path, params: params] ++ options) do
+      {:ok, %{status: 200, body: body}} -> {:ok, body}
+      {:ok, resp} -> failure(resp)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # Drive reports a rate limit as a 429, or as a 403 naming it as the reason. A
+  # 403 can also be about the account or the project instead of the object.
+  @limit_reasons ~w(rateLimitExceeded userRateLimitExceeded dailyLimitExceeded)
+  @account_reasons ~w(insufficientPermissions accessNotConfigured domainPolicy)
+
   defp failure(%{status: status, body: body} = resp) do
-    if status == 429 or (status == 403 and rate_limit_reason?(body)),
-      do: {:snooze, retry_after(resp)},
-      else: {:error, {:drive_http, status, truncate(body)}}
+    reason = if status == 403, do: forbidden_reason(body)
+
+    cond do
+      status == 429 or reason in @limit_reasons -> {:snooze, retry_after(resp)}
+      reason in @account_reasons -> {:error, {:drive_forbidden, reason}}
+      true -> {:error, {:drive_http, status, truncate(body)}}
+    end
   end
 
-  defp rate_limit_reason?(%{"error" => %{"errors" => errors}}) when is_list(errors),
-    do: Enum.any?(errors, &(&1["reason"] in ~w(rateLimitExceeded userRateLimitExceeded)))
-
-  defp rate_limit_reason?(_body), do: false
+  defp forbidden_reason(%{"error" => %{"errors" => [%{"reason" => reason} | _]}}), do: reason
+  defp forbidden_reason(_body), do: nil
 
   # Retry-After may be absent, an HTTP-date (RFC-allowed), or garbage — none of
   # which are a delta-seconds integer. Parse defensively and fall back to 60s so a

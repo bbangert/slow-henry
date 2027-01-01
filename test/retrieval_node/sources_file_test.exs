@@ -169,11 +169,10 @@ defmodule RetrievalNode.SourcesFileTest do
     end
   end
 
-  # One row per source type, so each rule below is checked against all three.
+  # One row per array section, so each rule below is checked against both.
   @types [
     %{section: "git", type: :git_repo, worker: RepoSync, key: "url", a: @url_a, b: @url_b},
-    %{section: "jira", type: :jira_project, worker: JiraSync, key: "project", a: "ENG", b: "OPS"},
-    %{section: "drive", type: :drive_folder, worker: DriveSync, key: "folder", a: "f-1", b: "f_2"}
+    %{section: "jira", type: :jira_project, worker: JiraSync, key: "project", a: "ENG", b: "OPS"}
   ]
 
   defp table(%{section: "git", a: a}, id, extra),
@@ -262,34 +261,174 @@ defmodule RetrievalNode.SourcesFileTest do
     end
 
     test "git always; jira and drive only when the file has a table of that type" do
-      for t <- @types do
+      files = [
+        {:git_repo, %{"git" => [git("other", @url_b)]}},
+        {:jira_project, %{"jira" => [%{"project" => "OPS"}]}},
+        {:drive_folder, %{"drive" => %{}}}
+      ]
+
+      for {type, file} <- files do
         Repo.delete_all(Source)
         seed_all!()
+        # Two: [drive] converts one and retires the other.
+        for id <- ["f-1", "f-2"], do: drive_source!(id)
 
-        assert {:ok, _} = SourcesFile.apply(entries!(t, [table(t, t.b, %{})]))
+        {:ok, entries} = SourcesFile.parse(file)
+        assert {:ok, _} = SourcesFile.apply(entries)
 
-        for other <- @types do
-          managed? = other.type in [:git_repo, t.type]
-          assert find(other, other.a).active == not managed?
+        for s <- Repo.all(Source), s.identifier not in [@url_b, "OPS", "drive:me"] do
+          assert s.active == s.source_type not in [:git_repo, type]
         end
       end
     end
 
     test "an empty file only retires git sources" do
       seed_all!()
+      drive_source!("f-1")
       assert {:ok, [{:deactivate, %{source_type: :git_repo}}]} = SourcesFile.apply([])
     end
   end
 
-  describe "jira and drive entries" do
-    test "default to the names rn.seed uses, so seeded sources are adopted" do
-      assert {:ok, [%{name: "Jira: ENG"}, %{name: "Drive: root"}]} =
-               SourcesFile.parse(%{
-                 "jira" => [%{"project" => "ENG"}],
-                 "drive" => [%{"folder" => "root"}]
-               })
+  defp drive_source!(id, attrs \\ %{}) do
+    Repo.insert!(
+      struct(
+        %Source{source_type: :drive_folder, name: "Drive: #{id}", identifier: id, config: %{}},
+        attrs
+      )
+    )
+  end
+
+  defp apply_drive!(table) do
+    {:ok, entries} = SourcesFile.parse(%{"drive" => table})
+    {:ok, changes} = SourcesFile.apply(entries)
+    Enum.map(changes, &SourcesFile.describe_change/1)
+  end
+
+  defp drive_sources, do: Repo.all(from s in Source, where: s.source_type == :drive_folder)
+
+  describe "[drive]" do
+    test "registers the one source with its scope and defaults, and syncs it" do
+      assert ["+ Google Drive (drive:me), first sync"] = apply_drive!(%{})
+
+      assert [%{id: id, active: true, config: config}] = drive_sources()
+      assert config == %{"my_drive" => true, "shared_with_me" => false, "include" => []}
+      assert_enqueued(worker: DriveSync, args: %{"source_id" => id})
+
+      Repo.delete_all(Oban.Job)
+      assert ["= Google Drive"] = apply_drive!(%{})
+      refute_enqueued(worker: DriveSync)
     end
 
+    test "a new scope updates the config and queues a sync, unless inactive" do
+      apply_drive!(%{})
+      Repo.delete_all(Oban.Job)
+
+      assert ["~ Google Drive: new scope, sync"] = apply_drive!(%{"include" => ["b", "0A_-"]})
+      assert [%{id: id, config: %{"include" => ["0A_-", "b"]}}] = drive_sources()
+      assert ["= Google Drive"] = apply_drive!(%{"include" => ["0A_-", "b"]})
+      assert_enqueued(worker: DriveSync, args: %{"source_id" => id})
+
+      Repo.delete_all(Oban.Job)
+      off = %{"active" => false, "shared_with_me" => true}
+      assert ["~ Google Drive: active true -> false, new scope"] = apply_drive!(off)
+      assert [%{active: false, config: %{"shared_with_me" => true}}] = drive_sources()
+      refute_enqueued(worker: DriveSync)
+
+      assert ["~ Google Drive: active false -> true, sync"] =
+               apply_drive!(%{"shared_with_me" => true})
+
+      assert_enqueued(worker: DriveSync, args: %{"source_id" => id})
+    end
+
+    test "converts a per-folder source, keeping the row its chunks hang on" do
+      %{id: id} = drive_source!("root")
+
+      assert [line] = apply_drive!(%{})
+
+      assert line ==
+               "~ Google Drive: converted from root, keeping the chunks of Docs in scope, " <>
+                 "name Drive: root -> Google Drive, new scope, sync"
+
+      assert [%{id: ^id, identifier: "drive:me", config: %{"my_drive" => true}}] = drive_sources()
+      assert_enqueued(worker: DriveSync, args: %{"source_id" => id})
+      assert ["= Google Drive"] = apply_drive!(%{})
+    end
+
+    test "of several, converts the oldest that syncs and says what happens to the others" do
+      at = &DateTime.add(~U[2026-01-01 00:00:00.000000Z], &1, :day)
+      drive_source!("denied", %{policy: :deny, inserted_at: at.(0), active: false})
+      drive_source!("off", %{active: false, inserted_at: at.(0)})
+      drive_source!("newer", %{inserted_at: at.(2)})
+      %{id: id} = drive_source!("older", %{inserted_at: at.(1)})
+
+      assert ["~ Google Drive: converted from older" <> _, retired] = apply_drive!(%{})
+      assert retired =~ "- Drive: newer (newer): replaced by [drive], deactivated"
+      assert retired =~ "chunks are kept"
+
+      assert %{identifier: "drive:me", active: true} = Repo.get!(Source, id)
+      assert [_, _, _] = for(%{active: false} = s <- drive_sources(), do: s)
+    end
+
+    test "prefers an inactive source to a denied one" do
+      drive_source!("denied", %{policy: :deny, inserted_at: ~U[2026-01-01 00:00:00.000000Z]})
+      drive_source!("off", %{active: false})
+      assert ["~ Google Drive: converted from off" <> _, _] = apply_drive!(%{})
+    end
+
+    test "a converted source that is denied stays denied, and isn't synced" do
+      drive_source!("root", %{policy: :deny})
+      assert [line] = apply_drive!(%{})
+      assert line =~ "not synced (policy deny)"
+      assert [%{identifier: "drive:me", policy: :deny}] = drive_sources()
+      refute_enqueued(worker: DriveSync)
+    end
+
+    test "an old source isn't converted once drive:me exists" do
+      apply_drive!(%{})
+      drive_source!("root")
+      assert ["= Google Drive", "- Drive: root" <> _] = apply_drive!(%{})
+    end
+
+    test "rejects what it can't make sense of" do
+      for {table, message} <- [
+            {%{"folder" => "x"}, "unknown key(s) folder"},
+            {%{"active" => "no"}, "`active` must be true or false"},
+            {%{"my_drive" => "yes"}, "`my_drive` and `shared_with_me` must be true or false"},
+            {%{"shared_with_me" => 1}, "`my_drive` and `shared_with_me` must be true or false"},
+            {%{"include" => "0A"}, "`include` must be a list"},
+            {%{"include" => ["https://drive.google.com/x"]}, "invalid id"},
+            {%{"include" => ["root"]}, "invalid id"},
+            {%{"include" => [1]}, "invalid id"},
+            {%{"include" => ["a", "a"]}, "duplicate id"},
+            {%{"my_drive" => false}, "nothing to index"}
+          ] do
+        assert {:error, "[drive]: " <> error} = SourcesFile.parse(%{"drive" => table})
+        assert error =~ message
+      end
+    end
+
+    test "the old [[drive]] tables are refused with the way out" do
+      for old <- [[%{"folder" => "root"}], "root"] do
+        assert {:error, message} = SourcesFile.parse(%{"drive" => old})
+        assert message =~ "must be one table ([drive]"
+      end
+    end
+
+    test "the commented example is a valid table" do
+      toml =
+        "sources.example.toml"
+        |> File.read!()
+        |> String.split("# [drive]")
+        |> List.last()
+        |> String.replace(~r/^# (?=\w+ = )/m, "")
+
+      assert {:ok, %{"drive" => table}} = Toml.decode("[drive]" <> toml)
+      assert map_size(table) == 3
+      assert {:ok, [_]} = SourcesFile.parse(%{"drive" => table})
+    end
+  end
+
+  describe "jira entries" do
     test "a jira project's optional fields are written to its config, other keys kept" do
       t = Enum.at(@types, 1)
       jira = fn extra -> entries!(t, [table(t, t.a, extra)]) end
@@ -335,51 +474,16 @@ defmodule RetrievalNode.SourcesFileTest do
                SourcesFile.parse(%{"git" => [git("adr", @url_a, %{"assignee" => true})]})
     end
 
-    test "a drive rename updates the name only, pinning no mirror slug" do
-      t = Enum.at(@types, 2)
-      assert {:ok, _} = SourcesFile.apply(entries!(t, [table(t, t.a, %{})]))
-
-      assert {:ok, [change]} =
-               SourcesFile.apply(entries!(t, [table(t, t.a, %{"name" => "handbook"})]))
-
-      assert SourcesFile.describe_change(change) == "~ handbook: name Drive: f-1 -> handbook"
-      assert %{name: "handbook", config: config} = find(t, t.a)
-      assert config == %{}
+    test "default to the name rn.seed uses, so a seeded source is adopted" do
+      assert {:ok, [%{name: "Jira: ENG"}]} =
+               SourcesFile.parse(%{"jira" => [%{"project" => "ENG"}]})
     end
 
-    test "a git slug does not collide with a drive name" do
-      assert {:ok, _} =
-               SourcesFile.apply([
-                 %{source_type: :drive_folder, identifier: "f", name: "adr", active: true}
-               ])
-
-      assert {:ok, entries} =
-               SourcesFile.parse(%{
-                 "git" => [git("adr", @url_a)],
-                 "drive" => [%{"folder" => "f", "name" => "adr"}]
-               })
-
-      assert {:ok, _} = SourcesFile.plan(entries)
-    end
-
-    test "rejects malformed identifiers and names" do
+    test "rejects malformed project keys" do
       for project <- ["eng", "E N", ~s|E" OR project = "X|, ""] do
         assert {:error, "[[jira]] #1: invalid project key " <> _} =
                  SourcesFile.parse(%{"jira" => [%{"project" => project}]})
       end
-
-      for folder <- ["a/b", "", "../x"] do
-        assert {:error, "[[drive]] #1: invalid folder id " <> _} =
-                 SourcesFile.parse(%{"drive" => [%{"folder" => folder}]})
-      end
-
-      assert {:error, "[[drive]] #1: `name` must be a non-empty string"} =
-               SourcesFile.parse(%{"drive" => [%{"folder" => "f", "name" => " "}]})
-
-      assert {:error, "duplicate name \"x\""} =
-               SourcesFile.parse(%{
-                 "drive" => [%{"folder" => "a", "name" => "x"}, %{"folder" => "b", "name" => "x"}]
-               })
     end
   end
 

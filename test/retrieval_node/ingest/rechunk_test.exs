@@ -7,7 +7,7 @@ defmodule RetrievalNode.Ingest.RechunkTest do
   import ExUnit.CaptureIO
   import ExUnit.CaptureLog
 
-  alias RetrievalNode.Ingest.{Rechunk, SourceOwner}
+  alias RetrievalNode.Ingest.{DrivePolicy, Rechunk, SourceOwner}
   alias RetrievalNode.Ingest.Workers.{DriveSync, JiraSync, RepoSync}
   alias RetrievalNode.Release
   alias RetrievalNode.Repo
@@ -111,9 +111,13 @@ defmodule RetrievalNode.Ingest.RechunkTest do
   end
 
   describe "DriveSync with rechunk" do
+    # No full pass is due, so the sync after the re-chunk only reads the feed.
     setup do
-      drive = source(:drive_folder, "drive")
-      Repo.insert!(%SyncState{source_id: drive.id, cursor: %{"start_page_token" => "tok-0"}})
+      scope = DrivePolicy.scope(%{"my_drive" => true})
+      drive = source(:drive_folder, "drive", %{config: scope})
+      due = DateTime.utc_now() |> DateTime.add(1, :hour) |> DateTime.to_iso8601()
+      cursor = %{"start_page_token" => "tok-0", "full_pass_due" => due, "scope" => scope}
+      Repo.insert!(%SyncState{source_id: drive.id, cursor: cursor})
       chunk(drive, %{"doc_id" => "d1", "name" => "One"})
       chunk(drive, %{"doc_id" => "d1", "name" => "One"})
       chunk(drive, %{"doc_id" => "gone", "name" => "Gone"})
@@ -121,11 +125,11 @@ defmodule RetrievalNode.Ingest.RechunkTest do
     end
 
     # `exports` maps a document id to {status, body}; exporting any other raises.
-    defp drive_stub(exports, changes \\ []) do
+    defp drive_stub(exports) do
       stub(:drive_req_options, fn conn ->
         case Regex.run(~r{/files/([^/]+)/export\z}, conn.request_path) do
           [_, id] -> respond(conn, Map.fetch!(exports, id))
-          nil -> Req.Test.json(conn, %{"newStartPageToken" => "tok-1", "changes" => changes})
+          nil -> Req.Test.json(conn, %{"newStartPageToken" => "tok-1", "changes" => []})
         end
       end)
     end
@@ -243,8 +247,13 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       drive_stub(%{"d1" => forbidden, "gone" => {200, "# Back"}})
 
       capture_log(fn -> assert {:ok, _args} = run_job(DriveSync, ctx.args) end)
-
       assert keys(ctx.drive) == ["drive:gone"]
+
+      # Refusals alone aren't an outage either.
+      Repo.delete_all(PendingChunk)
+      drive_stub(%{"d1" => forbidden, "gone" => forbidden})
+      capture_log(fn -> assert {:ok, _args} = run_job(DriveSync, ctx.args) end)
+      assert keys(ctx.drive) == []
     end
 
     test "a feed rate-limited after the re-chunk leaves a plain sync to run", ctx do
@@ -258,102 +267,16 @@ defmodule RetrievalNode.Ingest.RechunkTest do
       assert args == %{"source_id" => ctx.drive.id}
     end
 
-    test "a plain sync gets through a page over several rate limits", %{drive: drive} do
-      changes = fn x_time ->
-        for {id, time} <- [{"x", x_time}, {"y", "t1"}, {"z", "t1"}] do
-          file = %{"id" => id, "name" => id, "mimeType" => "application/vnd.google-apps.document"}
-          %{"fileId" => id, "time" => time, "file" => file}
-        end
-      end
-
-      limited = {429, "slow down"}
-      args = %{"source_id" => drive.id}
-
-      # Each run stubs only what it may export: anything else raises.
-      drive_stub(%{"x" => {200, "# X"}, "y" => limited}, changes.("t1"))
-      assert {{:snooze, 60}, args} = run_job(DriveSync, args)
-      drive_stub(%{"y" => {200, "# Y"}, "z" => limited}, changes.("t1"))
-      assert {{:snooze, 60}, args} = run_job(DriveSync, args)
-
-      assert args["exported"] == %{"x" => "t1", "y" => "t1"}
-      assert keys(drive) == ["drive:x", "drive:y"]
-      assert cursor(drive) == "tok-0"
-
-      # "x" was edited in the meantime, so it is exported again.
-      drive_stub(%{"x" => {200, "# X2"}, "z" => {200, "# Z"}}, changes.("t2"))
-      assert {:ok, _args} = run_job(DriveSync, args)
-      assert keys(drive) == ["drive:x", "drive:x", "drive:y", "drive:z"]
-      assert cursor(drive) == "tok-1"
-    end
-
-    # With no time at all, each run still exports one document.
-    defp no_time! do
+    test "stops when time is up, and goes on from there", %{drive: drive} = ctx do
       prev = Application.fetch_env!(:retrieval_node, :drive)
       on_exit(fn -> Application.put_env(:retrieval_node, :drive, prev) end)
       Application.put_env(:retrieval_node, :drive, [run_ms: 0] ++ prev)
-    end
-
-    test "a re-chunk out of time goes on where it stopped", %{drive: drive} = ctx do
-      no_time!()
       # Exporting "gone" would raise.
       drive_stub(%{"d1" => {200, "# One"}})
+
       assert {{:snooze, 1}, args} = run_job(DriveSync, ctx.args)
       assert args == Map.put(ctx.args, "rechunk_from", "gone")
       assert keys(drive) == ["drive:d1"]
-
-      # Out of time isn't a rate limit: with nothing exported, the job fails.
-      drive_stub(%{"gone" => {500, "boom"}})
-      assert {{:error, :export_incomplete}, ^args} = run_job(DriveSync, args)
-    end
-
-    test "a sync out of time goes on where it stopped", %{drive: drive} do
-      no_time!()
-
-      changes =
-        for id <- ["x", "y"] do
-          file = %{"id" => id, "name" => id, "mimeType" => "application/vnd.google-apps.document"}
-          %{"fileId" => id, "time" => "t1", "file" => file}
-        end
-
-      drive_stub(%{"x" => {200, "# X"}}, changes)
-      assert {{:snooze, 1}, args} = run_job(DriveSync, %{"source_id" => drive.id})
-      assert args["exported"] == %{"x" => "t1"}
-      assert cursor(drive) == "tok-0"
-
-      drive_stub(%{"y" => {500, "boom"}}, changes)
-      assert {{:error, :export_incomplete}, args} = run_job(DriveSync, args)
-
-      drive_stub(%{"y" => {200, "# Y"}}, changes)
-      assert {:ok, _args} = run_job(DriveSync, args)
-      assert keys(drive) == ["drive:x", "drive:y"]
-      assert cursor(drive) == "tok-1"
-    end
-
-    test "a sync out of time tries the rest before what failed", %{drive: drive} do
-      no_time!()
-
-      changes =
-        for id <- ["bad", "x"] do
-          file = %{"id" => id, "name" => id, "mimeType" => "application/vnd.google-apps.document"}
-          %{"fileId" => id, "time" => "t1", "file" => file}
-        end
-
-      # Exporting "x" would raise, then "bad".
-      drive_stub(%{"bad" => {500, "boom"}}, changes)
-      assert {{:snooze, 1}, args} = run_job(DriveSync, %{"source_id" => drive.id})
-      assert args["failed"] == %{"bad" => "t1"}
-
-      # Only with all of the page tried does the job fail, and start over.
-      drive_stub(%{"x" => {200, "# X"}}, changes)
-      assert {{:error, :export_incomplete}, args} = run_job(DriveSync, args)
-      assert %{"failed" => failed, "exported" => %{"x" => "t1"}} = args
-      assert failed == %{}
-      assert keys(drive) == ["drive:x"]
-      assert cursor(drive) == "tok-0"
-
-      drive_stub(%{"bad" => {200, "# Bad"}}, changes)
-      assert {:ok, _args} = run_job(DriveSync, args)
-      assert cursor(drive) == "tok-1"
     end
 
     test "a slow failure isn't an outage while there is time for another document", ctx do
@@ -499,7 +422,7 @@ defmodule RetrievalNode.Ingest.RechunkTest do
 
     jira = source(:jira_project, "jira", %{identifier: "P"})
     chunk(jira, %{"issue_key" => "P-1"})
-    drive = source(:drive_folder, "drive")
+    drive = source(:drive_folder, "drive", %{config: %{"my_drive" => true}})
     chunk(drive, %{"doc_id" => "d1"})
 
     for {worker, held} <- [{JiraSync, jira}, {DriveSync, drive}] do
