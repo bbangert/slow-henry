@@ -9,7 +9,7 @@ defmodule RetrievalNode.Ingest.Rechunk do
 
     * git: a full `RepoSync` (`"full" => true`), every file at `HEAD`, each
       with the language the current mapping gives it;
-    * the pull requests and the issues of a git source (`GitHubSync.due/2`): all
+    * the pull requests, issues and releases of a git source (`GitHubSync.due/2`): all
       fetched again, with `"rechunk" => true`;
     * Drive and Jira: `DriveSync`/`JiraSync` with `"rechunk" => true`, every
       document or issue the source holds, fetched again from the origin.
@@ -32,7 +32,15 @@ defmodule RetrievalNode.Ingest.Rechunk do
   import Ecto.Query
 
   alias RetrievalNode.Ingest
-  alias RetrievalNode.Ingest.Workers.{DriveSync, IssueSync, JiraSync, PullRequestSync}
+
+  alias RetrievalNode.Ingest.Workers.{
+    DriveSync,
+    IssueSync,
+    JiraSync,
+    PullRequestSync,
+    ReleaseSync
+  }
+
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.Source
 
@@ -47,9 +55,10 @@ defmodule RetrievalNode.Ingest.Rechunk do
     with {:ok, git} <- Ingest.force_full_resync_git_sources(),
          {:ok, prs} <- Source |> PullRequestSync.due() |> enqueue(PullRequestSync),
          {:ok, issues} <- Source |> IssueSync.due() |> enqueue(IssueSync),
+         {:ok, releases} <- Source |> ReleaseSync.due() |> enqueue(ReleaseSync),
          {:ok, drive} <- Source |> where(source_type: :drive_folder) |> enqueue(DriveSync),
          {:ok, jira} <- Source |> where(source_type: :jira_project) |> enqueue(JiraSync) do
-      all = [git, prs, issues, drive, jira]
+      all = [git, prs, issues, releases, drive, jira]
 
       {:ok,
        %{

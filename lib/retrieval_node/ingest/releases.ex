@@ -1,0 +1,246 @@
+defmodule RetrievalNode.Ingest.Releases do
+  @moduledoc """
+  The published releases of a GitHub repository, rendered as markdown, for
+  `Workers.ReleaseSync`.
+
+  A document is the release's name and tag, who published it and when, its notes, then
+  the pull requests and the other commits it has that the release before it hasn't.
+
+  Those come from the mirror that `RepoSync` keeps, not from GitHub: they are the
+  first-parent history between the two tags. A merge commit (`Merge pull request #12
+  from …`, whose body starts with the title) and a squash merge (`Fix login (#12)`) are
+  a pull request. The release before is the latest one published earlier whose commit
+  this one contains, so that a fix on a maintenance branch is compared with its own
+  branch. Pre-releases don't count as such for a stable release.
+
+  As in `Ingest.GitHub`, only `text` is scrubbed for secrets before it is indexed, so
+  the metadata holds no free text.
+  """
+
+  alias RetrievalNode.GitHub.Client
+  alias RetrievalNode.Ingest.{GitHub, GitMirror, Scrubber}
+
+  # Releases listed per request, and requests: a run lists them all.
+  @listed 50
+  @max_pages 60
+  # Commits looked at, and lines listed, pull requests first.
+  @max_commits 1000
+  @max_lines 300
+  @max_bytes 256 * 1024
+
+  @list """
+  query($owner: String!, $name: String!, $first: Int!, $after: String) {
+    repository(owner: $owner, name: $name) {
+      releases(first: $first, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id databaseId tagName isDraft isPrerelease publishedAt updatedAt
+          tagCommit { oid }
+        }
+      }
+    }
+  }
+  """
+
+  @read """
+  query($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      ... on Release { id name description url author { login __typename } }
+    }
+  }
+  """
+
+  @merge ~r/\AMerge pull request #(\d+) from /
+  @squash ~r/\A(.+?)\s*\(#(\d+)\)\z/
+
+  @typedoc "`commit` is nil if the tag is gone. `id` is a number, `node_id` what GitHub reads by."
+  @type listed :: %{
+          id: pos_integer(),
+          node_id: String.t(),
+          tag: String.t(),
+          prerelease?: boolean(),
+          published_at: String.t(),
+          updated_at: String.t(),
+          commit: String.t() | nil
+        }
+  @typedoc "`lines` are markdown, `more` how many were left out, `previous` is a tag."
+  @type changes :: %{
+          previous: String.t() | nil,
+          pull_requests: [String.t()],
+          commits: [String.t()],
+          more: non_neg_integer()
+        }
+  @type document :: %{id: pos_integer(), text: String.t(), metadata: map()}
+
+  @doc """
+  The published releases of `{owner, name}`, latest first. Of more than
+  #{@listed * @max_pages}, those created last.
+  """
+  @spec list({String.t(), String.t()}) :: {:ok, [listed()]} | Client.failure()
+  def list(repo), do: list(repo, nil, [], @max_pages)
+
+  defp list(_repo, _after, pages, 0), do: {:ok, latest_first(pages)}
+
+  defp list({owner, name} = repo, after_cursor, pages, left) do
+    variables = %{owner: owner, name: name, first: @listed, after: after_cursor}
+
+    case Client.graphql(@list, variables) do
+      {:ok, %{"repository" => %{"releases" => %{"nodes" => nodes, "pageInfo" => info}}}} ->
+        pages = [
+          for(%{"isDraft" => false, "databaseId" => id} = node <- nodes, id, do: listed(node))
+          | pages
+        ]
+
+        if info["hasNextPage"],
+          do: list(repo, info["endCursor"], pages, left - 1),
+          else: {:ok, latest_first(pages)}
+
+      {:ok, _no_repository} ->
+        {:error, {:github_access, "GitHub returned nothing for #{owner}/#{name}"}}
+
+      failure ->
+        failure
+    end
+  end
+
+  defp latest_first(pages),
+    do: pages |> Enum.concat() |> Enum.sort_by(&{&1.published_at, &1.id}, :desc)
+
+  defp listed(node) do
+    %{
+      id: node["databaseId"],
+      node_id: node["id"],
+      tag: node["tagName"],
+      prerelease?: node["isPrerelease"],
+      published_at: node["publishedAt"] || "",
+      updated_at: node["updatedAt"],
+      commit: node["tagCommit"]["oid"]
+    }
+  end
+
+  @doc """
+  What `release` has that the one before it, among those published `earlier` (latest
+  first), hasn't. `:unknown` if the mirror `slug` doesn't have its commit, yet or any more.
+  """
+  @spec changes(String.t(), listed(), [listed()]) :: changes() | :unknown
+  def changes(_slug, %{commit: nil}, _earlier), do: :unknown
+
+  def changes(slug, release, earlier) do
+    with {:ok, contained} <- GitMirror.tagged_commits(slug, release.commit),
+         previous =
+           Enum.find(earlier, fn candidate ->
+             (release.prerelease? or not candidate.prerelease?) and
+               MapSet.member?(contained, candidate.commit)
+           end),
+         {:ok, commits} <-
+           GitMirror.log(slug, previous && previous.commit, release.commit, @max_commits) do
+      {pulls, others} = commits |> Enum.map(&change/1) |> Enum.split_with(&match?({:pull, _}, &1))
+      pulls = pulls |> Keyword.values() |> Enum.uniq()
+      others = Keyword.values(others)
+      shown = Enum.take(pulls, @max_lines)
+
+      %{
+        previous: previous && previous.tag,
+        pull_requests: shown,
+        commits: Enum.take(others, @max_lines - length(shown)),
+        more: max(length(pulls) + length(others) - @max_lines, 0)
+      }
+    else
+      _not_in_the_mirror -> :unknown
+    end
+  end
+
+  defp change(%{subject: subject, body: body}) do
+    merge = Regex.run(@merge, subject)
+    squash = Regex.run(@squash, subject)
+
+    cond do
+      merge -> {:pull, String.trim("- ##{Enum.at(merge, 1)} #{first_line(body)}")}
+      squash -> {:pull, "- ##{Enum.at(squash, 2)} #{Enum.at(squash, 1)}"}
+      true -> {:commit, "- #{subject}"}
+    end
+  end
+
+  defp first_line(body), do: body |> String.split("\n", parts: 2) |> hd() |> String.trim()
+
+  @doc """
+  Changes when the document of `release` would, which has its changes or, `:unknown`, not. It doesn't follow the release before it:
+  one removed later still counts as such.
+  """
+  @spec revision(listed(), changes() | :known | :unknown) :: String.t()
+  def revision(release, changes) do
+    known? = release.commit != nil and changes != :unknown
+    fields = [release.tag, release.prerelease?, release.published_at, release.updated_at]
+    data = Jason.encode!([release.commit, known? | fields])
+    :crypto.hash(:sha256, data) |> Base.encode16(case: :lower) |> binary_part(0, 16)
+  end
+
+  @doc "Reads the notes of `releases`, each with its changes, and renders them, all or none."
+  @spec read({String.t(), String.t()}, [{listed(), changes() | :unknown}]) ::
+          {:ok, [document()]} | Client.failure()
+  def read(repo, releases) do
+    ids = for {release, _changes} <- releases, do: release.node_id
+
+    with {:ok, %{"nodes" => nodes}} <- Client.graphql(@read, %{ids: ids}) do
+      safe = releases |> Enum.map(fn {release, _} -> release.tag end) |> without_secrets()
+
+      # One that is missing was listed a moment ago: the next try lists them again.
+      if Enum.map(nodes, & &1["id"]) == ids,
+        do: {:ok, Enum.zip_with(releases, nodes, &document(repo, &1, &2, safe))},
+        else: {:error, :item_missing}
+    end
+  end
+
+  defp document(repo, {release, changes}, node, safe) do
+    metadata =
+      Map.merge(named(release.tag, node["url"], release.tag in safe), %{
+        "published_at" => release.published_at,
+        "author" => GitHub.login(node["author"]),
+        "revision" => revision(release, changes)
+      })
+
+    metadata = if release.prerelease?, do: Map.put(metadata, "prerelease", true), else: metadata
+    %{id: release.id, text: render(repo, release, changes, node), metadata: metadata}
+  end
+
+  # Anything can be in a tag, and the url has it too.
+  defp named(tag, url, true),
+    do: %{"name" => "Release #{tag}", "release" => tag, "url" => url}
+
+  defp named(_tag, _url, false), do: %{"name" => "Release"}
+
+  # A scan takes a tenth of a second, whether of one tag or of all.
+  defp without_secrets(tags) do
+    if tags |> Enum.join("\n") |> no_secret?(), do: tags, else: Enum.filter(tags, &no_secret?/1)
+  end
+
+  defp no_secret?(text), do: match?({:ok, %{findings: []}}, Scrubber.scrub(text, :github_doc))
+
+  defp render({owner, name}, release, changes, node) do
+    title = GitHub.text(node["name"])
+    previous = changes != :unknown && changes.previous
+
+    header =
+      "# #{if title == "", do: release.tag, else: title}\n\n" <>
+        "#{if release.prerelease?, do: "Pre-release", else: "Release"} #{release.tag} of " <>
+        "#{owner}/#{name} by @#{GitHub.login(node["author"])}, " <>
+        "published #{String.slice(release.published_at, 0, 10)}" <>
+        if(previous, do: "\nThe release before it: #{previous}", else: "")
+
+    intro = Enum.join([header | List.delete([GitHub.text(node["description"])], "")], "\n\n")
+    Enum.join([intro | sections(changes, @max_bytes - byte_size(intro) - 200)], "\n\n") <> "\n"
+  end
+
+  defp sections(:unknown, _left), do: []
+
+  defp sections(changes, left) do
+    {pulls, left} = GitHub.fit(changes.pull_requests, left)
+    {commits, _left} = GitHub.fit(changes.commits, left)
+
+    lists =
+      for {title, [_ | _] = lines} <- [{"Pull requests", pulls}, {"Other commits", commits}],
+          do: "## #{title}\n\n" <> Enum.join(lines, "\n")
+
+    if changes.more > 0, do: lists ++ ["There are at least #{changes.more} more."], else: lists
+  end
+end

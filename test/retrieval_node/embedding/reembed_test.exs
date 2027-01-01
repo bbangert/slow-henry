@@ -10,7 +10,15 @@ defmodule RetrievalNode.Embedding.ReembedTest do
   alias RetrievalNode.Embedding.{LlamaCppSidecarImpl, NxServingImpl, Reembed, StubImpl}
   alias RetrievalNode.Embedding.SwitchableImpl
   alias RetrievalNode.Ingest.{PendingChunks, SourceOwner}
-  alias RetrievalNode.Ingest.Workers.{IssueSync, PullRequestSync, ReembedSync, RepoSync}
+
+  alias RetrievalNode.Ingest.Workers.{
+    IssueSync,
+    PullRequestSync,
+    ReembedSync,
+    ReleaseSync,
+    RepoSync
+  }
+
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
 
@@ -443,7 +451,11 @@ defmodule RetrievalNode.Embedding.ReembedTest do
       assert seconds > 0
     end
 
-    for {option, worker} <- [{"pull_requests", PullRequestSync}, {"issues", IssueSync}] do
+    for {option, worker} <- [
+          {"pull_requests", PullRequestSync},
+          {"issues", IssueSync},
+          {"releases", ReleaseSync}
+        ] do
       test "gets its #{option} re-chunked too, once neither sync is running" do
         source = source(source_type: :git_repo, config: %{unquote(option) => true})
         chunk(source, "text")

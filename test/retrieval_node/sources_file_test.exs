@@ -570,8 +570,8 @@ defmodule RetrievalNode.SourcesFileTest do
       assert queued.() == [source.id]
     end
 
-    test "rejects a pull_requests or issues that isn't a boolean, or outside github.com" do
-      for key <- ~w(pull_requests issues) do
+    test "rejects a pull_requests, issues or releases that isn't a boolean, or outside github.com" do
+      for key <- ~w(pull_requests issues releases) do
         parse = &SourcesFile.parse(%{"git" => [git("adr", &1, %{key => &2})]})
 
         assert {:error, "[[git]] #1: `#{key}` must be true or false"} == parse.(@url_a, "yes")
@@ -599,7 +599,8 @@ defmodule RetrievalNode.SourcesFileTest do
              "`open_pull_requests` needs `pull_requests = true`"},
             {%{"pull_requests" => true, "bot_pull_requests" => true},
              "`bot_pull_requests` needs `open_pull_requests = true`"},
-            {%{"max_age" => "2y"}, "`max_age` needs `pull_requests = true` or `issues = true`"},
+            {%{"max_age" => "2y"},
+             "`max_age` needs `pull_requests = true` or `issues = true` or `releases = true`"},
             {Map.put(on, "max_age", "2 years"),
              ~s(`max_age` must be a number from 1 to 999 and d, w, m or y, like "2y")}
           ],

@@ -394,6 +394,45 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp entry_statuses({<<"C", _::binary>>, _old_path, new_path}), do: [{:added, new_path}]
   defp entry_statuses({_status, _old_path, new_path}), do: [{:modified, new_path}]
 
+  @doc """
+  The first-parent commits that `to` has and `from` hasn't (nil: all that `to` has),
+  latest first, at most `max`. A merged branch is its merge commit, not the commits it
+  brought in.
+  """
+  @spec log(repo, String.t() | nil, String.t(), pos_integer()) ::
+          {:ok, [%{subject: String.t(), body: String.t()}]} | {:error, reason}
+  def log(slug, from, to, max) do
+    args = ["log", "--first-parent", "--max-count=#{max}", "--format=%x1e%s%x1f%b"]
+
+    with {:ok, to} <- safe_ref(to),
+         {:ok, _} <- safe_ref(from || to),
+         {:ok, path} <- mirror_path(slug),
+         range = if(from, do: "#{from}..#{to}", else: to),
+         {:ok, out} <- git(["--git-dir", path] ++ args ++ ["--end-of-options", range]) do
+      # A commit message can be in any encoding.
+      out = String.replace_invalid(out)
+
+      {:ok,
+       for record <- String.split(out, "\x1e", trim: true),
+           [subject, body] <- [String.split(record, "\x1f", parts: 2)] do
+         %{subject: String.trim(subject), body: String.trim(body)}
+       end}
+    end
+  end
+
+  @doc "The commits that have a tag and that `commit` contains, itself included."
+  @spec tagged_commits(repo, String.t()) :: {:ok, MapSet.t(String.t())} | {:error, reason}
+  def tagged_commits(slug, commit) do
+    # An annotated tag is an object of its own, `*` is what it points to.
+    args = ["for-each-ref", "--format=%(objectname) %(*objectname)"]
+
+    with {:ok, commit} <- safe_ref(commit),
+         {:ok, path} <- mirror_path(slug),
+         {:ok, out} <- git(["--git-dir", path] ++ args ++ ["--merged=#{commit}", "refs/tags"]) do
+      {:ok, out |> String.split() |> MapSet.new()}
+    end
+  end
+
   @doc "Return a file's exact bytes at `ref` (default HEAD). The sole full-content path."
   @spec show(repo, String.t(), String.t()) :: {:ok, String.t()} | {:error, reason}
   def show(slug, path, ref \\ "HEAD") do

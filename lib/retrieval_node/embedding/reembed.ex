@@ -12,8 +12,8 @@ defmodule RetrievalNode.Embedding.Reembed do
 
     * a syncable git source gets a full `RepoSync`: every file is re-staged and
       `FileIngest` re-embeds the stale chunks from exactly the input ingest uses.
-      Its pull requests and issues, which are no files, get a re-chunking
-      `PullRequestSync` and `IssueSync`;
+      Its pull requests, issues and releases, which are no files, get a
+      re-chunking `PullRequestSync`, `IssueSync` and `ReleaseSync`;
     * any other source (Jira, Drive, inactive or denied git) has no content to
       re-stage, so it gets one `"reembed"` row in its `pending_chunks` mailbox,
       and its owner re-embeds the stored chunks a batch at a time (`apply/1`).
@@ -36,7 +36,7 @@ defmodule RetrievalNode.Embedding.Reembed do
   alias RetrievalNode.Embedding.Rejected
   alias RetrievalNode.Ingest
   alias RetrievalNode.Ingest.{PendingChunks, SourceOwner}
-  alias RetrievalNode.Ingest.Workers.{IssueSync, PullRequestSync, ReembedSync}
+  alias RetrievalNode.Ingest.Workers.{IssueSync, PullRequestSync, ReembedSync, ReleaseSync}
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
 
@@ -133,7 +133,8 @@ defmodule RetrievalNode.Embedding.Reembed do
     Repo.transaction(fn ->
       with {:ok, %{busy: []}} <- Ingest.force_full_resync_git_source(source),
            {:ok, %{busy: []}} <- rechunk(source, PullRequestSync),
-           {:ok, %{busy: []}} <- rechunk(source, IssueSync) do
+           {:ok, %{busy: []}} <- rechunk(source, IssueSync),
+           {:ok, %{busy: []}} <- rechunk(source, ReleaseSync) do
         :ok
       else
         {:ok, _busy} -> Repo.rollback(:busy)

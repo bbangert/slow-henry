@@ -1,0 +1,366 @@
+defmodule RetrievalNode.Ingest.Workers.ReleaseSyncTest do
+  # async: false — application env (token, Req.Test plug, mirror root), and owner
+  # processes that share the SQL sandbox; real git.
+  use RetrievalNode.DataCase, async: false
+  use Oban.Testing, repo: RetrievalNode.Repo
+
+  alias RetrievalNode.GitHub.Cooldown
+  alias RetrievalNode.Ingest.{FileIngest, GitHubDocs, GitMirror, PendingChunks}
+  alias RetrievalNode.Ingest.{Rechunk, SyncCursor}
+  alias RetrievalNode.Ingest.Workers.{ReleaseSync, SyncScheduler}
+  alias RetrievalNode.Inventory
+  alias RetrievalNode.Repo
+  alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
+
+  @on %{"releases" => true}
+
+  setup do
+    root = Path.join(System.tmp_dir!(), "releases-#{System.unique_integer([:positive])}")
+    options = [plug: {Req.Test, __MODULE__}]
+
+    for {key, value} <- [
+          github: [token: "test-token"],
+          github_req_options: options,
+          git_mirror_root: Path.join(root, "mirrors"),
+          # The regexes find the secret of these tests, in a fraction of the time.
+          gitleaks_cmd: "no-gitleaks"
+        ] do
+      prev = Application.get_env(:retrieval_node, key)
+      Application.put_env(:retrieval_node, key, value)
+      on_exit(fn -> Application.put_env(:retrieval_node, key, prev) end)
+    end
+
+    Cooldown.clear()
+
+    on_exit(fn ->
+      Cooldown.clear()
+      File.rm_rf!(root)
+    end)
+
+    src = Path.join(root, "src")
+    File.mkdir_p!(src)
+    git!(src, ["init", "-q", "-b", "main"])
+    git!(src, ["config", "user.email", "t@t"])
+    git!(src, ["config", "user.name", "t"])
+    %{src: src, source: source!("app", @on)}
+  end
+
+  defp source!(name, config) do
+    Repo.insert!(%Source{
+      source_type: :git_repo,
+      name: name,
+      identifier: "https://github.com/acme/#{name}.git",
+      config: config
+    })
+  end
+
+  defp configure!(source, config),
+    do: source |> Repo.reload!() |> Ecto.Changeset.change(config: config) |> Repo.update!()
+
+  defp git!(dir, args) do
+    {out, 0} = System.cmd("git", ["-C", dir | args], stderr_to_stdout: true)
+    String.trim(out)
+  end
+
+  # Commits, tags the last one if there is a tag, and returns it.
+  defp commit!(src, messages, tag \\ nil) do
+    for message <- messages, do: git!(src, ["commit", "-q", "--allow-empty", "-m", message])
+    if tag, do: git!(src, ["tag", tag])
+    git!(src, ["rev-parse", "HEAD"])
+  end
+
+  # As `RepoSync` does.
+  defp fetch!(src), do: {:ok, _} = GitMirror.ensure_mirror("app", "file://" <> src)
+
+  defp release(id, tag, commit, extra \\ %{}) do
+    Map.merge(
+      %{
+        "id" => "RE_#{id}",
+        "databaseId" => id,
+        "tagName" => tag,
+        "name" => nil,
+        "description" => "Notes #{id}.",
+        "url" => "https://github.com/acme/app/releases/tag/#{tag}",
+        "isDraft" => false,
+        "isPrerelease" => false,
+        "publishedAt" => "2026-01-#{String.pad_leading("#{id}", 2, "0")}T00:00:00Z",
+        "updatedAt" => "2026-02-01T00:00:00Z",
+        "author" => %{"login" => "alice", "__typename" => "User"},
+        "tagCommit" => commit && %{"oid" => commit}
+      },
+      extra
+    )
+  end
+
+  # Lists the releases, the last created first, and reads them, only with the fields
+  # asked for. Reports what is read.
+  defp serve(releases) do
+    parent = self()
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      %{"query" => query, "variables" => variables} = Jason.decode!(body)
+      asked = &Map.filter(&1, fn {key, _} -> query =~ ~r/\b#{key}\b/ end)
+
+      data =
+        case variables do
+          %{"ids" => ids} ->
+            send(parent, {:read, ids})
+            %{"nodes" => for(id <- ids, do: asked.(Enum.find(releases, &(&1["id"] == id))))}
+
+          %{"first" => first} ->
+            assert query =~ "releases(" and query =~ "field: CREATED_AT, direction: DESC"
+            from = String.to_integer(variables["after"] || "0")
+            page = releases |> Enum.sort_by(& &1["databaseId"], :desc) |> Enum.slice(from, first)
+            more? = from + first < length(releases)
+            info = %{"hasNextPage" => more?, "endCursor" => "#{from + first}"}
+            page = %{"nodes" => Enum.map(page, asked), "pageInfo" => info}
+            %{"repository" => %{"releases" => page}}
+        end
+
+      Req.Test.json(conn, %{"data" => data})
+    end)
+  end
+
+  defp sync(source), do: perform_job(ReleaseSync, %{"source_id" => source.id})
+
+  defp staged(source),
+    do: Repo.all(from p in PendingChunk, where: p.source_id == ^source.id, order_by: p.id)
+
+  # What was staged, now applied: each id and what came of it.
+  defp changes(source) do
+    for row <- staged(source) do
+      same? = FileIngest.apply(row, []) == {:skipped, :unchanged}
+      PendingChunks.delete_by_ids([row.id])
+      {Path.basename(row.metadata["path"]), if(same?, do: "same", else: row.status)}
+    end
+  end
+
+  defp texts(source), do: Map.new(staged(source), &{&1.metadata["release"], &1.raw_content})
+
+  defp metadata(source), do: Enum.map(staged(source), & &1.metadata)
+
+  defp chunks(source), do: Repo.all(from c in Chunk, where: c.source_id == ^source.id)
+
+  test "stages each release with what it has since the one before", ctx do
+    one = commit!(ctx.src, ["Start"], "v1.0")
+    two = commit!(ctx.src, ["Add login (#3)", "Tidy"], "v2.0b1")
+    git!(ctx.src, ["checkout", "-q", "-b", "fix"])
+    commit!(ctx.src, ["work in progress"])
+    git!(ctx.src, ["checkout", "-q", "main"])
+
+    merge = [
+      "merge",
+      "-q",
+      "--no-ff",
+      "fix",
+      "-m",
+      "Merge pull request #4 from a/fix",
+      "-m",
+      "Fix"
+    ]
+
+    git!(ctx.src, merge)
+    git!(ctx.src, ["tag", "-a", "v2.0", "-m", "annotated"])
+    three = git!(ctx.src, ["rev-parse", "HEAD"])
+    # A fix of 1.0, published last.
+    git!(ctx.src, ["checkout", "-q", "-b", "old", "v1.0"])
+    four = commit!(ctx.src, ["Backport (#5)"], "v1.1")
+    fetch!(ctx.src)
+
+    serve([
+      release(1, "v1.0", one),
+      release(2, "v2.0b1", two, %{"isPrerelease" => true, "author" => nil}),
+      release(3, "v2.0", three, %{"name" => "Second", "description" => "New\r\n\r\nthings"}),
+      release(4, "v1.1", four),
+      release(5, "v3.0", nil, %{"isDraft" => true})
+    ])
+
+    assert :ok = sync(ctx.source)
+    assert [_, last, _, _] = staged(ctx.source)
+
+    assert last.raw_content == """
+           # Second
+
+           Release v2.0 of acme/app by @alice, published 2026-01-03
+           The release before it: v1.0
+
+           New
+
+           things
+
+           ## Pull requests
+
+           - #4 Fix
+           - #3 Add login
+
+           ## Other commits
+
+           - Tidy
+           """
+
+    assert %{"revision" => <<_::binary-size(16)>>} = last.metadata
+
+    assert Map.delete(last.metadata, "revision") == %{
+             "path" => ".git/releases/3",
+             "name" => "Release v2.0",
+             "release" => "v2.0",
+             "url" => "https://github.com/acme/app/releases/tag/v2.0",
+             "published_at" => "2026-01-03T00:00:00Z",
+             "author" => "alice"
+           }
+
+    texts = texts(ctx.source)
+    assert texts["v1.0"] =~ "published 2026-01-01\n\nNotes 1.\n\n## Other commits\n\n- Start\n"
+    assert texts["v2.0b1"] =~ "# v2.0b1\n\nPre-release v2.0b1 of acme/app by @ghost"
+    assert texts["v2.0b1"] =~ "before it: v1.0"
+    assert texts["v1.1"] =~ "before it: v1.0\n\nNotes 4.\n\n## Pull requests\n\n- #5 Backport\n"
+    refute texts["v1.1"] =~ "Other commits"
+  end
+
+  test "two releases of one commit: the later one has nothing new", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    serve([release(1, "v1", commit), release(2, "stable", commit)])
+    assert :ok = sync(ctx.source)
+    assert texts(ctx.source)["stable"] =~ "before it: v1\n\nNotes 2.\n"
+    refute texts(ctx.source)["stable"] =~ "##"
+  end
+
+  test "reads only what changed, and removes what is gone or too old", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    now = "#{Date.utc_today()}T00:00:00Z"
+    releases = [release(1, "v1", commit), release(2, "v2", commit, %{"publishedAt" => now})]
+    serve(releases)
+    assert :ok = sync(ctx.source)
+    assert changes(ctx.source) == [{"2", "raw"}, {"1", "raw"}]
+    assert_received {:read, ["RE_2", "RE_1"]}
+
+    assert :ok = sync(ctx.source)
+    assert staged(ctx.source) == []
+    refute_received {:read, _}
+
+    edited = release(1, "v1", commit, %{"updatedAt" => now, "description" => "Edited."})
+    serve(List.replace_at(releases, 0, edited))
+    assert :ok = sync(ctx.source)
+    assert changes(ctx.source) == [{"1", "raw"}]
+    assert_received {:read, ["RE_1"]}
+    assert Enum.any?(chunks(ctx.source), &(&1.content =~ "Edited."))
+
+    source = configure!(ctx.source, Map.put(@on, "max_age", "1w"))
+    assert :ok = sync(source)
+    assert changes(source) == [{"1", "deleted"}]
+
+    serve([])
+    assert :ok = sync(source)
+    assert changes(source) == [{"2", "deleted"}]
+    assert chunks(source) == []
+  end
+
+  test "one the mirror doesn't have yet is completed later, and read only then", ctx do
+    commit!(ctx.src, ["Start"])
+    serve([release(1, "v1", String.duplicate("a", 40)), release(2, "gone", nil)])
+
+    # No mirror at all: nothing is indexed by halves.
+    assert {:error, _} = sync(ctx.source)
+    assert staged(ctx.source) == []
+
+    fetch!(ctx.src)
+    commit = commit!(ctx.src, ["New (#7)"], "v1")
+    serve([release(1, "v1", commit), release(2, "gone", nil)])
+    assert :ok = sync(ctx.source)
+    assert_received {:read, ["RE_2", "RE_1"]}
+    refute texts(ctx.source)["v1"] =~ "New"
+    assert changes(ctx.source) == [{"2", "raw"}, {"1", "raw"}]
+
+    assert :ok = sync(ctx.source)
+    refute_received {:read, _}
+
+    fetch!(ctx.src)
+    assert :ok = sync(ctx.source)
+    assert_received {:read, ["RE_1"]}
+    assert texts(ctx.source)["v1"] =~ "- #7 New\n"
+  end
+
+  test "a run is bounded and the next one continues, also for a re-chunk", ctx do
+    commit = commit!(ctx.src, ["Start"], "v1")
+    fetch!(ctx.src)
+    old = %{"publishedAt" => "2026-01-01T00:00:00Z"}
+    serve(for n <- 1..250, do: release(n, "v#{n}", commit, old))
+
+    assert ReleaseSync.timeout(%Oban.Job{}) < :timer.minutes(20)
+    assert {:snooze, _} = sync(ctx.source)
+    assert length(staged(ctx.source)) == 240
+    assert :ok = sync(ctx.source)
+    ids = Enum.map(staged(ctx.source), &(&1.metadata["path"] |> Path.basename()))
+    assert ids == for(n <- 250..1//-1, do: "#{n}")
+
+    Repo.delete_all(PendingChunk)
+    args = %{"source_id" => ctx.source.id, "rechunk" => true}
+    assert {:snooze, _} = ReleaseSync.perform(Oban.insert!(ReleaseSync.new(args)))
+    assert SyncCursor.get(ctx.source.id, "releases") == %{"rechunk" => %{"after" => 240}}
+    assert :ok = sync(ctx.source)
+    forced = for %{force: true} = row <- staged(ctx.source), do: row.metadata["path"]
+    assert forced == for(n <- 1..250, do: ".git/releases/#{n}")
+    assert SyncCursor.get(ctx.source.id, "releases") == %{}
+  end
+
+  test "lists at most 300 changes, pull requests first, whatever their encoding", ctx do
+    commits = for n <- 1..200, do: "commit #{n}"
+    commit!(ctx.src, commits ++ for(n <- 1..150, do: "Change #{n} (##{n})"))
+    File.write!(Path.join(ctx.src, "message"), ["latin ", 0xE9, " (#999)"])
+    git!(ctx.src, ~w(-c i18n.commitEncoding=UTF-8 commit -q --allow-empty -F) ++ ["message"])
+    commit = git!(ctx.src, ["rev-parse", "HEAD"])
+    git!(ctx.src, ["tag", "v1"])
+    fetch!(ctx.src)
+    serve([release(1, "v1", commit, %{"description" => nil})])
+    assert :ok = sync(ctx.source)
+    assert [%{raw_content: text}] = staged(ctx.source)
+    assert String.valid?(text) and text =~ "- #999 latin "
+    assert length(Regex.scan(~r/^- #\d+ /m, text)) == 151
+    assert length(Regex.scan(~r/^- commit/m, text)) == 149
+    assert text =~ "- commit 200\n"
+    assert text =~ "\n\nThere are at least 51 more.\n"
+  end
+
+  test "nothing of a secret in a tag, a name, the notes or a commit is indexed", ctx do
+    key = "AKIA1234567890ABCDEF"
+    commit = commit!(ctx.src, ["Use #{key} (#1)"], key)
+    fetch!(ctx.src)
+    secret = release(1, key, commit, %{"name" => key, "description" => "It is #{key}"})
+    serve([secret, release(2, "v2", commit)])
+    assert :ok = sync(ctx.source)
+    assert [%{"name" => "Release v2"}, %{"name" => "Release"}] = metadata(ctx.source)
+    assert changes(ctx.source) == [{"2", "raw"}, {"1", "raw"}]
+    assert [_ | _] = chunks = chunks(ctx.source)
+    refute inspect(chunks, limit: :infinity, printable_limit: :infinity) =~ key
+  end
+
+  test "the option decides which sources are synced; turned off, they are removed", ctx do
+    off = source!("off", %{"issues" => true})
+    row = GitHubDocs.row(ctx.source, "releases", 1, "text", %{"name" => "Release v1"})
+    {:ok, _} = PendingChunks.insert_raw_all([row])
+    SyncCursor.put!(ctx.source.id, %{"releases" => %{}})
+
+    queued = fn ->
+      ids = for job <- all_enqueued(worker: ReleaseSync), do: job.args["source_id"]
+      Repo.delete_all(Oban.Job)
+      ids
+    end
+
+    for config <- [@on, %{}] do
+      source = configure!(ctx.source, config)
+      assert :ok = perform_job(SyncScheduler, %{"kind" => "git_releases"})
+      assert queued.() == [source.id]
+      for source <- [source, off], do: {:ok, %{}} = Inventory.enqueue_sync(source)
+      assert queued.() == [source.id]
+      assert {:ok, _} = Rechunk.run()
+      assert queued.() == [source.id]
+    end
+
+    # No stub: GitHub is not asked.
+    assert :ok = sync(ctx.source)
+    assert [_, %{status: "deleted"}] = staged(ctx.source)
+  end
+end

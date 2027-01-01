@@ -13,7 +13,8 @@ defmodule RetrievalNode.SourcesFile do
       # open_pull_requests = true                   # and the open ones, drafts included (default false)
       # bot_pull_requests = true                    # and the open ones of bots (default false)
       # issues = true                               # also index issues, open and closed (github.com; default false)
-      # max_age = "2y"                              # only PRs merged, issues closed, or either open and updated, since
+      # releases = true                             # also index published releases (github.com; default false)
+      # max_age = "2y"                              # only PRs merged, issues closed, either open and updated, or releases published, since
 
       [[jira]]
       project = "ENG"                               # project key (the source identity)
@@ -81,10 +82,10 @@ defmodule RetrievalNode.SourcesFile do
   alias RetrievalNode.Retrieval.Source
 
   # The `[[git]]` options kept in `config`. One left at its default has no key.
-  @git_options ~w(exclude pull_requests open_pull_requests bot_pull_requests issues max_age)
-  @git_booleans ~w(pull_requests open_pull_requests bot_pull_requests issues)
+  @git_options ~w(exclude pull_requests open_pull_requests bot_pull_requests issues releases max_age)
+  @git_booleans ~w(pull_requests open_pull_requests bot_pull_requests issues releases)
   # Those read from GitHub.
-  @git_github ~w(pull_requests issues)
+  @git_github ~w(pull_requests issues releases)
   # {option, those without any of which it has no effect}
   @git_needs [
     {"open_pull_requests", ["pull_requests"]},
