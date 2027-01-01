@@ -14,6 +14,7 @@ scripts
 **/.env
 **/.env.*
 sources.toml
+data
 **/erl_crash.dump
 **/*.ez
 assets/node_modules

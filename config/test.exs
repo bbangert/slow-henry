@@ -63,6 +63,11 @@ config :retrieval_node, :jira,
 
 config :retrieval_node, :drive, access_token: "test-token"
 
+# Never the dev data directory. Tests that store something use their own.
+config :retrieval_node,
+       :data_dir,
+       Path.join(System.tmp_dir!(), "retrieval_node_test#{System.get_env("MIX_TEST_PARTITION")}")
+
 # Model-free embedding so the ingest pipeline (Ingest.FileIngest) is testable
 # without downloading nomic-embed-text or compiling EXLA.
 config :retrieval_node, embedding_impl: RetrievalNode.Embedding.StubImpl

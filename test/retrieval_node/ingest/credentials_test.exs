@@ -133,7 +133,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
 
   describe "config/runtime.exs" do
     @vars ~w(JIRA_BASE_URL JIRA_EMAIL JIRA_API_TOKEN GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET
-             GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN GITHUB_TOKEN)
+             GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN GITHUB_TOKEN DATA_DIR)
 
     setup do
       previous = Map.new(@vars, &{&1, System.get_env(&1)})
@@ -154,7 +154,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
       "config/runtime.exs"
       |> Config.Reader.read!(env: :dev)
       |> Keyword.get(:retrieval_node, [])
-      |> Keyword.take([:jira, :google, :drive, :github])
+      |> Keyword.take([:jira, :google, :drive, :github, :data_dir])
     end
 
     test "blank variables behave like unset ones" do
@@ -180,6 +180,17 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
 
       assert config[:drive] == [access_token: "DRIVE_ACCESS_TOKEN"]
       assert config[:github] == [token: "GITHUB_TOKEN"]
+      assert config[:data_dir] == "DATA_DIR"
+    end
+
+    test "a release keeps its data in /var/lib/retrieval_node unless told otherwise" do
+      prod = %{"DATABASE_URL" => "ecto://u:p@h/d", "SECRET_KEY_BASE" => "s", "DATA_DIR" => " "}
+      previous = Map.new(prod, fn {name, _} -> {name, System.get_env(name)} end)
+      on_exit(fn -> restore_env(previous) end)
+      restore_env(prod)
+
+      config = Config.Reader.read!("config/runtime.exs", env: :prod)
+      assert config[:retrieval_node][:data_dir] == "/var/lib/retrieval_node"
     end
 
     # A partial setup keeps what was given, so the refused sync names only the

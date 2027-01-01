@@ -12,15 +12,12 @@ defmodule RetrievalNode.Ingest.Jira do
   the summaries: only the text is scrubbed for secrets, so metadata holds no
   free text from an issue.
 
-  Config: `config :retrieval_node, :jira, base_url:, email:, api_token:` (from
-  `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`). The Req
-  request is built from `req_options/0`, which tests override (via `Req.Test`) to
-  avoid real HTTP.
+  Credentials come from `RetrievalNode.Jira.Credentials`. The Req request is built
+  from `req_options/0`, which tests override (via `Req.Test`) to avoid real HTTP.
   """
 
   alias RetrievalNode.Ingest.Jira.Adf
-
-  @vars [base_url: "JIRA_BASE_URL", email: "JIRA_EMAIL", api_token: "JIRA_API_TOKEN"]
+  alias RetrievalNode.Jira.Credentials
 
   @fields ~w(summary description resolutiondate issuetype status resolution)
   # Jira may return fewer per page when many fields are requested.
@@ -58,8 +55,8 @@ defmodule RetrievalNode.Ingest.Jira do
   @spec fetch_resolved_page(String.t(), String.t() | nil, String.t() | nil, [String.t()]) ::
           {:ok, [issue], String.t() | nil} | {:snooze, pos_integer()} | {:error, term()}
   def fetch_resolved_page(project_key, watermark, page_token, optional \\ []) do
-    with {:ok, config} <- config(),
-         do: search(config, build_jql(project_key, watermark), page_token, optional)
+    with {:ok, credentials} <- Credentials.get(),
+         do: search(credentials, build_jql(project_key, watermark), page_token, optional)
   end
 
   @doc """
@@ -69,23 +66,23 @@ defmodule RetrievalNode.Ingest.Jira do
   @spec fetch_keys([String.t()], [String.t()]) ::
           {:ok, [issue]} | {:snooze, pos_integer()} | {:error, term()}
   def fetch_keys(keys, optional \\ []) do
-    with {:ok, config} <- config(), do: fetch_keys(config, keys, optional)
+    with {:ok, credentials} <- Credentials.get(), do: fetch_keys(credentials, keys, optional)
   end
 
   # Jira may refuse a whole query (400) for one key that doesn't exist. Halve it
   # until the refused key is alone, and leave that one out.
-  defp fetch_keys(config, keys, optional) do
+  defp fetch_keys(credentials, keys, optional) do
     jql = "key in (#{Enum.map_join(keys, ", ", &~s|"#{&1}"|)}) ORDER BY key ASC"
 
-    case {all_pages(config, jql, optional, nil, [], length(keys)), keys} do
+    case {all_pages(credentials, jql, optional, nil, [], length(keys)), keys} do
       {{:error, {:jira_http, 400, _}}, [_]} ->
         {:ok, []}
 
       {{:error, {:jira_http, 400, _}}, _} ->
         {left, right} = Enum.split(keys, div(length(keys), 2))
 
-        with {:ok, a} <- fetch_keys(config, left, optional),
-             {:ok, b} <- fetch_keys(config, right, optional),
+        with {:ok, a} <- fetch_keys(credentials, left, optional),
+             {:ok, b} <- fetch_keys(credentials, right, optional),
              do: {:ok, a ++ b}
 
       {result, _} ->
@@ -94,38 +91,109 @@ defmodule RetrievalNode.Ingest.Jira do
   end
 
   # At most `left` pages: a page holds at least one of the keys.
-  defp all_pages(_config, _jql, _optional, _token, _acc, 0), do: {:error, :too_many_pages}
+  defp all_pages(_credentials, _jql, _optional, _token, _acc, 0), do: {:error, :too_many_pages}
 
-  defp all_pages(config, jql, optional, token, acc, left) do
-    case search(config, jql, token, optional) do
+  defp all_pages(credentials, jql, optional, token, acc, left) do
+    case search(credentials, jql, token, optional) do
       {:ok, issues, nil} -> {:ok, acc ++ issues}
-      {:ok, issues, next} -> all_pages(config, jql, optional, next, acc ++ issues, left - 1)
+      {:ok, issues, next} -> all_pages(credentials, jql, optional, next, acc ++ issues, left - 1)
       stop -> stop
     end
   end
 
-  defp config do
-    config = Application.get_env(:retrieval_node, :jira, [])
+  @doc """
+  Checks credentials someone typed by asking Jira who they belong to. Returns the
+  account's display name and the credentials to store. `site` can only be a site
+  under atlassian.net (`Credentials.normalize_site/1`), else `:invalid_site`.
 
-    case for({key, var} <- @vars, config[key] in [nil, ""], do: var) do
-      [] -> {:ok, config}
-      vars -> {:error, {:not_configured, vars}}
+  A token with scopes is refused by the site itself and only accepted by
+  Atlassian's gateway, `https://api.atlassian.com/ex/jira/<cloudId>`, so a refusal
+  is tried again there. The token needs the classic scopes `read:jira-user` (this
+  check) and `read:jira-work` (the sync).
+
+  `{:error, {:unauthorized, status, message}}` carries the gateway's message when
+  it refused too: it is the one that says which scope is missing.
+  """
+  @spec connect(String.t(), String.t(), String.t()) ::
+          {:ok, String.t(), Credentials.t()} | {:error, term()}
+  def connect(site, email, api_token) do
+    with {:ok, base_url} <- Credentials.normalize_site(site),
+         credentials = %Credentials{base_url: base_url, email: email, api_token: api_token},
+         {:error, {:unauthorized, _, _}} = refused <- myself(credentials) do
+      connect_gateway(credentials, refused)
+    else
+      :error -> {:error, :invalid_site}
+      result -> result
     end
   end
 
-  defp search(config, jql, page_token, optional) do
+  defp connect_gateway(%Credentials{base_url: site} = credentials, refused) do
+    gateway = "https://api.atlassian.com/ex/jira/"
+
+    with id when is_binary(id) <- cloud_id(site),
+         {:ok, _, _} = connected <-
+           myself(%{credentials | base_url: gateway <> id, site_url: site}) do
+      connected
+    else
+      {:error, {:unauthorized, _, _}} = explained -> explained
+      _ -> refused
+    end
+  end
+
+  # Without following a redirect: a site that answers with one isn't serving Jira.
+  defp myself(credentials) do
+    case Req.get(req(credentials), url: "/rest/api/3/myself", redirect: false) do
+      {:ok, %{status: 200, body: %{"displayName" => name}}} when is_binary(name) ->
+        {:ok, name, credentials}
+
+      {:ok, %{status: status, body: body}} when status in [401, 403] ->
+        {:error, {:unauthorized, status, refusal(body)}}
+
+      {:ok, %{status: status}} ->
+        {:error, {:jira_http, status}}
+
+      {:error, reason} ->
+        {:error, request_error(reason)}
+    end
+  end
+
+  # Other exceptions may hold the response (a body that isn't JSON).
+  defp request_error(%module{} = error) when module in [Req.TransportError, Req.HTTPError],
+    do: error
+
+  defp request_error(_exception), do: :invalid_response
+
+  # Public, so it is asked without the credentials.
+  defp cloud_id(site) do
+    case Req.get(req(site), url: "/_edge/tenant_info", redirect: false) do
+      {:ok, %{status: 200, body: %{"cloudId" => id}}} when is_binary(id) ->
+        if id =~ ~r/\A[A-Za-z0-9-]+\z/, do: id
+
+      _ ->
+        nil
+    end
+  end
+
+  # Jira explains itself in `errorMessages`, the gateway in `message`.
+  defp refusal(%{"errorMessages" => [message | _]}) when is_binary(message), do: short(message)
+  defp refusal(%{"message" => message}) when is_binary(message), do: short(message)
+  defp refusal(_body), do: nil
+
+  defp short(message), do: String.slice(message, 0, 200)
+
+  defp search(credentials, jql, page_token, optional) do
     params =
       [jql: jql, fields: Enum.join(@fields ++ optional, ","), maxResults: @page_size] ++
         if(page_token, do: [nextPageToken: page_token], else: [])
 
-    case Req.get(req(config), url: "/rest/api/3/search/jql", params: params) do
+    case Req.get(req(credentials), url: "/rest/api/3/search/jql", params: params) do
       {:ok, %{status: 200, body: %{"issues" => issues} = body}} when is_list(issues) ->
         next = next_page_token(body)
 
         # Following it would read this page for ever.
         if next && next == page_token,
           do: {:error, :repeated_page_token},
-          else: {:ok, parse_issues(body, config[:base_url], optional), next}
+          else: {:ok, parse_issues(body, Credentials.site_url(credentials), optional), next}
 
       {:ok, %{status: 429} = resp} ->
         {:snooze, retry_after(resp)}
@@ -135,7 +203,7 @@ defmodule RetrievalNode.Ingest.Jira do
         {:error, {:jira_http, status, truncate(body)}}
 
       {:error, reason} ->
-        {:error, reason}
+        {:error, request_error(reason)}
     end
   end
 
@@ -274,10 +342,15 @@ defmodule RetrievalNode.Ingest.Jira do
   # API error without spilling a full (potentially sensitive) payload into storage.
   defp truncate(body), do: body |> inspect(limit: 5, printable_limit: 200) |> String.slice(0, 200)
 
-  defp req(cfg) do
+  defp req(%Credentials{} = credentials) do
+    credentials.base_url
+    |> req()
+    |> Req.merge(auth: {:basic, "#{credentials.email}:#{credentials.api_token}"})
+  end
+
+  defp req(base_url) do
     [
-      base_url: cfg[:base_url],
-      auth: {:basic, "#{cfg[:email]}:#{cfg[:api_token]}"},
+      base_url: base_url,
       # We handle 429 ourselves ({:snooze, _}); disable Req's own retry so it
       # doesn't block for ~a minute backing off before returning.
       retry: false,
