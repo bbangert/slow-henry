@@ -82,7 +82,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
           do: %{cursor | "rechunk" => %{"after" => next}},
           else: Map.delete(cursor, "rechunk")
 
-      stage!(source, listing, Enum.map(rows, &Map.put(&1, :force, true)), cursor)
+      stage!(source, listing.key, Enum.map(rows, &Map.put(&1, :force, true)), cursor)
       pull(source, listing, cursor, page + 1)
     else
       stop ->
@@ -97,7 +97,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
          {new, seen} = Enum.split_while(items, &newer?(&1, pass["until"])),
          {:ok, rows} <- listing.rows.(new) do
       cursor = advance(cursor, pass, items, if(seen == [], do: next))
-      stage!(source, listing, rows, cursor)
+      stage!(source, listing.key, rows, cursor)
       if cursor["pass"], do: pull(source, listing, cursor, page + 1), else: :ok
     else
       stop ->
@@ -133,12 +133,12 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
       else: %{"watermark" => newest || cursor["watermark"]}
   end
 
-  defp stage!(source, listing, rows, cursor) do
+  defp stage!(source, key, rows, cursor) do
     {:ok, :ok} =
       Repo.transaction(
         fn ->
           {:ok, _ids} = PendingChunks.insert_raw_all(rows)
-          SyncCursor.put!(source.id, %{listing.key => cursor})
+          SyncCursor.put!(source.id, %{key => cursor})
         end,
         timeout: PendingChunks.insert_timeout()
       )
@@ -184,21 +184,10 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
   """
   @spec purge!(Source.t(), String.t(), String.t()) :: :ok
   def purge!(source, kind, key) do
-    {:ok, :ok} =
-      Repo.transaction(
-        fn ->
-          rows = source |> paths(path(kind, "")) |> Enum.map(&deletion_row(source, &1))
-          {:ok, _ids} = PendingChunks.insert_raw_all(rows)
-
-          if rows == [],
-            do: SyncCursor.delete!(source.id, key),
-            else: SyncCursor.put!(source.id, %{key => %{}})
-        end,
-        timeout: PendingChunks.insert_timeout()
-      )
-
-    SourceOwner.notify(source.id)
-    :ok
+    case paths(source, path(kind, "")) do
+      [] -> SyncCursor.delete!(source.id, key)
+      paths -> stage!(source, key, Enum.map(paths, &deletion_row(source, &1)), %{})
+    end
   end
 
   # One statement, so the owner moving a row from staged to indexed can't hide it.

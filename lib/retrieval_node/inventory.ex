@@ -205,23 +205,22 @@ defmodule RetrievalNode.Inventory do
 
   # Both or neither, so that a failure reported is not half a success.
   defp insert_syncs(source) do
-    with {:ok, job} <- insert_sync(source, Map.fetch!(@sync_workers, source.source_type)),
-         :ok <- enqueue_prs(source),
+    worker = Map.fetch!(@sync_workers, source.source_type)
+
+    with {:ok, job} <- Oban.insert(worker.new(%{"source_id" => source.id})),
+         {:ok, _job} <- enqueue_prs(source),
          do: {:ok, job}
   end
 
-  defp insert_sync(source, worker), do: Oban.insert(worker.new(%{"source_id" => source.id}))
-
+  # One that waits, perhaps hours for a rate limit, is brought forward: with the
+  # option off it only has to remove what is indexed.
   defp enqueue_prs(source) do
-    due = from(s in Source, where: s.id == ^source.id) |> PullRequestSync.due()
+    now = [scheduled: [:scheduled_at], retryable: [:scheduled_at]]
+    opts = [scheduled_at: DateTime.utc_now(), replace: now]
 
-    with true <- Repo.exists?(due),
-         {:ok, _job} <- insert_sync(source, PullRequestSync) do
-      :ok
-    else
-      false -> :ok
-      error -> error
-    end
+    if Source |> where(id: ^source.id) |> PullRequestSync.due() |> Repo.exists?(),
+      do: Oban.insert(PullRequestSync.new(%{"source_id" => source.id}, opts)),
+      else: {:ok, nil}
   end
 
   defp escape_like(term), do: String.replace(term, ~w(\\ % _), &("\\" <> &1))

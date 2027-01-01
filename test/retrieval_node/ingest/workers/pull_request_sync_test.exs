@@ -7,7 +7,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
   import ExUnit.CaptureLog
 
   alias RetrievalNode.GitHub.Cooldown
-  alias RetrievalNode.Ingest.{FileIngest, PendingChunks, Rechunk, SyncCursor}
+  alias RetrievalNode.Ingest.{FileIngest, GitHubDocs, PendingChunks, Rechunk, SyncCursor}
   alias RetrievalNode.Ingest.Workers.{PullRequestSync, RepoSync, SyncScheduler}
   alias RetrievalNode.Inventory
   alias RetrievalNode.Repo
@@ -132,21 +132,10 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
   defp index!(source), do: for(row <- staged(source), do: {:ok, _} = FileIngest.apply(row, []))
 
+  # No name, as a file staged before this existed.
   defp stage!(source, path) do
-    {:ok, _} =
-      PendingChunks.insert_raw_all([
-        %{
-          source: "git",
-          source_id: source.id,
-          source_type: "git_repo",
-          natural_key: "repo:#{source.id}:#{path}",
-          lang: "markdown",
-          content_hash: "h",
-          raw_content: "text",
-          # No name, as a file staged before this existed.
-          metadata: %{"path" => path}
-        }
-      ])
+    row = GitHubDocs.row(source, path, "text", %{"name" => "PR"})
+    {:ok, _} = PendingChunks.insert_raw_all([%{row | metadata: %{"path" => path}}])
   end
 
   test "stages every merged pull request, across pages", %{source: source} do
@@ -417,7 +406,12 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
       index!(source)
       stage!(source, ".git/pulls/2")
       SyncCursor.put!(source.id, %{"last_sha" => "abc", "pull_requests" => %{"watermark" => "x"}})
-      source |> Ecto.Changeset.change(config: %{}) |> Repo.update!()
+      source = source |> Ecto.Changeset.change(config: %{}) |> Repo.update!()
+
+      # Not when the rate limit its sync waits for is over, but now.
+      job = Oban.insert!(PullRequestSync.new(%{"source_id" => source.id}, schedule_in: 9999))
+      assert {:ok, _} = Inventory.enqueue_sync(source)
+      assert DateTime.diff(Repo.reload!(job).scheduled_at, DateTime.utc_now()) <= 0
 
       # No stub: GitHub is not asked.
       assert :ok = sync(source)
@@ -470,9 +464,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     watermark = %{"watermark" => "2026-03-01T00:00:00Z"}
     SyncCursor.put!(source.id, %{"pull_requests" => watermark})
 
-    {:ok, job} =
-      Oban.insert(PullRequestSync.new(%{"source_id" => source.id, "rechunk" => true}))
-
+    job = Oban.insert!(PullRequestSync.new(%{"source_id" => source.id, "rechunk" => true}))
     assert {:snooze, _} = PullRequestSync.perform(job)
     assert Repo.reload!(job).args == %{"source_id" => source.id}
     assert cursor(source) == Map.put(watermark, "rechunk", %{"after" => "120"})

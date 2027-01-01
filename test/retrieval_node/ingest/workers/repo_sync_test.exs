@@ -589,9 +589,7 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
       commit(ctx.src, [{"a.py", "def a(): pass\n"}])
       sync_and_drain(ctx)
 
-      pull_request =
-        GitHubDocs.row(ctx.source, GitHubDocs.path("pulls", 1), "# Fix", %{"name" => "PR #1"})
-
+      pull_request = GitHubDocs.row(ctx.source, ".git/pulls/1", "# Fix", %{"name" => "PR #1"})
       {:ok, _} = PendingChunks.insert_raw_all([pull_request])
       SyncCursor.put!(ctx.source.id, %{"pull_requests" => %{"watermark" => "w"}})
 
@@ -600,9 +598,8 @@ defmodule RetrievalNode.Ingest.Workers.RepoSyncTest do
       sync_and_drain(ctx, %{"full" => true})
 
       assert indexed_paths(ctx) == [".git/pulls/1"]
-
-      assert %{"pull_requests" => %{"watermark" => "w"}, "exclude" => ["**"]} =
-               SyncCursor.state!(ctx.source.id).cursor
+      assert SyncCursor.get(ctx.source.id, "pull_requests") == %{"watermark" => "w"}
+      assert SyncCursor.get(ctx.source.id, "exclude") == ["**"]
     end
 
     test "a path under .git in the repository can't pass for a GitHub document", ctx do
