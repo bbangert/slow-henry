@@ -10,7 +10,9 @@ bin="$release_root/bin/retrieval_node"
 export DATA_DIR="${DATA_DIR:-/data}"
 data_dir="$DATA_DIR"
 secret_file="$data_dir/secret_key_base"
-sources_file="${SOURCES_FILE:-/config/sources.toml}"
+# Exported: the server watches the same file.
+export SOURCES_FILE="${SOURCES_FILE:-/config/sources.toml}"
+sources_file="$SOURCES_FILE"
 
 log() { printf '==> %s\n' "$*"; }
 die() {
@@ -58,7 +60,7 @@ esac
 
 if [ -f "$sources_file" ]; then
   log "applying $sources_file"
-  SOURCES_FILE="$sources_file" "$bin" eval "RetrievalNode.Release.apply_sources()"
+  "$bin" eval "RetrievalNode.Release.apply_sources()"
 else
   log "no sources file at $sources_file, skipping"
 fi

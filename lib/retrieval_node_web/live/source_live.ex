@@ -3,6 +3,7 @@ defmodule RetrievalNodeWeb.SourceLive do
   use RetrievalNodeWeb, :live_view
 
   alias RetrievalNode.Inventory
+  alias RetrievalNode.Retrieval.Source
   alias RetrievalNodeWeb.Format
 
   @impl true
@@ -55,7 +56,7 @@ defmodule RetrievalNodeWeb.SourceLive do
           <span class="badge badge-ghost align-middle">{Format.source_type(@source.source_type)}</span>
         </h1>
         <p class="text-sm opacity-70">
-          {@source.identifier} · last sync {Format.ago(@sync && @sync.last_synced_at)}
+          {Source.hide_password(@source.identifier)} · last sync {Format.ago(@sync && @sync.last_synced_at)}
           <span :if={@sync && @sync.cursor["last_sha"]}>
             · <code>{String.slice(@sync.cursor["last_sha"], 0, 10)}</code>
           </span>

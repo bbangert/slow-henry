@@ -1,0 +1,204 @@
+defmodule RetrievalNode.SourcesFile.WatcherTest do
+  use RetrievalNode.DataCase, async: false
+  use Oban.Testing, repo: RetrievalNode.Repo
+
+  import ExUnit.CaptureLog
+  import Phoenix.ConnTest
+  import Phoenix.LiveViewTest
+
+  alias RetrievalNode.Ingest.Workers.RepoSync
+  alias RetrievalNode.Release
+  alias RetrievalNode.Repo
+  alias RetrievalNode.Retrieval.Source
+  alias RetrievalNode.SourcesFile.Watcher
+
+  @endpoint RetrievalNodeWeb.Endpoint
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: dir} do
+    previous = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: previous) end)
+    %{path: Path.join(dir, "sources.toml")}
+  end
+
+  defp toml(names, user \\ "") do
+    Enum.map_join(names, "\n", fn name ->
+      ~s([[git]]\nname = "#{name}"\nurl = "https://#{user}github.com/acme/#{name}.git"\n)
+    end)
+  end
+
+  # The first check is done when this returns; the others are up to the test.
+  defp start(path) do
+    pid = start_supervised!({Watcher, path: path, interval_ms: :timer.hours(1)})
+    wait(pid)
+    pid
+  end
+
+  defp check(pid, times \\ 1) do
+    for _ <- 1..times, do: send(pid, :check)
+    wait(pid)
+    Watcher.status()
+  end
+
+  # Until it has done everything sent to it.
+  defp wait(pid), do: :sys.get_state(pid, :infinity)
+
+  defp active, do: Repo.all(from s in Source, where: s.active, select: s.name, order_by: s.name)
+
+  test "applies the file after the start, then only when its content changes", %{path: path} do
+    File.write!(path, toml(["a"]))
+    pid = start(path)
+    assert %{applied_at: %DateTime{} = first, error: nil, path: ^path} = check(pid)
+    assert active() == ["a"]
+    assert_enqueued(worker: RepoSync)
+
+    File.touch!(path)
+    assert %{applied_at: ^first} = check(pid, 3)
+
+    File.write!(path, toml(["b"]))
+    log = capture_log(fn -> check(pid, 2) end)
+    assert log =~ "+ b (https://github.com/acme/b.git)"
+    assert log =~ "- a: not in file"
+    assert active() == ["b"]
+  end
+
+  test "a version that is still being written is not applied", %{path: path} do
+    pid = start(path)
+
+    for names <- [["a"], ["a", "b"], ["a", "b", "c"]] do
+      File.write!(path, toml(names))
+      check(pid)
+      assert active() == []
+    end
+
+    check(pid)
+    assert active() == ["a", "b", "c"]
+  end
+
+  test "a file that can't be used changes nothing, and says why once", %{path: path} do
+    File.write!(path, toml(["a", "b"]))
+    pid = start(path)
+    check(pid)
+
+    for {spoil, message} <- [
+          {fn -> File.write!(path, "[[git]]\nname = \"a\"\n") end,
+           "`name` and `url` are required"},
+          {fn -> File.write!(path, "[[git]") end, "not valid TOML, see line"},
+          {fn -> File.write!(path, ~S(x = "\u)) end, "not valid TOML"},
+          {fn -> File.write!(path, <<0xFF, 0xFE>>) end, "not UTF-8"},
+          {fn -> File.write!(path, ~S(x = "\Us3cret12")) end, "not valid TOML"},
+          {fn -> File.write!(path, String.duplicate("#", 1_000_001)) end, "larger than 1 MB"},
+          {fn -> File.write!(path, "# [[git]]\n") end, "no sources in the file"},
+          {fn -> File.rm!(path) end, "no such file"},
+          # What Docker makes of a missing file that is mounted.
+          {fn -> File.mkdir!(path) end, "not a file but a directory"}
+        ] do
+      spoil.()
+      log = capture_log(fn -> assert check(pid, 2).error =~ message end)
+      assert log =~ message
+      assert capture_log(fn -> check(pid, 2) end) == ""
+      assert active() == ["a", "b"]
+    end
+
+    File.rmdir!(path)
+    File.write!(path, toml(["a"]))
+    assert %{error: nil} = check(pid, 2)
+    assert active() == ["a"]
+  end
+
+  test "going back to the applied version clears the error", %{path: path} do
+    File.write!(path, toml(["a"]))
+    pid = start(path)
+    check(pid)
+    File.write!(path, "x")
+    assert check(pid, 2).error
+    File.write!(path, toml(["a"]))
+    refute check(pid).error
+  end
+
+  test "is tried again when only the database stood in the way", %{path: path} do
+    taken =
+      Repo.insert!(%Source{
+        source_type: :git_repo,
+        name: "a",
+        identifier: "file:///old",
+        active: false
+      })
+
+    File.write!(path, toml(["a"]))
+    pid = start(path)
+    assert check(pid).error =~ "already the mirror slug"
+
+    Repo.delete!(taken)
+    refute check(pid).error
+    assert active() == ["a"]
+  end
+
+  test "an exception of the database is an error like the others", %{path: path} do
+    File.write!(path, toml(["a"]))
+    pid = start(path)
+    Repo.query!("ALTER TABLE sources RENAME TO gone")
+    assert check(pid).error == "not written to the database (Postgrex.Error)"
+    assert Process.alive?(pid)
+  end
+
+  test "no password of a url gets into the log or the status", %{path: path} do
+    File.write!(path, toml(["a"], "me:s3cret@"))
+
+    log =
+      capture_log(fn ->
+        pid = start(path)
+        refute check(pid).error
+        File.write!(path, toml(["a", "a"], "me:s3cret@") <> "url = \"https://me:s3cret@")
+        refute inspect(check(pid, 2)) =~ "s3cret"
+        refute inspect(:sys.get_state(pid)) =~ "s3cret"
+      end)
+
+    assert log =~ "+ a"
+    refute log =~ "s3cret"
+  end
+
+  test "the sources page shows why the file is not applied", %{path: path} do
+    {:ok, view, _html} = live(build_conn(), "/")
+    refute has_element?(view, "#sources-file-error")
+
+    capture_log(fn ->
+      File.write!(path, "[[svn]]\n")
+      path |> start() |> check()
+    end)
+
+    send(view.pid, :refresh)
+    assert view |> element("#sources-file-error") |> render() =~ "unknown section(s) svn"
+  end
+
+  test "the pages of a source don't show the password of its url" do
+    url = "https://me:s3'cret@github.com/acme/a.git"
+    source = Repo.insert!(%Source{source_type: :git_repo, name: "a", identifier: url})
+
+    for page <- ["/", "/sources/#{source.id}"] do
+      {:ok, _view, html} = live(build_conn(), page)
+      assert html =~ "https://…@github.com/acme/a.git"
+      refute html =~ "cret"
+    end
+  end
+
+  test "runs only where the ingest work is done, and a file is named" do
+    keys = [Oban, :sources_watch, :embedding_serving_start, :reranking_serving_start]
+    previous = for key <- keys, do: {key, Application.get_env(:retrieval_node, key)}
+    on_exit(fn -> Application.put_all_env(retrieval_node: previous) end)
+
+    Application.put_env(:retrieval_node, :sources_watch, "/config/sources.toml")
+    assert Watcher.path() == nil
+
+    Application.put_env(:retrieval_node, Oban, repo: Repo, queues: [repo_sync: 1])
+    assert Watcher.path() == "/config/sources.toml"
+
+    Release.disable_background_work()
+    assert Watcher.path() == nil
+
+    Application.put_env(:retrieval_node, Oban, repo: Repo, queues: [repo_sync: 1])
+    Application.delete_env(:retrieval_node, :sources_watch)
+    assert Watcher.path() == nil
+  end
+end

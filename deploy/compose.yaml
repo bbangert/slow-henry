@@ -62,6 +62,8 @@ services:
     volumes:
       - app-data:/data
       - ./sources.toml:/config/sources.toml:ro
+      # Or its directory, so that edits are applied without a restart (see README.md):
+      # - ./config:/config:ro
     # The healthcheck is built into the image.
 
 volumes:

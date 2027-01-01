@@ -74,6 +74,9 @@ if config_env() != :test do
   writable = (env.("SETTINGS_WRITABLE") || "") |> String.trim() |> String.downcase()
   if writable == "true", do: config(:retrieval_node, :settings_writable, true)
 
+  # Applied again whenever it changes (RetrievalNode.SourcesFile.Watcher).
+  if sources = env.("SOURCES_FILE"), do: config(:retrieval_node, :sources_watch, sources)
+
   # What the app writes itself (RetrievalNode.Secrets). The container image
   # sets it to the /data volume.
   data_dir = env.("DATA_DIR") || if(config_env() == :prod, do: "/var/lib/retrieval_node")

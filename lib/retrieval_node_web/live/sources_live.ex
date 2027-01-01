@@ -3,6 +3,8 @@ defmodule RetrievalNodeWeb.SourcesLive do
   use RetrievalNodeWeb, :live_view
 
   alias RetrievalNode.Inventory
+  alias RetrievalNode.Retrieval.Source
+  alias RetrievalNode.SourcesFile.Watcher
   alias RetrievalNodeWeb.Format
 
   @refresh_ms 5_000
@@ -59,6 +61,8 @@ defmodule RetrievalNodeWeb.SourcesLive do
       rows: rows,
       jobs: jobs,
       source_names: names,
+      # nil also while the file is being applied, for a moment.
+      file_error: with(%{error: error} <- Watcher.status(), do: error),
       totals: %{
         sources: length(rows),
         chunks: Enum.sum_by(rows, & &1.chunks),
@@ -75,6 +79,11 @@ defmodule RetrievalNodeWeb.SourcesLive do
   def render(assigns) do
     ~H"""
     <Layouts.app flash={@flash} active={:sources}>
+      <div :if={@file_error} id="sources-file-error" role="alert" class="alert alert-warning">
+        <.icon name="hero-exclamation-triangle" class="size-5" />
+        <span class="break-words">The sources file is not applied. {@file_error}</span>
+      </div>
+
       <div class="stats stats-vertical sm:stats-horizontal w-full border border-base-300">
         <.stat title="Sources" value={@totals.sources} />
         <.stat title="Files" value={@totals.files} />
@@ -110,7 +119,7 @@ defmodule RetrievalNodeWeb.SourcesLive do
                   <span :if={!row.source.active} class="badge badge-warning badge-sm ml-1">
                     inactive
                   </span>
-                  <div class="text-xs opacity-60">{row.source.identifier}</div>
+                  <div class="text-xs opacity-60">{Source.hide_password(row.source.identifier)}</div>
                 </td>
                 <td class="text-right tabular-nums">{row.files}</td>
                 <td class="text-right tabular-nums">
@@ -143,7 +152,7 @@ defmodule RetrievalNodeWeb.SourcesLive do
               </tr>
               <tr :if={@rows == []}>
                 <td colspan="7" class="py-6 text-center opacity-60">
-                  No source registered yet. Add one with <code>mix rn.seed</code>.
+                  No source registered yet. Add one to <code>sources.toml</code>.
                 </td>
               </tr>
             </tbody>
@@ -211,8 +220,8 @@ defmodule RetrievalNodeWeb.SourcesLive do
 
     ~H"""
     <span class={["badge badge-sm", status_class(@label)]}>{@label}</span>
-    <div :if={@sync && @sync.last_error} class="text-xs text-error" title={@sync.last_error}>
-      {Format.truncate(@sync.last_error, 80)}
+    <div :if={@sync && @sync.last_error} class="text-xs text-error" title={Source.hide_password(@sync.last_error)}>
+      {@sync.last_error |> Source.hide_password() |> Format.truncate(80)}
     </div>
     """
   end
@@ -233,7 +242,8 @@ defmodule RetrievalNodeWeb.SourcesLive do
 
   defp last_error(%{errors: errors}) do
     case List.last(errors) do
-      %{"error" => error} -> Format.truncate(error, 400)
+      # Git's message, from before those were stored without a password.
+      %{"error" => error} -> error |> Source.hide_password() |> Format.truncate(400)
       _ -> ""
     end
   end

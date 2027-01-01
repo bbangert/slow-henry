@@ -177,7 +177,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
   describe "config/runtime.exs" do
     @vars ~w(JIRA_BASE_URL JIRA_EMAIL JIRA_API_TOKEN GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET
              GOOGLE_REFRESH_TOKEN DRIVE_ACCESS_TOKEN GITHUB_TOKEN GITHUB_CLIENT_ID DATA_DIR
-             SETTINGS_WRITABLE)
+             SETTINGS_WRITABLE SOURCES_FILE)
 
     setup do
       previous = Map.new(@vars, &{&1, System.get_env(&1)})
@@ -198,7 +198,15 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
       "config/runtime.exs"
       |> Config.Reader.read!(env: :dev)
       |> Keyword.get(:retrieval_node, [])
-      |> Keyword.take([:jira, :google, :drive, :github, :data_dir, :settings_writable])
+      |> Keyword.take([
+        :jira,
+        :google,
+        :drive,
+        :github,
+        :data_dir,
+        :settings_writable,
+        :sources_watch
+      ])
     end
 
     test "blank variables behave like unset ones" do
@@ -225,6 +233,7 @@ defmodule RetrievalNode.Ingest.CredentialsTest do
       assert config[:drive] == [access_token: "DRIVE_ACCESS_TOKEN"]
       assert config[:github] == [token: "GITHUB_TOKEN", client_id: "GITHUB_CLIENT_ID"]
       assert config[:data_dir] == "DATA_DIR"
+      assert config[:sources_watch] == "SOURCES_FILE"
     end
 
     test "the settings can only be changed after `true`" do

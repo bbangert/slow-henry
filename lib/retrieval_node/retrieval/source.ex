@@ -15,7 +15,8 @@ defmodule RetrievalNode.Retrieval.Source do
   schema "sources" do
     field :source_type, Ecto.Enum, values: [:git_repo, :jira_project, :drive_folder]
     field :name, :string
-    field :identifier, :string
+    # A clone url may hold a password: see `hide_password/1`.
+    field :identifier, :string, redact: true
     field :policy, Ecto.Enum, values: [:allow, :deny], default: :allow
     field :active, :boolean, default: true
     field :config, :map, default: %{}
@@ -45,6 +46,14 @@ defmodule RetrievalNode.Retrieval.Source do
     source
     |> cast(attrs, [:name, :policy, :active, :config])
   end
+
+  @doc """
+  `text`, an identifier or a message with one in it, without the password (or token)
+  that a clone url may hold. Whatever is shown or logged goes through here. Takes
+  everything up to the last `@`, since a password may hold any character.
+  """
+  @spec hide_password(String.t()) :: String.t()
+  def hide_password(text), do: String.replace(text, ~r{://.*@}s, "://…@")
 
   @doc """
   The bare-mirror directory slug for a git source: an explicit `config["mirror_slug"]`

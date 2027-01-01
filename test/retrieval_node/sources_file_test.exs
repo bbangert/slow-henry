@@ -53,6 +53,30 @@ defmodule RetrievalNode.SourcesFileTest do
                SourcesFile.load("/nope/sources.toml")
     end
 
+    test "says what is wrong without quoting the file, which may hold a password" do
+      git = &~s([[git]]\nname = "#{&1}"\nurl = "#{&2}"\n)
+
+      for {body, message} <- [
+            {~s([[git]]\nname = "a"\nurl = "https://me:s3cret@h/a\n), "line 3"},
+            {~s([[git]]\nname = "a" "https://me:s3cret@h/a"\n), "line 2"},
+            {~s([[git]]\nurl = "https://me:x"s3cret@h/a"\n), "line 2"},
+            {git.("a", "https://me:x's3cret@h/a") <> git.("b", "https://me:x's3cret@h/a"),
+             "duplicate url"},
+            {git.("https://me:s3cret@h/a", "https://h"), "invalid name"},
+            {git.("a", "https://" <> String.duplicate("s3cret", 50)), "longer than 255"},
+            {git.("a", "https://s3cret\\u0000"), "control character"},
+            {~s([[git]]\nname = "a"\nurl = "file:me:s3cret://x@h"\n), "invalid url"},
+            {~s([[git]]\nname = "a"\nurl = "x://me:s3cret@h"\n), "invalid url"},
+            {~s([git]\ntoken = "s3cret"\n), "array of tables"},
+            {~S(url = "https://me:\Us3cret12@h"), "not valid TOML"},
+            {"url = \"https://me:s3cret@h\xFF\"", "not UTF-8"}
+          ] do
+        assert {:error, error} = SourcesFile.decode("/config/sources.toml", body)
+        assert error =~ message
+        refute error =~ "s3cret"
+      end
+    end
+
     test "rejects invalid entries with their position" do
       assert {:error, "[[git]] #1: `name` and `url` are required strings"} =
                SourcesFile.parse(%{"git" => [%{"name" => "adr"}]})
@@ -60,7 +84,7 @@ defmodule RetrievalNode.SourcesFileTest do
       assert {:error, "[[git]] #2: invalid name \"../etc\""} =
                SourcesFile.parse(%{"git" => [git("adr", @url_a), git("../etc", @url_b)]})
 
-      assert {:error, "[[git]] #1: invalid url \"ext::sh -c id\""} =
+      assert {:error, "[[git]] #1: invalid url for \"adr\", " <> _} =
                SourcesFile.parse(%{"git" => [git("adr", "ext::sh -c id")]})
 
       assert {:error, "[[git]] #1: unknown key(s) branch"} =
@@ -165,7 +189,10 @@ defmodule RetrievalNode.SourcesFileTest do
           identifier: "CLOUD"
         })
 
-      assert {:ok, []} = SourcesFile.apply([])
+      {:ok, entries} =
+        SourcesFile.parse(%{"git" => [%{"name" => "x", "url" => "https://h/x.git"}]})
+
+      assert {:ok, [{:add, _}]} = SourcesFile.apply(entries)
       assert %{active: true} = Repo.get!(Source, jira.id)
     end
   end
@@ -283,10 +310,19 @@ defmodule RetrievalNode.SourcesFileTest do
       end
     end
 
-    test "an empty file only retires git sources" do
+    test "a file without any source changes nothing" do
       seed_all!()
-      drive_source!("f-1")
-      assert {:ok, [{:deactivate, %{source_type: :git_repo}}]} = SourcesFile.apply([])
+      assert {:error, "no sources in the file" <> _} = SourcesFile.plan([])
+      assert {:error, "no sources in the file" <> _} = SourcesFile.apply([])
+      assert Enum.filter(Repo.all(Source), &(not &1.active)) == []
+    end
+
+    test "only an ordinary file is read", %{test: test} do
+      path = Path.join(System.tmp_dir!(), "#{:erlang.phash2(test)}-#{System.os_time()}")
+      {_, 0} = System.cmd("mkfifo", [path])
+      on_exit(fn -> File.rm(path) end)
+      assert {:error, message} = SourcesFile.load(path)
+      assert message =~ "not a file"
     end
   end
 

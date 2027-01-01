@@ -43,6 +43,15 @@ defmodule RetrievalNode.ReleaseSourcesTest do
     assert Repo.aggregate(Source, :count, :id) == 0
   end
 
+  @tag :tmp_dir
+  test "a file without sources deactivates nothing", %{tmp_dir: dir} do
+    Repo.insert!(%Source{source_type: :git_repo, name: "adr", identifier: @url})
+    path = write!(dir, "# nothing yet\n")
+
+    assert capture_io(fn -> Release.sync_sources(path) end) =~ "no sources in it"
+    assert Repo.get_by!(Source, identifier: @url).active
+  end
+
   test "raises when the file is missing" do
     assert_raise RuntimeError, ~r/no such file/, fn ->
       Release.sync_sources("does-not-exist.toml")

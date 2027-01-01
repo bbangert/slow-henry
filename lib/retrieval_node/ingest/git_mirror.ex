@@ -33,6 +33,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
   """
 
   alias RetrievalNode.GitHub
+  alias RetrievalNode.Retrieval.Source
 
   @type repo :: String.t()
   @type reason ::
@@ -648,11 +649,17 @@ defmodule RetrievalNode.Ingest.GitMirror do
            collect_git(port, os_pid, guard, [])
          end) do
       {:ok, {out, code}} ->
-        if code in ok_codes, do: {:ok, out}, else: {:error, {:git, code, String.trim(out)}}
+        if code in ok_codes, do: {:ok, out}, else: {:error, {:git, code, message(out)}}
 
       {:error, _} = error ->
         error
     end
+  end
+
+  # Git leaves some passwords in the urls it prints: one with a slash in it, or a token
+  # given as the user name. The error is stored and shown.
+  defp message(out) do
+    out |> String.trim() |> String.split("\n") |> Enum.map_join("\n", &Source.hide_password/1)
   end
 
   # `grep`'s streaming counterpart to `run_git/4`. Same task wrapper, but the
