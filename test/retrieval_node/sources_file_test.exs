@@ -383,6 +383,38 @@ defmodule RetrievalNode.SourcesFileTest do
     end
   end
 
+  describe "git options" do
+    test "exclude is written to config, other keys kept, and a change queues a sync" do
+      source = source!("adr", @url_a)
+      source |> Ecto.Changeset.change(config: %{"mirror_slug" => "old"}) |> Repo.update!()
+      apply_git = &SourcesFile.apply(elem(SourcesFile.parse(%{"git" => [&1]}), 1))
+      entry = git("adr", @url_a, %{"exclude" => ["docs"]})
+
+      assert {:ok, [{:update, _, _} = change]} = apply_git.(entry)
+      assert SourcesFile.describe_change(change) == ~s|~ adr: exclude unset -> ["docs"], sync|
+      assert_enqueued(worker: RepoSync, args: %{"source_id" => source.id})
+
+      assert Repo.get!(Source, source.id).config == %{
+               "mirror_slug" => "old",
+               "exclude" => ["docs"]
+             }
+
+      assert {:ok, [{:unchanged, _}]} = apply_git.(entry)
+
+      # Empty and absent are the same.
+      assert {:ok, [{:update, _, _}]} = apply_git.(%{entry | "exclude" => []})
+      assert Repo.get!(Source, source.id).config == %{"mirror_slug" => "old"}
+      assert {:ok, [{:unchanged, _}]} = apply_git.(git("adr", @url_a))
+    end
+
+    test "rejects an exclude that isn't a list of patterns" do
+      for bad <- ["docs", [1], [""], [" "], ["!"], ["/"], ["./docs"], ["a//b"], ["!!a"], ["a "]] do
+        assert {:error, "[[git]] #1: `exclude` must be a list of path patterns"} =
+                 SourcesFile.parse(%{"git" => [git("adr", @url_a, %{"exclude" => bad})]})
+      end
+    end
+  end
+
   describe "config and slugs" do
     test "an unchanged entry leaves a source's config intact" do
       s =
