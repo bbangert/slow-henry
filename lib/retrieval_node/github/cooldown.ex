@@ -10,7 +10,8 @@ defmodule RetrievalNode.GitHub.Cooldown do
 
   @doc "Holds all requests back for `seconds`, unless they already are for longer."
   @spec start(pos_integer()) :: :ok
-  def start(seconds), do: Agent.update(__MODULE__, &max(&1, now() + seconds))
+  # One more, as `now/0` leaves out the part of a second that has passed.
+  def start(seconds), do: Agent.update(__MODULE__, &max(&1, now() + seconds + 1))
 
   @doc "The seconds left, 0 when requests may be sent."
   @spec left() :: non_neg_integer()

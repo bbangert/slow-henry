@@ -432,7 +432,10 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
       # No stub: GitHub is not asked.
       assert :ok = sync(source)
-      deleted = for %{status: "deleted"} = row <- staged(source), do: row.metadata["path"]
+
+      deleted =
+        for %{status: "deleted", force: true} = p <- staged(source), do: p.metadata["path"]
+
       assert Enum.sort(deleted) == [".git/pulls/1", ".git/pulls/2"]
 
       # Still due until the owner has applied them, in case it gives up on one.

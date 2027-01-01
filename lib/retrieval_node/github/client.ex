@@ -20,8 +20,6 @@ defmodule RetrievalNode.GitHub.Client do
     * `{:error, :invalid_cursor}`: the `after` cursor is no longer accepted.
 
   Oban stores a job's error, so no term holds the token or a whole response body.
-
-  `:github_req_options` overrides Req's options (tests plug in `Req.Test`).
   """
 
   alias RetrievalNode.GitHub
@@ -50,7 +48,8 @@ defmodule RetrievalNode.GitHub.Client do
       {:ok, %{status: 200, body: %{"errors" => [_ | _] = errors}} = resp} ->
         failed(resp, errors)
 
-      {:ok, %{status: 200, body: %{"data" => %{} = data}}} ->
+      {:ok, %{status: 200, body: %{"data" => %{} = data}} = resp} ->
+        if header(resp, "x-ratelimit-remaining") == 0, do: wait(resp)
         {:ok, data}
 
       {:ok, resp} ->
@@ -137,10 +136,11 @@ defmodule RetrievalNode.GitHub.Client do
       message =~ ~r/rate limit/i
   end
 
+  # At least a minute for a reset, which this clock may take to be past already.
   defp wait(resp) do
     reset =
       if header(resp, "x-ratelimit-remaining") == 0 && header(resp, "x-ratelimit-reset"),
-        do: header(resp, "x-ratelimit-reset") - System.os_time(:second) + 1
+        do: max(header(resp, "x-ratelimit-reset") - System.os_time(:second) + 1, 60)
 
     case Enum.reject([header(resp, "retry-after"), reset], &is_nil/1) do
       [] ->

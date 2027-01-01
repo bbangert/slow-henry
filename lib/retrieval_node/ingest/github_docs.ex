@@ -165,8 +165,9 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     })
   end
 
+  # `force` passes to a newer row of the document: this one may replace a forced one.
   defp deletion_row(source, path),
-    do: source |> identity(path, %{}) |> Map.put(:status, "deleted")
+    do: source |> identity(path, %{}) |> Map.merge(%{status: "deleted", force: true})
 
   defp identity(source, path, metadata) do
     %{

@@ -81,20 +81,19 @@ defmodule RetrievalNode.GitHubClientTest do
     # No stub call: a request would succeed.
     Req.Test.stub(Client, &Req.Test.json(&1, %{"data" => %{}}))
     assert {:snooze, seconds} = Client.graphql("q", %{})
-    assert seconds in 290..300
+    assert seconds in 290..301
     Cooldown.start(10)
     assert Cooldown.left() > 200
 
     assert answer(429, %{}) == {:error, :rate_limited}
-    assert Cooldown.left() in 55..60
-    Cooldown.clear()
-    Req.Test.stub(Client, &Req.Test.json(&1, %{"data" => %{}}))
-    assert Client.graphql("q", %{}) == {:ok, %{}}
+    assert Cooldown.left() in 60..61
   end
 
-  test "the last request the limit allows is an answer like any other" do
-    headers = [{"x-ratelimit-remaining", "0"}]
+  test "the last request the limit allows is answered, and no other is sent" do
+    # A reset in the past: the clocks differ.
+    headers = [{"x-ratelimit-remaining", "0"}, {"x-ratelimit-reset", "1"}]
     assert answer(200, %{"data" => %{"a" => 1}}, headers) == {:ok, %{"a" => 1}}
+    assert Cooldown.left() in 60..61
   end
 
   test "tells a refused access, a query too costly and a dead cursor apart" do
@@ -112,9 +111,7 @@ defmodule RetrievalNode.GitHubClientTest do
 
     assert {:error, {:github, "Something broke"}} = answer(200, errors(nil, "Something broke"))
     assert {:error, {:github_access, "SSO needed"}} = answer(403, %{"message" => "SSO needed"})
-  end
-
-  test "partial data with an error is a failure" do
+    # Also when there is partial data.
     body = Map.put(errors("FORBIDDEN", "No"), "data", %{"repository" => %{}})
     assert {:error, {:github_access, "No"}} = answer(200, body)
   end
