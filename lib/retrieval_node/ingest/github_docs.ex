@@ -38,7 +38,7 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
 
   @root ".git/"
   # Bounds one run, which holds one of the few sync slots.
-  @max_pages 20
+  @max_pages 60
   # A pass starts this long before the watermark, for an update that GitHub's
   # listing didn't show yet. The owner skips what didn't change.
   @overlap_s 300

@@ -195,28 +195,30 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
   test "no update is missed: same times, and updates while a pass runs", %{source: source} do
     same = "2026-02-01T00:00:00Z"
-    prs = for n <- 1..50, do: pr(n, same)
+    prs = for n <- 1..130, do: pr(n, same)
     serve(prs)
 
     # A run is bounded; the next one continues.
     assert {:snooze, _} = sync(source)
-    assert length(take_staged(source)) == 40
-    assert %{"pass" => %{"after" => "40", "newest" => ^same}} = cursor(source)
+    assert length(take_staged(source)) == 120
+    assert %{"pass" => %{"after" => "120", "newest" => ^same}} = cursor(source)
 
-    # One already staged is updated now, and moves to the front.
-    serve(List.replace_at(prs, 0, pr(1, "2026-02-02T00:00:00Z")))
+    # The last one, not staged yet, is updated now and moves to the front.
+    serve(List.replace_at(prs, 129, pr(130, "2026-02-02T00:00:00Z")))
     assert :ok = sync(source)
-    assert length(take_staged(source)) == 10
+    rest = take_staged(source)
+    assert length(rest) == 10
+    refute 130 in rest
     assert cursor(source) == %{"watermark" => same}
 
     assert {:snooze, _} = sync(source)
+    assert 130 in take_staged(source)
     assert :ok = sync(source)
-    assert 1 in take_staged(source)
     assert cursor(source) == %{"watermark" => "2026-02-02T00:00:00Z"}
   end
 
   test "a failed page loses nothing, and a dead cursor starts the pass over", %{source: source} do
-    serve(for n <- 1..50, do: pr(n, "2026-02-01T00:00:00Z"))
+    serve(for n <- 1..130, do: pr(n, "2026-02-01T00:00:00Z"))
     assert {:snooze, _} = sync(source)
     before = cursor(source)
 
@@ -229,7 +231,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
     assert cursor(source) == before
     Cooldown.clear()
 
-    fail([%{"message" => "`40` does not appear to be a valid cursor."}])
+    fail([%{"message" => "`120` does not appear to be a valid cursor."}])
     assert {:error, :invalid_cursor} = sync(source)
     assert cursor(source) == %{"pass" => %{}}
 
@@ -287,9 +289,17 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
     slow.(&("PR_2" in &1))
     assert {:error, :too_costly} = sync(source)
-    for size <- [{7, 100}, {5, 100}, {2, 100}, {1, 100}, {1, 10}], do: assert_size(size)
-    refute_received {:size, _, _}
+    for size <- [{7, 100}, {1, 100}, {1, 10}], do: assert_size(size)
     assert staged(source) == []
+    assert cursor(source) == nil
+
+    # One that GitHub leaves out of its answer is not skipped either.
+    github(fn
+      conn, %{"ids" => _} -> read(conn, [nil | tl(prs)])
+      conn, _variables -> list(conn, prs, nil)
+    end)
+
+    assert {:error, :pull_request_missing} = sync(source)
     assert cursor(source) == nil
 
     slow.(&("PR_2" in &1 and length(&1) > 1))
@@ -463,7 +473,7 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
   test "a re-chunk stages everything again with force, whatever is updated meanwhile",
        %{source: source} do
-    prs = for n <- 1..50, do: pr(n, "2026-02-01T00:00:00Z")
+    prs = for n <- 1..130, do: pr(n, "2026-02-01T00:00:00Z")
     serve(prs)
     watermark = %{"watermark" => "2026-03-01T00:00:00Z"}
     SyncCursor.put!(source.id, %{"pull_requests" => watermark})
@@ -473,14 +483,14 @@ defmodule RetrievalNode.Ingest.Workers.PullRequestSyncTest do
 
     assert {:snooze, _} = PullRequestSync.perform(job)
     assert Repo.reload!(job).args == %{"source_id" => source.id}
-    assert cursor(source) == Map.put(watermark, "rechunk", %{"after" => "40"})
+    assert cursor(source) == Map.put(watermark, "rechunk", %{"after" => "120"})
 
     # An update that changes no text: the owner would skip it without force.
-    serve(List.replace_at(prs, 49, pr(50, "2026-02-28T23:59:00Z")))
+    serve(List.replace_at(prs, 129, pr(130, "2026-02-28T23:59:00Z")))
     assert :ok = sync(source)
     rows = staged(source)
-    assert for(row <- rows, row.force, do: row.metadata["pr"]) == Enum.to_list(1..50)
-    assert for(row <- rows, not row.force, do: row.metadata["pr"]) == [50]
+    assert for(row <- rows, row.force, do: row.metadata["pr"]) == Enum.to_list(1..130)
+    assert for(row <- rows, not row.force, do: row.metadata["pr"]) == [130]
     assert %{"watermark" => _} = cursor = cursor(source)
     assert map_size(cursor) == 1
   end

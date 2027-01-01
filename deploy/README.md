@@ -407,8 +407,8 @@ configured `http.extraHeader` still wins over it.
 To index merged pull requests, set `pull_requests = true` on the `[[git]]` table.
 That needs the token even for a public repository, and a fine-grained one also
 needs read-only **Pull requests** on a private one. They are synced hourly,
-through GitHub's GraphQL API. The first sync reads the whole history: 25 pull
-requests per request, 500 per run, then the job continues where it stopped. A
+through GitHub's GraphQL API. The first sync reads the whole history: 8 pull
+requests at a time, 480 per run, then the job continues where it stopped. A
 rate limit makes it wait. Of each, the first 100 comments and 50 reviews are
 indexed, but not the comments on lines of the diff. After the option is turned
 off, the next sync removes them from the index.

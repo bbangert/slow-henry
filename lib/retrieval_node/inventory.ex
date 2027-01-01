@@ -197,12 +197,17 @@ defmodule RetrievalNode.Inventory do
   """
   def enqueue_sync(%Source{} = source) do
     if Source.syncable?(source) do
-      with {:ok, job} <- insert_sync(source, Map.fetch!(@sync_workers, source.source_type)),
-           :ok <- enqueue_prs(source),
-           do: {:ok, job}
+      Repo.transact(fn -> insert_syncs(source) end)
     else
       {:error, :ineligible}
     end
+  end
+
+  # Both or neither, so that a failure reported is not half a success.
+  defp insert_syncs(source) do
+    with {:ok, job} <- insert_sync(source, Map.fetch!(@sync_workers, source.source_type)),
+         :ok <- enqueue_prs(source),
+         do: {:ok, job}
   end
 
   defp insert_sync(source, worker), do: Oban.insert(worker.new(%{"source_id" => source.id}))

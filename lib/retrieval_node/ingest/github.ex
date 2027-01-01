@@ -23,20 +23,17 @@ defmodule RetrievalNode.Ingest.GitHub do
 
   alias RetrievalNode.GitHub.Client
 
-  # Listed per request.
-  @listed 25
   # What is read of each pull request.
   @comments 100
   @reviews 50
-  # {pull requests, comments, reviews} per request. GitHub allows 100 of each, but
-  # stops a query after 10 seconds: then the next, smaller, size is tried. With the
-  # last one, the rest of the discussion takes more requests (`complete/2`).
-  @sizes [
-    {25, @comments, @reviews},
-    {5, @comments, @reviews},
-    {1, @comments, @reviews},
-    {1, 10, 10}
-  ]
+  # Pull requests per page. The position is saved after each page, so one must be
+  # read well within a job's 18 minutes, even if GitHub takes its 10 seconds for each
+  # request: 8 at once, then each alone, then each in 10 parts make 89 requests.
+  @listed 8
+  # {pull requests, comments, reviews} per request. When GitHub gives up on a query,
+  # the next, smaller, size is tried. With the last one, the rest of the discussion
+  # takes more requests (`complete/2`).
+  @sizes [{@listed, @comments, @reviews}, {1, @comments, @reviews}, {1, 10, 10}]
   @orders %{
     updated: %{field: "UPDATED_AT", direction: "DESC"},
     created: %{field: "CREATED_AT", direction: "ASC"}
@@ -130,30 +127,35 @@ defmodule RetrievalNode.Ingest.GitHub do
   @spec read({String.t(), String.t()}, [listed()]) ::
           {:ok, [pull_request()]} | Client.failure()
   def read(repo, listed) do
-    with {:ok, nodes} <- listed |> Enum.map(& &1.id) |> read_sized(@sizes),
-         do: {:ok, Enum.map(nodes, &pull_request(repo, &1))}
+    listed |> Enum.map(& &1.id) |> read_sized(repo, @sizes)
   end
 
-  defp read_sized(ids, [{size, comments, reviews} | smaller]) do
+  # Renders each answer before the next one is asked for: it is much smaller.
+  defp read_sized(ids, repo, [{size, comments, reviews} | smaller]) do
     ids
     |> Enum.chunk_every(size)
     |> Enum.reduce_while({:ok, []}, fn ids, {:ok, done} ->
       result =
         case nodes(%{ids: ids, comments: comments, reviews: reviews}) do
-          {:error, :too_costly} when smaller != [] -> read_sized(ids, smaller)
-          result -> result
+          {:ok, nodes} -> {:ok, Enum.map(nodes, &pull_request(repo, &1))}
+          {:error, :too_costly} when smaller != [] -> read_sized(ids, repo, smaller)
+          failure -> failure
         end
 
       case result do
-        {:ok, nodes} -> {:cont, {:ok, done ++ nodes}}
+        {:ok, prs} -> {:cont, {:ok, done ++ prs}}
         failure -> {:halt, failure}
       end
     end)
   end
 
-  defp nodes(variables) do
-    with {:ok, %{"nodes" => nodes}} <- Client.graphql(@read, variables),
-         do: nodes |> Enum.reject(&is_nil/1) |> complete(variables)
+  # One that is missing was listed a moment ago: list the page again.
+  defp nodes(%{ids: ids} = variables) do
+    with {:ok, %{"nodes" => nodes}} <- Client.graphql(@read, variables) do
+      if Enum.map(nodes, & &1["id"]) == ids,
+        do: complete(nodes, variables),
+        else: {:error, :pull_request_missing}
+    end
   end
 
   # Reads the rest of the discussion when only a part of it was asked for.
@@ -172,9 +174,23 @@ defmodule RetrievalNode.Ingest.GitHub do
         reviewsAfter: node["reviews"]["pageInfo"]["endCursor"]
       })
 
-    with {:ok, %{"nodes" => [%{} = more]}} <- Client.graphql(@read, rest) do
-      joined = node |> join(more, "comments", @comments) |> join(more, "reviews", @reviews)
-      if joined == node, do: {:error, :discussion_incomplete}, else: complete([joined], variables)
+    case Client.graphql(@read, rest) do
+      {:ok, %{"nodes" => [%{} = more]}} ->
+        joined = node |> join(more, "comments", @comments) |> join(more, "reviews", @reviews)
+
+        if joined == node,
+          do: {:error, :discussion_incomplete},
+          else: complete([joined], variables)
+
+      {:ok, _missing} ->
+        {:error, :pull_request_missing}
+
+      # Not the listing's cursor, for which the whole pass would start over.
+      {:error, :invalid_cursor} ->
+        {:error, :discussion_incomplete}
+
+      failure ->
+        failure
     end
   end
 

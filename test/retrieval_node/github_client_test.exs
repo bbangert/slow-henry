@@ -120,8 +120,22 @@ defmodule RetrievalNode.GitHubClientTest do
   end
 
   test "an answer too big to hold is not read to its end" do
-    body = %{"data" => %{"a" => String.duplicate("x", 33 * 1024 * 1024)}}
-    assert answer(200, body) == {:error, :too_costly}
+    {:ok, socket} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(socket)
+    Application.put_env(:retrieval_node, :github_req_options, url: "http://127.0.0.1:#{port}")
+
+    # Sends more than the limit, and never the rest it announced.
+    start_supervised!(
+      {Task,
+       fn ->
+         {:ok, conn} = :gen_tcp.accept(socket)
+         :ok = :gen_tcp.send(conn, "HTTP/1.1 200 OK\r\ncontent-length: 99000000\r\n\r\n")
+         for _ <- 1..33, do: :gen_tcp.send(conn, String.duplicate("x", 1024 * 1024))
+         Process.sleep(:infinity)
+       end}
+    )
+
+    assert Client.graphql("q", %{}) == {:error, :too_costly}
   end
 
   test "no error holds the token or a whole body" do

@@ -81,7 +81,8 @@ defmodule RetrievalNode.GitHub.Client do
     else
       body = IO.iodata_to_binary(resp.body)
 
-      case Jason.decode(body) do
+      # Copied strings, or any one kept would keep the whole body.
+      case Jason.decode(body, strings: :copy) do
         {:ok, json} -> {:ok, %{resp | body: json}}
         {:error, _not_json} -> {:ok, %{resp | body: body}}
       end
