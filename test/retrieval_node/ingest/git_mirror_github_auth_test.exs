@@ -205,6 +205,22 @@ defmodule RetrievalNode.Ingest.GitMirrorGitHubAuthTest do
              GitMirror.ensure_mirror("acme/app", "https://gitlab.com/acme/app.git")
   end
 
+  # Git itself leaves these two in.
+  test "no password of a URL is left in git's error", %{tmp_dir: dir} do
+    # After a url without a path, the rest of the message goes too.
+    for {url, message, left} <- [
+          {"https://me:pa%2Fs3cret@h/x.git",
+           "fatal: unable to access 'https://me:pa/s3cret@h/x.git/'", "see https://git-scm.com"},
+          {"https://s3cret@github.com/a/b",
+           "could not read Password for 'https://s3cret@github.com'", "could not read Password"}
+        ] do
+      reply(dir, message <> ": no\nhint: see https://git-scm.com")
+      assert {:error, error} = GitMirror.ensure_mirror("acme/app", url)
+      refute inspect(error) =~ "cret"
+      assert inspect(error) =~ left
+    end
+  end
+
   test "a git that can't be started doesn't log the token" do
     # Port.open/2 refuses a NUL in an environment variable.
     Application.put_env(:retrieval_node, :github, token: @token <> "\0")

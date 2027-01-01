@@ -222,7 +222,7 @@ defmodule Mix.Tasks.Rn.Seed do
       Repo.aggregate(from(p in PendingChunk, where: p.source_id == ^source.id), :count, :id)
 
     Mix.shell().info(
-      "#{source.source_type} #{source.name} (#{source.identifier}) — " <>
+      "#{source.source_type} #{source.name} (#{Source.shown_identifier(source)}) — " <>
         "active=#{source.active} chunks=#{chunk_count} pending=#{pending_count} " <>
         "last_synced=#{last_synced_at(source)}"
     )

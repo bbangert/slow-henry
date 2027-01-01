@@ -86,13 +86,14 @@ defmodule RetrievalNode.Release do
   """
   @spec sync_sources(Path.t()) :: :ok
   def sync_sources(path) do
-    with {:ok, entries} <- SourcesFile.load(path),
+    with {:ok, [_ | _] = entries} <- SourcesFile.load(path),
          {:ok, changes} <- SourcesFile.apply(entries) do
       IO.puts("#{path}: #{length(entries)} source(s)")
       Enum.each(changes, &IO.puts(SourcesFile.describe_change(&1)))
     else
-      {:error, msg} when is_binary(msg) -> raise "could not apply #{path}: #{msg}"
-      {:error, reason} -> raise "could not apply #{path}: #{inspect(reason)}"
+      # As in SourcesFile.Watcher: an emptied file doesn't deactivate everything.
+      {:ok, []} -> IO.puts("#{path}: no sources in it, nothing changed")
+      {:error, message} -> raise "could not apply #{path}: #{message}"
     end
   end
 

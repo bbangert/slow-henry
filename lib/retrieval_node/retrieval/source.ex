@@ -15,7 +15,8 @@ defmodule RetrievalNode.Retrieval.Source do
   schema "sources" do
     field :source_type, Ecto.Enum, values: [:git_repo, :jira_project, :drive_folder]
     field :name, :string
-    field :identifier, :string
+    # A clone url may hold a password: see `shown_identifier/1`.
+    field :identifier, :string, redact: true
     field :policy, Ecto.Enum, values: [:allow, :deny], default: :allow
     field :active, :boolean, default: true
     field :config, :map, default: %{}
@@ -45,6 +46,57 @@ defmodule RetrievalNode.Retrieval.Source do
     source
     |> cast(attrs, [:name, :policy, :active, :config])
   end
+
+  # What may stand between `://` (and a user) and the path: a name or an address, and a
+  # port. Anything else may be a password whose host was forgotten, as in
+  # `https://me:password`. (`https://me:123` can't be told from a port.)
+  @host "(?:[[][0-9A-Fa-f:.]+[]]|[A-Za-z0-9][A-Za-z0-9._-]*)(?::[0-9]{0,5})?(?:/|\\z)"
+  # As git reads it: the first slash ends the user and host, so one in a password has to
+  # be written as %2F. ssh and git:// take no password, and name it with the host in
+  # their errors. Only a url of this machine, `file:///path`, has no host.
+  @url_with_host Regex.compile!(
+                   "\\A(?:file:///|(?:https?|file)://(?:[^/?#]*@)?#{@host}" <>
+                     "|(?:ssh|git)://(?:[^/?#:]*@)?#{@host})"
+                 )
+  # In a message, where no quote or space is taken for the end of a url without a path: a
+  # password can hold either, and a text cut short is the smaller harm.
+  @url_without_host Regex.compile!("://(?!(?<=file://)/|(?:…@)?#{@host}).*", "s")
+
+  @doc "Whether git can find the host in a clone url, or it is a `file:///path`."
+  @spec host?(String.t()) :: boolean()
+  def host?(url) do
+    String.match?(url, @url_with_host) and
+      ipv6?(Regex.run(~r{\A[a-z]+://(?:[^/?#]*@)?[[](.*?)[]]}, url))
+  end
+
+  defp ipv6?(nil), do: true
+
+  defp ipv6?([_url, address]),
+    do: match?({:ok, _}, address |> String.to_charlist() |> :inet.parse_ipv6strict_address())
+
+  @doc """
+  The identifier of a source as it can be shown: without the password (or token) that a
+  clone url may hold. Of one without a proper host, which `SourcesFile` refuses but once
+  accepted, only the scheme is left.
+  """
+  @spec shown_identifier(t() | %{identifier: String.t()}) :: String.t()
+  def shown_identifier(%{identifier: identifier}) do
+    case String.split(identifier, "://", parts: 2) do
+      [scheme, _rest] ->
+        if host?(identifier), do: hide_userinfo(identifier), else: scheme <> "://…"
+
+      [_no_url] ->
+        identifier
+    end
+  end
+
+  @doc "A message without the passwords in its urls, by the rule of `shown_identifier/1`."
+  @spec hide_password(String.t()) :: String.t()
+  def hide_password(text),
+    do: text |> hide_userinfo() |> String.replace(@url_without_host, "://…")
+
+  # Up to the last `@`, since a password may hold any character.
+  defp hide_userinfo(text), do: String.replace(text, ~r{://.*@}s, "://…@")
 
   @doc """
   The bare-mirror directory slug for a git source: an explicit `config["mirror_slug"]`

@@ -93,6 +93,8 @@ defmodule RetrievalNode.SourcesFile do
     {"max_age", @git_github}
   ]
 
+  @max_bytes 1_000_000
+  @decode_ms :timer.seconds(10)
   @default_path "sources.toml"
   @always_managed [:git_repo]
   # One optional leading dot (GitHub's org-profile repo is `.github`), then an
@@ -100,6 +102,8 @@ defmodule RetrievalNode.SourcesFile do
   # default mirror slug; GitMirror.mirror_path/1 adds Path.safe_relative/1.
   @name_format ~r/\A\.?[A-Za-z0-9][A-Za-z0-9._-]*\z/
   @url_schemes ~w(https:// http:// ssh:// git:// file://)
+  # For a message, without the `://` that `Source.hide_password/1` looks for.
+  @scheme_names "https, http, ssh, git or file (like https://host/path)"
   # Also keeps the key safe to interpolate into JQL.
   @project_format ~r/\A[A-Z][A-Z0-9_]*\z/
   @drive_id_format ~r/\A[A-Za-z0-9_-]+\z/
@@ -129,9 +133,20 @@ defmodule RetrievalNode.SourcesFile do
   @doc "Reads and validates the file."
   @spec load(Path.t()) :: {:ok, [entry()]} | {:error, String.t()}
   def load(path) do
-    with {:ok, body} <- read(path),
-         {:ok, doc} <- decode(path, body) do
-      parse(doc)
+    with {:ok, body} <- read(path), do: decode(path, body)
+  end
+
+  @doc """
+  Validates the content of the file at `path`. Like every message about the file, an
+  error doesn't show a password written in a url.
+  """
+  @spec decode(Path.t(), binary()) :: {:ok, [entry()]} | {:error, String.t()}
+  def decode(path, body) do
+    with {:ok, doc} <- toml(path, body),
+         {:ok, entries} <- parse(doc) do
+      {:ok, entries}
+    else
+      {:error, message} -> {:error, Source.hide_password(message)}
     end
   end
 
@@ -147,9 +162,13 @@ defmodule RetrievalNode.SourcesFile do
 
   @doc """
   What `apply/1` would do, without writing anything. Errors when an added
-  entry's name is already the mirror slug of an existing git source.
+  entry's name is already the mirror slug of an existing git source, and without any
+  entry: an empty file is more likely a mistake than the wish to deactivate everything.
   """
   @spec plan([entry()]) :: {:ok, [change()]} | {:error, String.t()}
+  def plan([]),
+    do: {:error, "no sources in the file (to stop syncing one, set `active = false`)"}
+
   def plan(entries) do
     managed = Enum.uniq(@always_managed ++ Enum.map(entries, & &1.source_type))
     existing = Repo.all(from s in Source, where: s.source_type in ^managed)
@@ -223,7 +242,7 @@ defmodule RetrievalNode.SourcesFile do
     state = if s.active, do: "active", else: "inactive"
 
     {:error,
-     "name #{inspect(e.name)} is already the mirror slug of #{s.identifier} " <>
+     "name #{inspect(e.name)} is already the mirror slug of #{Source.shown_identifier(s)} " <>
        "(#{state}); a changed url is a new source, so give it a new name"}
   end
 
@@ -233,13 +252,36 @@ defmodule RetrievalNode.SourcesFile do
   same transaction, so a failed enqueue rolls the source writes back. A source
   with `policy: :deny` is written but not enqueued. Requires a running Oban instance.
   """
-  @spec apply([entry()]) :: {:ok, [change()]} | {:error, term()}
+  @spec apply([entry()]) :: {:ok, [change()]} | {:error, String.t()}
   def apply(entries) do
-    with {:ok, changes} <- plan(entries),
-         {:ok, _} <- Repo.transaction(fn -> Enum.each(changes, &write_and_enqueue!/1) end) do
-      {:ok, changes}
+    case Repo.transaction(fn -> plan_and_write!(entries) end) do
+      {:ok, changes} -> {:ok, changes}
+      {:error, message} when is_binary(message) -> {:error, message}
+      {:error, reason} -> {:error, not_written(reason)}
+    end
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error, Ecto.StaleEntryError] ->
+      {:error, not_written(error)}
+  end
+
+  # One at a time, with the plan: `mix rn.sources` can run beside the server.
+  defp plan_and_write!(entries) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtext('sources_file'))")
+
+    case plan(entries) do
+      {:ok, changes} ->
+        Enum.each(changes, &write_and_enqueue!/1)
+        changes
+
+      {:error, message} ->
+        Repo.rollback(message)
     end
   end
+
+  # Only the kind of error: a changeset, like the message of some exceptions, holds the
+  # whole source, its url included.
+  defp not_written(%struct{}), do: "not written to the database (#{inspect(struct)})"
+  defp not_written(_reason), do: "not written to the database"
 
   defp write_and_enqueue!(change) do
     case write(change) do
@@ -257,7 +299,8 @@ defmodule RetrievalNode.SourcesFile do
       active: e.active,
       config: put_config(%{}, e)
     })
-    |> Repo.insert()
+    # The log would hold the url.
+    |> Repo.insert(log: false)
   end
 
   defp write({:update, s, e}) do
@@ -310,10 +353,12 @@ defmodule RetrievalNode.SourcesFile do
 
   @doc "One human-readable line for a planned or applied change."
   @spec describe_change(change()) :: String.t()
-  def describe_change({:add, e}),
+  def describe_change(change), do: change |> describe() |> Source.hide_password()
+
+  defp describe({:add, e}),
     do: "+ #{e.name} (#{e.identifier})#{if e.active, do: ", first sync", else: ", inactive"}"
 
-  def describe_change({:update, s, e} = change) do
+  defp describe({:update, s, e} = change) do
     diffs =
       [
         s.identifier != e.identifier &&
@@ -328,15 +373,15 @@ defmodule RetrievalNode.SourcesFile do
     "~ #{e.name}: #{Enum.join(diffs, ", ")}"
   end
 
-  def describe_change({:deactivate, %{source_type: :drive_folder} = s}) do
+  defp describe({:deactivate, %{source_type: :drive_folder} = s}) do
     "- #{s.name} (#{s.identifier}): replaced by [drive], deactivated. Its chunks are kept and " <>
       "stay searchable next to the same Docs indexed by [drive]"
   end
 
-  def describe_change({:deactivate, s}),
+  defp describe({:deactivate, s}),
     do: "- #{s.name}: not in file, deactivated (chunks kept)"
 
-  def describe_change({:unchanged, s}), do: "= #{s.name}"
+  defp describe({:unchanged, s}), do: "= #{s.name}"
 
   defp config_diff(_source, %{config: _scope}), do: "new scope"
 
@@ -381,10 +426,18 @@ defmodule RetrievalNode.SourcesFile do
   # sobelow: `path` is the operator's SOURCES_FILE / sources.toml (or the
   # `mix rn.sources --file` argument), never request input.
   # sobelow_skip ["Traversal.FileModule"]
-  defp read(path) do
-    case File.read(path) do
-      {:ok, body} ->
-        {:ok, body}
+  @doc "The content of the file, which must be an ordinary one: reading a pipe never ends."
+  @spec read(Path.t()) :: {:ok, binary()} | {:error, String.t()}
+  def read(path) do
+    with {:ok, %{type: :regular, size: size}} when size <= @max_bytes <- File.stat(path),
+         {:ok, body} when byte_size(body) <= @max_bytes <- read_start(path) do
+      {:ok, body}
+    else
+      {:ok, too_large} when is_binary(too_large) or too_large.type == :regular ->
+        {:error, "cannot read #{path}: larger than 1 MB"}
+
+      {:ok, %{type: type}} ->
+        {:error, "cannot read #{path}: not a file but a #{type}"}
 
       {:error, :enoent} ->
         {:error, "cannot read #{path}: no such file (start from sources.example.toml)"}
@@ -394,11 +447,60 @@ defmodule RetrievalNode.SourcesFile do
     end
   end
 
-  defp decode(path, body) do
-    case Toml.decode(body) do
-      {:ok, doc} -> {:ok, doc}
-      {:error, {:invalid_toml, reason}} -> {:error, "#{path}: #{reason}"}
-      {:error, reason} -> {:error, "#{path}: #{inspect(reason)}"}
+  # No more than it takes to see that it is too large: it can grow at any time.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp read_start(path) do
+    case File.open(path, [:read, :binary], &IO.binread(&1, @max_bytes + 1)) do
+      {:ok, :eof} -> {:ok, ""}
+      {:ok, {:error, reason}} -> {:error, reason}
+      result -> result
+    end
+  end
+
+  defp toml(path, body) do
+    if String.valid?(body) do
+      case decode_toml(body) do
+        {:ok, doc} -> {:ok, doc}
+        {:error, {:invalid_toml, reason}} -> {:error, "#{path}: #{invalid_toml(reason)}"}
+        {:error, _reason} -> {:error, "#{path}: not valid TOML"}
+      end
+    else
+      {:error, "#{path}: not UTF-8 text"}
+    end
+  end
+
+  # In a process of its own, because the library crashes on some input (like an escape
+  # that isn't hexadecimal), which would take the caller along and quote the file in the
+  # reason. The result is the exit reason, which nobody logs.
+  defp decode_toml(body) do
+    {pid, ref} =
+      spawn_monitor(fn ->
+        result =
+          try do
+            Toml.decode(body)
+          rescue
+            _error -> {:error, :crashed}
+          end
+
+        exit({__MODULE__, result})
+      end)
+
+    receive do
+      {:DOWN, ^ref, :process, _pid, {__MODULE__, result}} -> result
+      {:DOWN, ^ref, :process, _pid, _reason} -> {:error, :crashed}
+    after
+      @decode_ms ->
+        Process.demonitor(ref, [:flush])
+        Process.exit(pid, :kill)
+        {:error, :timeout}
+    end
+  end
+
+  # Only where: the library's message quotes what it found there.
+  defp invalid_toml(reason) do
+    case Regex.run(~r/ on line (\d+)/, reason) do
+      [_, line] -> "not valid TOML, see line #{line}"
+      nil -> "not valid TOML"
     end
   end
 
@@ -480,7 +582,13 @@ defmodule RetrievalNode.SourcesFile do
         {:error, "invalid name #{inspect(name)}"}
 
       not Enum.any?(@url_schemes, &String.starts_with?(url, &1)) ->
-        {:error, "invalid url #{inspect(url)}"}
+        # Not quoted: without a known scheme a password in it can't be told apart.
+        {:error, "invalid url for #{inspect(name)}, its scheme must be #{@scheme_names}"}
+
+      not Source.host?(url) ->
+        {:error,
+         "invalid url for #{inspect(name)}, it needs a host, with nothing after it but a port, " <>
+           "and a password can only be in an https one (with / as %2F)"}
 
       not PathFilter.valid?(Map.get(item, "exclude", [])) ->
         {:error, "`exclude` must be a list of path patterns"}
@@ -641,16 +749,28 @@ defmodule RetrievalNode.SourcesFile do
       not is_boolean(active) ->
         {:error, "`active` must be true or false"}
 
+      not (storable?(identifier) and storable?(name)) ->
+        {:error, "longer than 255 characters, or with a control character"}
+
       true ->
         {:ok, %{source_type: source_type, identifier: identifier, name: name, active: active}}
     end
   end
+
+  # In the columns they are for.
+  defp storable?(text),
+    do: String.length(text) <= 255 and not String.match?(text, ~r/[[:cntrl:]]/)
+
+  defp names(entries, url),
+    do: Enum.map_join(for(e <- entries, e.identifier == url, do: e.name), ", ", &inspect/1)
 
   defp unique(entries, key, label) do
     case entries
          |> Enum.frequencies_by(&Map.fetch!(&1, key))
          |> Enum.find(fn {_, n} -> n > 1 end) do
       nil -> :ok
+      # Not quoted: a password in it can't always be told apart.
+      {url, _} when label == "url" -> {:error, "duplicate url of #{names(entries, url)}"}
       {value, _} -> {:error, "duplicate #{label} #{inspect(value)}"}
     end
   end

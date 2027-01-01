@@ -53,6 +53,41 @@ defmodule RetrievalNode.SourcesFileTest do
                SourcesFile.load("/nope/sources.toml")
     end
 
+    test "says what is wrong without quoting the file, which may hold a password" do
+      git = &~s([[git]]\nname = "#{&1}"\nurl = "#{&2}"\n)
+
+      for {body, message} <- [
+            {~s([[git]]\nname = "a"\nurl = "https://me:s3cret@h/a\n), "line 3"},
+            {~s([[git]]\nname = "a" "https://me:s3cret@h/a"\n), "line 2"},
+            {~s([[git]]\nurl = "https://me:x"s3cret@h/a"\n), "line 2"},
+            {git.("a", "https://me:x's3cret@h/a") <> git.("b", "https://me:x's3cret@h/a"),
+             "duplicate url"},
+            {git.("https://me:s3cret@h/a", "https://h"), "invalid name"},
+            {git.("a", "https://" <> String.duplicate("s3cret", 50)), "longer than 255"},
+            {git.("a", "https://h/s3cret\\u0000"), "control character"},
+            {git.("a", "https://me:s3cret"), "invalid url"},
+            {git.("a", "https://me:s3cret/h/a"), "invalid url"},
+            {git.("a", "https://"), "invalid url"},
+            {git.("a", "https:///a.git"), "invalid url"},
+            {git.("a", "ssh://git@/a.git"), "invalid url"},
+            {git.("a", "file://"), "invalid url"},
+            {git.("a", "https://[dead]/a.git"), "invalid url"},
+            {git.("a", "https://me:s3/cret@h/a"), "invalid url"},
+            {git.("a", "ssh://me:s3cret@h/a"), "invalid url"},
+            {git.("a", "git://me:s3cret@h/a"), "invalid url"},
+            {git.("a", "https://u@[abc:deadbeef]:1/a.git"), "invalid url"},
+            {~s([[git]]\nname = "a"\nurl = "file:me:s3cret://x@h"\n), "invalid url"},
+            {~s([[git]]\nname = "a"\nurl = "x://me:s3cret@h"\n), "invalid url"},
+            {~s([git]\ntoken = "s3cret"\n), "array of tables"},
+            {~S(url = "https://me:\Us3cret12@h"), "not valid TOML"},
+            {"url = \"https://me:s3cret@h\xFF\"", "not UTF-8"}
+          ] do
+        assert {:error, error} = SourcesFile.decode("/config/sources.toml", body)
+        assert error =~ message
+        refute error =~ "s3cret"
+      end
+    end
+
     test "rejects invalid entries with their position" do
       assert {:error, "[[git]] #1: `name` and `url` are required strings"} =
                SourcesFile.parse(%{"git" => [%{"name" => "adr"}]})
@@ -60,7 +95,7 @@ defmodule RetrievalNode.SourcesFileTest do
       assert {:error, "[[git]] #2: invalid name \"../etc\""} =
                SourcesFile.parse(%{"git" => [git("adr", @url_a), git("../etc", @url_b)]})
 
-      assert {:error, "[[git]] #1: invalid url \"ext::sh -c id\""} =
+      assert {:error, "[[git]] #1: invalid url for \"adr\", " <> _} =
                SourcesFile.parse(%{"git" => [git("adr", "ext::sh -c id")]})
 
       assert {:error, "[[git]] #1: unknown key(s) branch"} =
@@ -70,11 +105,28 @@ defmodule RetrievalNode.SourcesFileTest do
                SourcesFile.parse(%{"git" => [git("adr", @url_a, %{"active" => "no"})]})
     end
 
+    test "an scp-like url is refused with the schemes there are" do
+      body = ~s([[git]]\nname = "a"\nurl = "git@github.com:o/a.git"\n)
+      assert {:error, error} = SourcesFile.decode("/config/sources.toml", body)
+
+      assert error ==
+               "[[git]] #1: invalid url for \"a\", its scheme must be https, http, ssh, git " <>
+                 "or file (like https://host/path)"
+    end
+
+    test "takes every usual form of url" do
+      for url <-
+            ~w(https://h/a https://h:8443/a https://me:p:w%2Fd@h:1/a https://h/@scope/a file:///srv/a@v1+b.git https://@h/a
+                    ssh://git@h:22/~me/a.git ssh://git@[::1]:22/a https://[2001:db8:0:0:0:0:0:1]/a git://h/a file:///srv/a:b.git) do
+        assert {:ok, [%{identifier: ^url}]} = SourcesFile.parse(%{"git" => [git("a", url)]})
+      end
+    end
+
     test "rejects duplicate names and urls" do
       assert {:error, "duplicate name \"adr\""} =
                SourcesFile.parse(%{"git" => [git("adr", @url_a), git("adr", @url_b)]})
 
-      assert {:error, "duplicate url " <> _} =
+      assert {:error, "duplicate url of \"adr\", \"other\""} =
                SourcesFile.parse(%{"git" => [git("adr", @url_a), git("other", @url_a)]})
     end
 
@@ -165,7 +217,10 @@ defmodule RetrievalNode.SourcesFileTest do
           identifier: "CLOUD"
         })
 
-      assert {:ok, []} = SourcesFile.apply([])
+      {:ok, entries} =
+        SourcesFile.parse(%{"git" => [%{"name" => "x", "url" => "https://h/x.git"}]})
+
+      assert {:ok, [{:add, _}]} = SourcesFile.apply(entries)
       assert %{active: true} = Repo.get!(Source, jira.id)
     end
   end
@@ -250,7 +305,7 @@ defmodule RetrievalNode.SourcesFileTest do
         assert message =~ "must be an array of tables"
 
         assert {:error, "duplicate " <> rest} = parse.([table(t, t.a, %{}), table(t, t.a, %{})])
-        assert rest =~ inspect(t.a) or rest =~ "name"
+        assert rest =~ inspect(t.a) or rest =~ "name" or rest =~ "url of"
       end
     end
   end
@@ -283,10 +338,36 @@ defmodule RetrievalNode.SourcesFileTest do
       end
     end
 
-    test "an empty file only retires git sources" do
+    test "a file without any source changes nothing" do
       seed_all!()
-      drive_source!("f-1")
-      assert {:ok, [{:deactivate, %{source_type: :git_repo}}]} = SourcesFile.apply([])
+      assert {:error, "no sources in the file" <> _} = SourcesFile.plan([])
+      assert {:error, "no sources in the file" <> _} = SourcesFile.apply([])
+      assert Enum.filter(Repo.all(Source), &(not &1.active)) == []
+    end
+
+    test "only an ordinary file is read", %{test: test} do
+      path = Path.join(System.tmp_dir!(), "#{:erlang.phash2(test)}-#{System.os_time()}")
+      {_, 0} = System.cmd("mkfifo", [path])
+      on_exit(fn -> File.rm(path) end)
+      assert {:error, message} = SourcesFile.load(path)
+      assert message =~ "not a file"
+    end
+
+    test "a file that is too large is refused, also when that shows only while reading" do
+      path = Path.join(System.tmp_dir!(), "large-#{System.os_time()}")
+      on_exit(fn -> File.rm(path) end)
+      File.write!(path, String.duplicate("#", 1_000_000))
+      assert {:ok, body} = SourcesFile.read(path)
+      assert byte_size(body) == 1_000_000
+      File.write!(path, "#", [:append])
+      assert {:error, message} = SourcesFile.read(path)
+      assert message =~ "larger than 1 MB"
+
+      # Linux says that this one is empty.
+      with {:ok, %{size: 0}} <- File.stat("/proc/kallsyms") do
+        assert {:error, message} = SourcesFile.read("/proc/kallsyms")
+        assert message =~ "larger than 1 MB"
+      end
     end
   end
 

@@ -38,8 +38,7 @@ defmodule Mix.Tasks.Rn.Sources do
     changes =
       case result do
         {:ok, changes} -> changes
-        {:error, msg} when is_binary(msg) -> Mix.raise("#{path}: #{msg}")
-        {:error, reason} -> Mix.raise("could not apply #{path}: #{inspect(reason)}")
+        {:error, msg} -> Mix.raise("could not apply #{path}: #{msg}")
       end
 
     Mix.shell().info(

@@ -5,6 +5,8 @@ defmodule RetrievalNode.Application do
 
   use Application
 
+  alias RetrievalNode.SourcesFile.Watcher
+
   @impl true
   def start(_type, _args) do
     children =
@@ -54,7 +56,10 @@ defmodule RetrievalNode.Application do
           {RetrievalNode.MCP.Server, transport: {:streamable_http, start: mcp_server_start?()}},
           # The vagus-memory server, mounted at /memory/mcp; same switch.
           {RetrievalNode.Memory.MCP.Server,
-           transport: {:streamable_http, start: mcp_server_start?()}},
+           transport: {:streamable_http, start: mcp_server_start?()}}
+        ] ++
+        sources_watcher() ++
+        [
           # Start to serve requests, typically the last entry
           RetrievalNodeWeb.Endpoint
         ]
@@ -71,6 +76,11 @@ defmodule RetrievalNode.Application do
   def config_change(changed, _new, removed) do
     RetrievalNodeWeb.Endpoint.config_change(changed, removed)
     :ok
+  end
+
+  # Applies sources.toml, which queues syncs: after Oban.
+  defp sources_watcher do
+    if path = Watcher.path(), do: [{Watcher, path: path}], else: []
   end
 
   # The embedding serving sub-tree loads a ~1.2 GB model and JIT-compiles it —

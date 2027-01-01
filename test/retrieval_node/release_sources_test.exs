@@ -1,7 +1,9 @@
 defmodule RetrievalNode.ReleaseSourcesTest do
   # Covers sync_sources/1 only: apply_sources/1's boot half rewrites global
   # application env, so it is exercised against a real release instead.
-  use RetrievalNode.DataCase, async: true
+  # async: false: the sandbox holds the lock of `SourcesFile.apply/1` until a test ends,
+  # so beside SourcesFileTest, with the same url, the two could wait for each other.
+  use RetrievalNode.DataCase, async: false
   use Oban.Testing, repo: RetrievalNode.Repo
 
   import ExUnit.CaptureIO
@@ -41,6 +43,15 @@ defmodule RetrievalNode.ReleaseSourcesTest do
     end
 
     assert Repo.aggregate(Source, :count, :id) == 0
+  end
+
+  @tag :tmp_dir
+  test "a file without sources deactivates nothing", %{tmp_dir: dir} do
+    Repo.insert!(%Source{source_type: :git_repo, name: "adr", identifier: @url})
+    path = write!(dir, "# nothing yet\n")
+
+    assert capture_io(fn -> Release.sync_sources(path) end) =~ "no sources in it"
+    assert Repo.get_by!(Source, identifier: @url).active
   end
 
   test "raises when the file is missing" do

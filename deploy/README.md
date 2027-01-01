@@ -213,6 +213,21 @@ the server. A failure in either step stops the container before the server
 starts. There is no authentication: publish the port only on a network you
 trust.
 
+### Changing the sources
+
+The running server applies `sources.toml` within about 20 seconds after it was
+changed: no restart is needed. A source that is no longer listed is deactivated and
+keeps what was indexed. A file that is missing, invalid or lists no source changes
+nothing: the reason is in the log and on the Sources page, and the sources stay as
+they are until the file is fixed. (On a *start*, an invalid file stops the container.)
+
+Mount the **directory** for this, as `./config:/config:ro` with the file in it. With
+the file itself mounted, the container keeps seeing the old one when an editor saves
+by replacing it, as most do, until it is restarted.
+
+Outside the container, set `SOURCES_FILE` to have the server apply the file.
+Otherwise apply it yourself.
+
 ### What is in the image
 
 The release under `/app` with its tree-sitter grammars, `git`, `gitleaks`,
@@ -230,7 +245,7 @@ healthcheck (`/healthz`) has a 20 minute start period.
 | `PHX_HOST` | `localhost` | Host name clients use to reach the server. |
 | `DATA_DIR` | `/data` | What the app writes itself: the generated secret and `secrets.toml`. |
 | `PORT` | `4000` | HTTP port inside the container. |
-| `SOURCES_FILE` | `/config/sources.toml` | Applied on every start; skipped if absent. |
+| `SOURCES_FILE` | `/config/sources.toml` | Applied on every start, and when it [changes](#changing-the-sources). |
 | `SKIP_MIGRATIONS` | unset | `true` or `1` to not migrate on start. |
 | `EMBEDDING_ENDPOINT` | unset | External llama-server for embeddings. |
 | `SETTINGS_WRITABLE` | unset (read-only) | `true` to allow changes on the [settings page](#settings-page), to anyone who can open it. |
@@ -403,7 +418,8 @@ scope `https://www.googleapis.com/auth/drive.readonly`, and for label filters
 - `/data`: mirrors, models, the generated secret and `secrets.toml`, the
   credentials stored by the app (mode 0600, not encrypted). A bind mount here
   must be writable by uid 10001.
-- `/config/sources.toml`: the source list, read-only.
+- `/config/sources.toml`: the source list, read-only. Mount its directory to
+  [change it](#changing-the-sources) without a restart.
 
 Postgres holds the index and is backed up separately.
 
