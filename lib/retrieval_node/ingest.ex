@@ -9,6 +9,7 @@ defmodule RetrievalNode.Ingest do
   """
   import Ecto.Query
 
+  alias RetrievalNode.GitHub
   alias RetrievalNode.Graph.{Entity, EntityEdge, EntityMention}
   alias RetrievalNode.Ingest.{GitHubDocs, PendingChunks, Scrubber, SourceOwner}
   alias RetrievalNode.Ingest.Workers.RepoSync
@@ -148,25 +149,23 @@ defmodule RetrievalNode.Ingest do
 
   @doc """
   The releases indexed for a git repo slug, latest published first, up to `limit`. With
-  `pr`, those whose text lists that pull request. `id` is what `document/2` takes.
-
-  A release's pull requests are only in its text, as `Ingest.Releases` renders them: a
-  line `- #12 Title` each. The same line in the notes counts too.
+  `pr`, those whose text names that pull request (see `names/2`). `id` is what
+  `document/2` takes.
   """
   @spec releases(String.t(), pos_integer() | nil, pos_integer()) ::
           {:ok, %{releases: [release()], truncated: boolean()}} | {:error, :repo_not_found}
   def releases(repo, pr, limit) do
-    case for(s <- git_sources(), Source.mirror_slug(s) == repo, do: s.id) do
-      [] ->
+    case Enum.find(git_sources(), &(Source.mirror_slug(&1) == repo)) do
+      nil ->
         {:error, :repo_not_found}
 
-      source_ids ->
+      source ->
         # Each chunk of a release has its metadata, so any will do.
         each =
           from c in Chunk,
-            where: c.source_id in ^source_ids,
+            where: c.source_id == ^source.id,
             where: ^GitHubDocs.under("releases"),
-            where: ^lists(pr),
+            where: ^names(source, pr),
             distinct: fragment("?->>'path'", c.metadata),
             select: %{metadata: c.metadata}
 
@@ -187,9 +186,27 @@ defmodule RetrievalNode.Ingest do
     end
   end
 
-  # `(?n)`: `^` and `$` are those of a line.
-  defp lists(nil), do: true
-  defp lists(pr), do: dynamic([c], fragment("? ~ ?", c.content, ^"(?n)^- ##{pr}( |$)"))
+  # A release's pull requests are only in its text. `Ingest.Releases` lists those it finds
+  # in the commits, a line `- #12 Title` each. The notes that GitHub generates link them,
+  # and are all there is of one that was merged by rebase. `(?in)`: in any case, and `^`
+  # and `$` are those of a line.
+  defp names(_source, nil), do: true
+
+  defp names(source, pr) do
+    line = "^- ##{pr}( |$)"
+
+    pattern =
+      case GitHub.repo(source.identifier) do
+        {owner, name} ->
+          path = Regex.escape("github.com/#{owner}/#{name}/pull/#{pr}")
+          "(?in)(#{line}|#{path}([^0-9]|$))"
+
+        nil ->
+          "(?in)#{line}"
+      end
+
+    dynamic([c], fragment("? ~ ?", c.content, ^pattern))
+  end
 
   defp release(metadata) do
     %{

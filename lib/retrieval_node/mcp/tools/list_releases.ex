@@ -1,7 +1,8 @@
 defmodule RetrievalNode.MCP.Tools.ListReleases do
   @moduledoc """
   List the GitHub releases indexed for a repo, latest published first, pre-releases
-  included. With `pr`, only those that list that pull request: "which release has #123?".
+  included. With `pr`, only those whose text names that pull request: "which
+  release has #123?".
 
   Returns `{repo, releases, truncated}`. Each of the `releases` is `{id, release, url,
   published_at, author, prerelease}`, where `release` is the tag. Its title, its notes and
@@ -9,9 +10,13 @@ defmodule RetrievalNode.MCP.Tools.ListReleases do
   `get_document`. `truncated` tells that there are more than `limit`. A tag that looks like
   a secret is `[REDACTED]`, and its `url` is null.
 
-  Only repos set up to index releases have any, as of the last sync. An empty list for a
-  `pr` doesn't prove that it wasn't released: a release lists at most 300 pull requests,
-  and some have no list.
+  Only repos set up to index releases have any, as of the last sync, and perhaps not the
+  oldest ones.
+
+  A release names a pull request if it has a line `- #123 …` or a link to it. That is
+  mostly one it shipped, but the notes or a commit may name another: to be sure, read its
+  text. No release for a `pr` doesn't prove that it wasn't released: the lists come from
+  the commit messages, which may lack the number (merged by rebase), and are cut at 300.
   """
   use Anubis.Server.Component, type: :tool
 
@@ -21,10 +26,12 @@ defmodule RetrievalNode.MCP.Tools.ListReleases do
 
   @default_limit 30
   @max_limit 500
+  # Of a 32-bit integer. The number goes into a pattern, whose length Postgres limits.
+  @max_pr 2_147_483_647
 
   schema do
     field(:repo, :string, required: true, description: "Repo slug (see list_repos)")
-    field(:pr, :integer, description: "A pull request's number: only the releases that list it")
+    field(:pr, :integer, description: "A pull request's number: only the releases that name it")
 
     field(:limit, :integer,
       description: "How many to return, 1 to #{@max_limit} (default #{@default_limit})"
@@ -47,7 +54,7 @@ defmodule RetrievalNode.MCP.Tools.ListReleases do
   end
 
   defp pull_request(nil), do: :ok
-  defp pull_request(pr) when is_integer(pr) and pr > 0, do: :ok
+  defp pull_request(pr) when pr in 1..@max_pr, do: :ok
   defp pull_request(_pr), do: {:error, "pr must be a pull request's number"}
 
   defp limit(limit) when limit in 1..@max_limit, do: :ok

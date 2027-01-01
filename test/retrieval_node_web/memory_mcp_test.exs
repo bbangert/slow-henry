@@ -284,6 +284,28 @@ defmodule RetrievalNodeWeb.MemoryMCPTest do
       assert {_status, %{"error" => %{"message" => _}}} = call.(%{"repo" => "x"})
     end
 
+    test "list_releases takes numbers over /mcp, and needs only a repo" do
+      tool = Enum.find(tools("/mcp"), &(&1["name"] == "list_releases"))
+      assert %{"required" => ["repo"], "properties" => properties} = tool["inputSchema"]
+      assert properties |> Map.keys() |> Enum.sort() == ~w(limit pr repo)
+
+      call = fn args ->
+        rpc("/mcp", "tools/call", %{"name" => "list_releases", "arguments" => args})
+      end
+
+      for args <- [%{}, %{"pr" => 12, "limit" => 5}] do
+        assert {200, %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}}} =
+                 call.(Map.put(args, "repo", "acme/none"))
+
+        assert text =~ "repo not found"
+      end
+
+      assert {200, %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}}} =
+               call.(%{"repo" => "acme/none", "pr" => 0})
+
+      assert text =~ "pr must be"
+    end
+
     test "GET /memory/mcp is 405" do
       conn = get(build_conn(), "/memory/mcp")
       assert conn.status == 405

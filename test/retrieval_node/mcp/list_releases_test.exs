@@ -5,11 +5,14 @@ defmodule RetrievalNode.MCP.ListReleasesTest do
   alias RetrievalNode.Ingest.{FileIngest, GitHubDocs, PendingChunks}
   alias RetrievalNode.MCP.Tools.{GetDocument, ListReleases}
   alias RetrievalNode.Repo
-  alias RetrievalNode.Retrieval.{PendingChunk, Source}
+  alias RetrievalNode.Retrieval.{Chunk, PendingChunk, Source}
 
   defp source(name, attrs \\ %{}) do
     Repo.insert!(
-      struct!(%Source{source_type: :git_repo, name: name, identifier: "git:#{name}"}, attrs)
+      struct!(
+        %Source{source_type: :git_repo, name: name, identifier: "https://github.com/#{name}.git"},
+        attrs
+      )
     )
   end
 
@@ -87,9 +90,9 @@ defmodule RetrievalNode.MCP.ListReleasesTest do
     for pr <- 1..300, do: assert(tags(%{repo: "acme/app", pr: pr}) == ["v1"])
   end
 
-  test "with pr, only the releases that list it" do
+  test "with pr, only the releases that list it in a line of its own" do
     source = source("acme/app")
-    pulls = &"# R\n\nSee #77.\n\n## Pull requests\n\n#{&1}"
+    pulls = &"# R\n\nSee #77.\n\n* #77 x\n  - #77 y\n\n## Pull requests\n\n#{&1}"
     index(source, 1, "v1", "2026-01-01T00:00:00Z", pulls.("- #12 Fix login\n- #7"))
     index(source, 2, "v2", "2026-02-01T00:00:00Z", pulls.("- #123 Like #12\n- #5 x - #12 y"))
     index(source, 3, "v3", "2026-03-01T00:00:00Z", pulls.("- #12 Fix login"))
@@ -102,16 +105,58 @@ defmodule RetrievalNode.MCP.ListReleasesTest do
     assert ok(%{repo: "acme/app", pr: 1})["releases"] == []
   end
 
+  test "with pr, also the releases whose notes link it, in the repo's own name" do
+    source = source("acme/my.app")
+    link = &"* Fix by @bob in https://github.com/#{&1}"
+    index(source, 1, "v1", "2026-01-01T00:00:00Z", link.("Acme/my.app/pull/30"))
+    index(source, 2, "v2", "2026-02-01T00:00:00Z", link.("acme/my.app/pull/30)\n\nEnd."))
+    index(source, 3, "v3", "2026-03-01T00:00:00Z", link.("acme/my.app/pull/301"))
+    index(source, 4, "v4", "2026-04-01T00:00:00Z", link.("acme/myxapp/pull/30"))
+    index(source, 5, "v5", "2026-05-01T00:00:00Z", link.("acme/my.app/issues/30"))
+
+    assert tags(%{repo: "acme/my.app", pr: 30}) == ["v2", "v1"]
+  end
+
+  # Without the pipeline, which starts a scan for each.
+  defp insert(source, id, tag, published_at) do
+    Repo.insert!(%Chunk{
+      source_id: source.id,
+      source_type: :git_repo,
+      chunk_key: "k#{id}",
+      content_hash: "h",
+      content: "x",
+      context_breadcrumb: "",
+      metadata: %{
+        "path" => GitHubDocs.path("releases", id),
+        "release" => tag,
+        "published_at" => published_at,
+        "author" => "alice"
+      }
+    })
+  end
+
   test "limit counts releases, and truncated tells of more" do
     source = source("acme/app")
-    for n <- 1..31, do: index(source, n, "v#{n}", "2026-01-#{String.pad_leading("#{n}", 2, "0")}")
+
+    for n <- 1..31,
+        do: insert(source, n, "v#{n}", "2026-01-#{String.pad_leading("#{n}", 2, "0")}T00:00:00Z")
 
     assert %{"truncated" => true, "releases" => releases} = ok(%{repo: "acme/app"})
     assert length(releases) == 30
-    assert %{"truncated" => true} = ok(%{repo: "acme/app", limit: 2})
-    assert tags(%{repo: "acme/app", limit: 2}) == ["v31", "v30"]
+    assert %{"truncated" => true} = ok(%{repo: "acme/app", limit: 1})
+    assert tags(%{repo: "acme/app", limit: 1}) == ["v31"]
     assert %{"truncated" => false, "releases" => all} = ok(%{repo: "acme/app", limit: 31})
     assert length(all) == 31
+    assert length(tags(%{repo: "acme/app", limit: 500})) == 31
+  end
+
+  test "releases of the same second or the same redacted tag are all listed, in a set order" do
+    source = source("acme/app")
+    for n <- 1..3, do: insert(source, n, "pkg-#{n}", "2026-01-01T00:00:00Z")
+    for n <- 4..5, do: insert(source, n, "[REDACTED]", "2025-01-0#{n}T00:00:00Z")
+
+    assert tags(%{repo: "acme/app"}) == ["pkg-3", "pkg-2", "pkg-1", "[REDACTED]", "[REDACTED]"]
+    assert tags(%{repo: "acme/app", limit: 1}) == ["pkg-3"]
   end
 
   test "a release without a date comes last, and one whose tag was redacted has no url" do
@@ -163,7 +208,10 @@ defmodule RetrievalNode.MCP.ListReleasesTest do
   test "bad arguments are refused" do
     assert err(%{repo: " "}) =~ "repo must not be blank"
     assert err(%{repo: "a\0b"}) =~ "invalid repo"
-    for pr <- [0, -1, "1"], do: assert(err(%{repo: "a", pr: pr}) =~ "pr must be")
+
+    for pr <- [0, -1, "1", 2_147_483_648, Integer.pow(10, 100_000)],
+        do: assert(err(%{repo: "a", pr: pr}) =~ "pr must be")
+
     for limit <- [0, 501, "5"], do: assert(err(%{repo: "a", limit: limit}) =~ "limit must be")
   end
 end
