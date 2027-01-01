@@ -477,29 +477,30 @@ defmodule RetrievalNode.Ingest.Workers.DriveSyncTest do
       assert due_in(source) == 24
     end
 
-    test "a Doc whose row the owner gave up on is staged again", %{source: source} do
-      indexed!(source, "a", %{"modified_time" => @old})
+    # The owner may be at it, or have given up: neither outcome is counted on.
+    test "a row at its last attempt settles nothing about its Doc" do
+      for status <- ["raw", "deleted"], chunk? <- [true, false], in_scope? <- [true, false] do
+        source = source!(%{"my_drive" => true})
+        passed!(source)
+        if chunk?, do: indexed!(source, "a")
 
-      Repo.insert!(%PendingChunk{
-        source: "drive",
-        source_id: source.id,
-        source_type: "drive_folder",
-        natural_key: "drive:a",
-        content_hash: "h",
-        attempts: SourceOwner.max_file_attempts(),
-        metadata: %{"doc_id" => "a", "name" => "Doc a", "modified_time" => @new}
-      })
+        Repo.insert!(%PendingChunk{
+          source: "drive",
+          source_id: source.id,
+          source_type: "drive_folder",
+          natural_key: "drive:a",
+          status: status,
+          content_hash: if(status == "raw", do: "h"),
+          attempts: SourceOwner.max_file_attempts(),
+          metadata: %{"doc_id" => "a", "name" => "Doc a", "modified_time" => @new}
+        })
 
-      drive([doc("a")])
-      assert {:ok, _} = run(source)
-      assert staged(source, "raw") == ["drive:a", "drive:a"]
-
-      # Or the owner is at its last attempt: what goes away meanwhile is dropped.
-      Repo.delete_all(from p in PendingChunk, where: p.attempts == 0)
-      Repo.delete_all(Chunk)
-      drive([], changes: feed([removed("a")]))
-      assert {:ok, _} = run(source)
-      assert staged(source, "deleted") == ["drive:a"]
+        drive([], changes: feed([if(in_scope?, do: doc("a"), else: removed("a"))]))
+        assert {:ok, _} = run(source)
+        expected = if in_scope?, do: "raw", else: "deleted"
+        newest = from p in PendingChunk, where: p.source_id == ^source.id and p.attempts == 0
+        assert [%{status: ^expected}] = Repo.all(newest)
+      end
     end
   end
 
