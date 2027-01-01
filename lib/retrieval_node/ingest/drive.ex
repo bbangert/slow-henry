@@ -73,19 +73,49 @@ defmodule RetrievalNode.Ingest.Drive do
     }
   end
 
-  @doc "Export a Google Doc as markdown text, or `{:snooze, seconds}` when rate limited."
+  # Drive renders an export on the fly: a long Doc takes well over Req's 15 s.
+  # `receive_timeout` alone only bounds each wait for data, not the whole.
+  @export_timeout :timer.minutes(2)
+
+  # An image's alt text: escaped characters, balanced brackets, no blank line.
+  @alt ~S/((?:\\.|\[[^\[\]\n]*\]|[^\[\]\\\n]|\n(?![ \t]*\n))*+)/
+
+  @doc """
+  Export a Google Doc as markdown text without its images, or
+  `{:snooze, seconds}` when rate limited.
+  """
   @spec export_doc(String.t()) :: {:ok, String.t()} | {:snooze, pos_integer()} | {:error, term()}
   def export_doc(file_id) do
     case get(
            # Encode the id as a single path segment — it comes from a Drive API
            # response, so don't let it inject extra path/query structure.
            url: "/drive/v3/files/#{URI.encode(file_id, &URI.char_unreserved?/1)}/export",
-           params: [mimeType: "text/markdown"]
+           params: [mimeType: "text/markdown"],
+           receive_timeout: @export_timeout,
+           request_timeout: @export_timeout
          ) do
-      {:ok, %{status: 200, body: body}} -> {:ok, to_string(body)}
+      {:ok, %{status: 200, body: body}} -> {:ok, body |> to_string() |> strip_images()}
       {:ok, resp} -> failure(resp)
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  @doc """
+  Replaces the images Google inlines in a markdown export as base64 `data:` URIs
+  (megabytes of them, for a few KB of text) by their alt text. They come as
+  `![alt][image1]` with `[image1]: <data:...>` at the end, or `![alt](data:...)`.
+  Images that point anywhere else are left alone.
+  """
+  @spec strip_images(String.t()) :: String.t()
+  def strip_images(markdown) do
+    definition = ~r/^\[([^\]\n]+)\]:[ \t]*<?data:image\/[^\s>]*+>?[^\n]*\n?/m
+    inlined = MapSet.new(Regex.scan(definition, markdown), &Enum.at(&1, 1))
+    text = String.replace(markdown, definition, "")
+    text = String.replace(text, ~r/!\[#{@alt}\]\(<?data:image\/[^)\n]*+\)/, "\\1")
+
+    Regex.replace(~r/!\[#{@alt}\]\[([^\]\n]+)\]/, text, fn image, alt, name ->
+      if name in inlined, do: alt, else: image
+    end)
   end
 
   defp doc?(change),

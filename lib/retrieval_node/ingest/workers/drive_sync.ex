@@ -35,6 +35,13 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   failed to export would skip it forever, since it won't reappear in a later
   Changes page — and returns `{:error, :export_incomplete}` so Oban retries the
   whole page.
+
+  Lifeline rescues a job after 20 minutes, which would start a second copy, and
+  one export may take minutes. So a run stops exporting after `@run_ms` and
+  snoozes, resuming like after a rate limit, or after twice that as long as
+  nothing came through: a few slow documents mustn't pass for an outage. A sync
+  that stops also notes what failed (`args["failed"]`) and tries the rest of the
+  page before those again, so they can't hold it back.
   """
   use Oban.Worker,
     queue: :sync,
@@ -59,38 +66,44 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Source, SyncState}
 
-  # Documents a re-chunking job exports per run: few enough to finish well
-  # within Lifeline's rescue.
+  # Overrun by at most the export under way, so far from Lifeline's rescue.
+  @run_ms :timer.minutes(5)
+  # Documents a re-chunking job exports per run.
   @rechunk_batch 50
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"source_id" => source_id} = args} = job) do
     source = Repo.get!(Source, source_id)
+    deadline = System.monotonic_time(:millisecond) + run_ms()
 
     if Source.syncable?(source) do
-      if args["rechunk"], do: rechunk_and_sync(source, job), else: sync(source, job)
+      if args["rechunk"],
+        do: rechunk_and_sync(source, job, deadline),
+        else: sync(source, job, deadline)
     else
       Logger.info("source=#{source.name} not syncable (inactive or denied); cancelling sync")
       {:cancel, :ineligible}
     end
   end
 
-  defp rechunk_and_sync(source, job) do
-    {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""))
+  defp run_ms, do: Application.get_env(:retrieval_node, :drive, [])[:run_ms] || @run_ms
+
+  defp rechunk_and_sync(source, job, deadline) do
+    {outcome, from} = restage(source, Map.get(job.args, "rechunk_from", ""), deadline)
     job = Rechunk.checkpoint(job, from)
 
     cond do
       outcome != :ok -> outcome
       from -> {:snooze, 1}
-      true -> sync(source, job)
+      true -> sync(source, job, deadline)
     end
   end
 
   # Stages one batch of the documents from `from` on. Returns the outcome and
   # the first document a later run still has to export, nil when none is left.
-  defp restage(source, from) do
+  defp restage(source, from, deadline) do
     docs = Ingest.drive_docs(source.id, from, @rechunk_batch + 1)
-    {exports, snooze} = export_all(source, Enum.take(docs, @rechunk_batch))
+    {exports, stopped} = export_all(source, Enum.take(docs, @rechunk_batch), deadline)
     rows = for {:ok, row} <- exports, do: Map.put(row, :force, true)
 
     {:ok, _ids} = PendingChunks.insert_raw_all(rows)
@@ -106,12 +119,13 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
 
       # Nothing came through: an outage, not one bad document. Stay here.
       failures != [] and rows == [] ->
-        {snooze || {:error, :export_incomplete}, from}
+        {rate_limit(stopped) || {:error, :export_incomplete}, from}
 
       true ->
         Enum.each(failures, &log_skipped(source, &1))
-        # The first document not tried: the rate-limited one, or the next batch's.
-        {snooze || :ok, docs |> Enum.drop(length(exports)) |> Enum.find_value(& &1.doc_id)}
+        # The first document not tried: the one it stopped at, or the next batch's.
+        {rate_limit(stopped) || :ok,
+         docs |> Enum.drop(length(exports)) |> Enum.find_value(& &1.doc_id)}
     end
   end
 
@@ -132,59 +146,79 @@ defmodule RetrievalNode.Ingest.Workers.DriveSync do
     )
   end
 
-  # Exports in order up to the first rate limit: {results, nil | snooze}.
-  defp export_all(source, docs) do
-    {results, snooze} =
+  # Exports in order up to the first rate limit, or until time is up:
+  # {results, nil | {:snooze, seconds} | :timeout}. Always tries one, and has
+  # twice the time while nothing came through.
+  defp export_all(source, docs, deadline) do
+    {results, stopped} =
       Enum.reduce_while(docs, {[], nil}, fn doc, {results, nil} ->
-        case raw_row(source, doc) do
+        case out_of_time?(results, deadline) || raw_row(source, doc) do
+          true -> {:halt, {results, :timeout}}
           {:snooze, _} = snooze -> {:halt, {results, snooze}}
           result -> {:cont, {[result | results], nil}}
         end
       end)
 
-    {Enum.reverse(results), snooze}
+    {Enum.reverse(results), stopped}
   end
 
-  defp sync(%Source{id: source_id} = source, job) do
+  defp out_of_time?([], _deadline), do: false
+
+  defp out_of_time?(results, deadline) do
+    extra = if Enum.any?(results, &match?({:ok, _}, &1)), do: 0, else: run_ms()
+    System.monotonic_time(:millisecond) >= deadline + extra
+  end
+
+  defp rate_limit({:snooze, _seconds} = snooze), do: snooze
+  defp rate_limit(_nil_or_timeout), do: nil
+
+  defp sync(%Source{id: source_id} = source, job, deadline) do
     state = get_or_create_sync_state(source_id)
     cursor = Map.get(state.cursor || %{}, "start_page_token")
 
     case Drive.fetch_changes(cursor) do
-      {:ok, changes} -> ingest(source, job, state, changes)
+      {:ok, changes} -> ingest(source, job, state, changes, deadline)
       {:snooze, seconds} -> {:snooze, seconds}
       {:error, {:not_configured, vars}} -> not_configured(source, vars)
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp ingest(source, job, state, %{changed: changed, removed: removed, cursor: new_cursor}) do
+  defp ingest(source, job, state, changes, deadline) do
+    %{changed: changed, removed: removed, cursor: new_cursor} = changes
     deletion_rows = Enum.map(removed, &deletion_row(source, &1))
     exported = Map.get(job.args, "exported", %{})
+    failed = Map.get(job.args, "failed", %{})
     # By change time too: a Doc edited again since has to be exported again.
-    changed = Enum.reject(changed, &(&1.time && exported[&1.doc_id] == &1.time))
-    {results, snooze} = export_all(source, changed)
+    done? = &(&1.time && &1.time in [exported[&1.doc_id], failed[&1.doc_id]])
+    {passed, changed} = Enum.split_with(changed, done?)
+    failed_before? = Enum.any?(passed, &(failed[&1.doc_id] == &1.time))
+    {results, stopped} = export_all(source, changed, deadline)
     content_rows = for {:ok, row} <- results, do: row
 
-    outcome =
-      cond do
-        snooze -> snooze
-        Enum.any?(results, &match?({:error, _}, &1)) -> {:error, :export_incomplete}
-        true -> :ok
-      end
+    failed? = failed_before? or Enum.any?(results, &match?({:error, _}, &1))
+    outcome = page_outcome(stopped, failed?)
 
     stage_and_maybe_advance(source, state, new_cursor, deletion_rows ++ content_rows, outcome)
 
-    if snooze do
-      done =
-        for {doc, {:ok, _}} <- Enum.zip(changed, results),
-            into: exported,
-            do: {doc.doc_id, doc.time}
-
-      {:ok, _job} = Oban.update_job(job, %{args: Map.put(job.args, "exported", done)})
+    if stopped || failed_before? do
+      {ok, errors} = changed |> Enum.zip(results) |> Enum.split_with(&match?({_, {:ok, _}}, &1))
+      # Once all of the page was tried, the retry tries the failed ones again.
+      failed = if stopped, do: note(failed, errors), else: %{}
+      args = Map.merge(job.args, %{"exported" => note(exported, ok), "failed" => failed})
+      {:ok, _job} = Oban.update_job(job, %{args: args})
     end
 
     outcome
   end
+
+  defp page_outcome({:snooze, _seconds} = snooze, _failed?), do: snooze
+  defp page_outcome(:timeout, _failed?), do: {:snooze, 1}
+  defp page_outcome(nil, true), do: {:error, :export_incomplete}
+  defp page_outcome(nil, false), do: :ok
+
+  defp note(noted, results),
+    do: for({doc, _result} <- results, into: noted, do: {doc.doc_id, doc.time})
 
   defp deletion_row(source, doc_id) do
     %{

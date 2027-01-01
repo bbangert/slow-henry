@@ -198,12 +198,105 @@ defmodule RetrievalNode.Ingest.ScrubberTest do
       assert_receive {:degraded, %{count: 1}}
     end
 
-    test "jira/drive text is scanned by regex directly" do
+    test "jira text is scanned by regex directly" do
       assert {:ok, %{scrub_mode: "regex", secrets_status: :clean}} =
                Scrubber.scrub("a normal jira comment", :jira_project)
 
       assert {:ok, %{scrub_mode: "regex", secrets_status: :redacted}} =
-               Scrubber.scrub("password = #{@aws_key}", :drive_folder)
+               Scrubber.scrub("password = #{@aws_key}", :jira_project)
+    end
+
+    # A gitleaks that reports `secret` where the text it scans holds it.
+    defp stub_gitleaks!(secret) do
+      path = Path.join(System.tmp_dir!(), "gitleaks-#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm(path) end)
+
+      File.write!(path, """
+      #!/bin/sh
+      grep -qF '#{secret}' "$4" || exit 0
+      echo '[{"RuleID":"stub","Secret":"#{secret}"}]' > "$8"
+      exit 1
+      """)
+
+      File.chmod!(path, 0o700)
+      Application.put_env(:retrieval_node, :gitleaks_cmd, path)
+    end
+
+    test "drive text is redacted of what gitleaks finds and what the regexes find" do
+      stub_gitleaks!("glx_only-gitleaks")
+      # The second and third overlap.
+      text = "a glx_only-gitleaks b #{@aws_key} c password: 12glx_only-gitleaks34 d"
+
+      assert {:ok, result} = Scrubber.scrub(text, :drive_folder)
+      assert result.scrub_mode == "gitleaks+regex"
+
+      assert result.redacted_content ==
+               "a [REDACTED:stub] b [REDACTED:aws_access_key_id] c [REDACTED:generic_secret] d"
+
+      assert {:ok, %{scrub_mode: "gitleaks+regex", secrets_status: :clean}} =
+               Scrubber.scrub("hello", :drive_folder)
+    end
+
+    test "drive text is scanned as it reads, without its markdown escapes" do
+      token = "ghp_" <> String.duplicate("a1B2", 9)
+      escaped = String.replace(token, "_", "\\_")
+
+      for stub <- ["glx_only-gitleaks", "no-such-secret"] do
+        stub_gitleaks!(stub)
+        text = "é\\! 1\\. #{escaped} \\- glx\\_only\\-gitleaks\\. #{token}"
+        assert {:ok, result} = Scrubber.scrub(text, :drive_folder)
+        other = if stub =~ "glx", do: "[REDACTED:stub]", else: "glx\\_only\\-gitleaks"
+
+        assert result.redacted_content ==
+                 "é\\! 1\\. [REDACTED:github_token] \\- #{other}\\. [REDACTED:github_token]"
+
+        # The audit log hashes the secret, not its escaped form.
+        assert Enum.any?(result.findings, &(&1.match == token))
+      end
+
+      # One the scan missed (no word boundary) is no less a secret for its escapes.
+      assert {:cancel, :unredactable_secret} =
+               Scrubber.scrub("#{token} \\_#{escaped}\\_", :drive_folder)
+    end
+
+    test "an escape that sets a secret off from its surroundings doesn't hide it" do
+      token = "ghp_" <> String.duplicate("a1B2", 9)
+
+      for gitleaks <- [:stub, :missing],
+          secret <- [@aws_key, token],
+          {before, rest} <- [{"", "\\_"}, {"", "\\_x"}, {"x\\_ ", "\\_"}] do
+        if gitleaks == :stub,
+          do: stub_gitleaks!("no-such-secret"),
+          else: Application.put_env(:retrieval_node, :gitleaks_cmd, "no-such-gitleaks")
+
+        assert {:ok, result} = Scrubber.scrub(before <> secret <> rest, :drive_folder)
+        refute result.redacted_content =~ secret
+        assert String.ends_with?(result.redacted_content, rest)
+      end
+
+      stub_gitleaks!("glx-only")
+      assert {:ok, result} = Scrubber.scrub("glx-only\\_ and glx\\-only", :drive_folder)
+      assert result.redacted_content == "[REDACTED:stub]\\_ and [REDACTED:stub]"
+      assert length(result.findings) == 2
+    end
+
+    test "every one of many escaped secrets is redacted in place" do
+      # Quadratic in either number, this would take minutes.
+      count = 20_000
+      line = "\\- a\\_b #{@aws_key} c\\.\n"
+
+      assert {:ok, result} = Scrubber.scrub(String.duplicate(line, count), :drive_folder)
+
+      assert result.redacted_content ==
+               String.duplicate("\\- a\\_b [REDACTED:aws_access_key_id] c\\.\n", count)
+    end
+
+    test "drive text degrades to the regexes, on prose secrets too" do
+      prose = "The password: Summer2024! opens postgres://admin:hunter22pw@db.internal/prod"
+      assert {:ok, result} = Scrubber.scrub(prose, :drive_folder)
+      assert result.secrets_status == :redacted
+      refute result.redacted_content =~ "Summer2024!"
+      refute result.redacted_content =~ "hunter22pw"
     end
 
     test "no high-confidence secret survives in the redacted output" do
@@ -255,6 +348,11 @@ defmodule RetrievalNode.Ingest.ScrubberTest do
 
       assert [a, b] = Scrubber.parse_gitleaks_report(json, content)
       refute a.start == b.start
+
+      # gitleaks reports each occurrence, and each is still one finding.
+      twice = ~s([{"RuleID":"aws","Secret":"#{@aws_key}","StartLine":1},
+                  {"RuleID":"aws","Secret":"#{@aws_key}","StartLine":2}])
+      assert Scrubber.parse_gitleaks_report(twice, content) == [a, b]
     end
 
     test "skips a reported secret whose text isn't found in content" do
