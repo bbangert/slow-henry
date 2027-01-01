@@ -6,7 +6,7 @@ defmodule RetrievalNode.Ingest.GitHub do
   GitHub's search, which returns at most 1,000 results, finds nothing (instead of
   failing) in a repository the token can't see, and doesn't follow a rename.
 
-  A document is the title, who wrote it and when it was merged, the description,
+  A document is the title, who wrote it, when it was merged or opened, the description,
   then the comments and the reviews that have a text, as long as the whole stays
   within 256 KB: anyone can comment on a public repository, and an oversized document
   would not be indexed at all. The description is never cut. The comments on lines of
@@ -44,11 +44,12 @@ defmodule RetrievalNode.Ingest.GitHub do
   @headings "\n\n## Comments\n\n## Reviews\n"
 
   @list """
-  query($owner: String!, $name: String!, $order: IssueOrder!, $first: Int!, $after: String) {
+  query($owner: String!, $name: String!, $states: [PullRequestState!], $order: IssueOrder!,
+        $first: Int!, $after: String) {
     repository(owner: $owner, name: $name) {
-      items: pullRequests(states: MERGED, first: $first, after: $after, orderBy: $order) {
+      items: pullRequests(states: $states, first: $first, after: $after, orderBy: $order) {
         pageInfo { hasNextPage endCursor }
-        nodes { id updatedAt }
+        nodes { id number state updatedAt mergedAt author { login __typename } }
       }
     }
   }
@@ -60,7 +61,7 @@ defmodule RetrievalNode.Ingest.GitHub do
         $moreComments: Boolean! = true, $moreReviews: Boolean! = true) {
     nodes(ids: $ids) {
       ... on PullRequest {
-        id number title body url mergedAt
+        id number title body url state isDraft createdAt updatedAt mergedAt
         author { login __typename }
         comments(first: $comments, after: $commentsAfter) @include(if: $moreComments) {
           pageInfo { hasNextPage endCursor }
@@ -80,22 +81,32 @@ defmodule RetrievalNode.Ingest.GitHub do
                 gemini-code-assist sourcery-ai greptile-apps ellipsis-dev
                 qodo-merge-pro devin-ai-integration cursor claude)
 
-  @type listed :: %{id: String.t(), updated_at: String.t()}
+  @typedoc "`state` is open, merged or closed; `merged_at` is nil unless merged."
+  @type listed :: %{
+          id: String.t(),
+          number: pos_integer(),
+          state: String.t(),
+          updated_at: String.t(),
+          merged_at: String.t() | nil,
+          bot?: boolean()
+        }
   @type pull_request :: %{number: pos_integer(), text: String.t(), metadata: map()}
 
   @doc """
-  Lists one page of the merged pull requests of `{owner, name}`, after the cursor
-  `after_cursor` (nil for the first page): latest update first, or in the order they
-  were `:created`. Returns them with the next page's cursor, nil on the last one.
+  Lists one page of the pull requests of `{owner, name}`, `:merged` ones or `:all`,
+  after the cursor `after_cursor` (nil for the first page): latest update first, or in
+  the order they were `:created`. Returns them with the next page's cursor, nil on the
+  last one.
   """
-  @spec list_merged({String.t(), String.t()}, :updated | :created, String.t() | nil) ::
+  @spec list({String.t(), String.t()}, :merged | :all, :updated | :created, String.t() | nil) ::
           {:ok, [listed()], String.t() | nil} | Client.failure()
-  def list_merged({owner, name}, order, after_cursor) do
-    page = %{order: @orders[order], first: @listed, after: after_cursor}
+  def list({owner, name}, which, order, after_cursor) do
+    states = if which == :all, do: ~w(OPEN CLOSED MERGED), else: ~w(MERGED)
+    page = %{states: states, order: @orders[order], first: @listed, after: after_cursor}
 
     case Client.graphql(@list, Map.merge(page, %{owner: owner, name: name})) do
       {:ok, %{"repository" => %{"items" => %{"nodes" => nodes, "pageInfo" => info}}}} ->
-        listed = for %{} = n <- nodes, do: %{id: n["id"], updated_at: n["updatedAt"]}
+        listed = for %{} = node <- nodes, do: listed(node)
         next = if info["hasNextPage"], do: info["endCursor"]
         # Following the same cursor would read this page for ever.
         if next && next == after_cursor, do: {:error, :invalid_cursor}, else: {:ok, listed, next}
@@ -106,6 +117,17 @@ defmodule RetrievalNode.Ingest.GitHub do
       failure ->
         failure
     end
+  end
+
+  defp listed(node) do
+    %{
+      id: node["id"],
+      number: node["number"],
+      state: String.downcase(node["state"]),
+      updated_at: node["updatedAt"],
+      merged_at: node["mergedAt"],
+      bot?: bot?(node["author"])
+    }
   end
 
   @doc """
@@ -201,17 +223,30 @@ defmodule RetrievalNode.Ingest.GitHub do
   end
 
   defp pull_request(repo, %{"number" => number} = node) do
-    metadata = %{
-      "name" => "PR ##{number}",
-      "pr" => number,
-      "url" => node["url"],
-      "state" => "merged",
-      "merged_at" => node["mergedAt"],
-      "author" => login(node["author"]),
-      "reviewers" => reviewers(node)
-    }
+    state = String.downcase(node["state"])
+
+    metadata =
+      Map.merge(state_metadata(state, node), %{
+        "pr" => number,
+        "url" => node["url"],
+        "state" => state,
+        "author" => login(node["author"]),
+        "reviewers" => reviewers(node)
+      })
 
     %{number: number, text: render(repo, node), metadata: metadata}
+  end
+
+  defp state_metadata("merged", node),
+    do: %{"name" => "PR ##{node["number"]}", "merged_at" => node["mergedAt"]}
+
+  # `GitHubDocs` removes by these what the source's options leave out.
+  defp state_metadata(state, node) do
+    flags = [{"draft", node["isDraft"]}, {"bot", bot?(node["author"])}]
+
+    for({flag, true} <- flags, into: %{}, do: {flag, true})
+    |> Map.put("name", "PR ##{node["number"]} [#{state}]")
+    |> Map.put("updated_at", node["updatedAt"])
   end
 
   # Everyone who reviewed, also without a comment, except the author.
@@ -225,7 +260,7 @@ defmodule RetrievalNode.Ingest.GitHub do
     header =
       "# #{text(node["title"])}\n\n" <>
         "Pull request ##{node["number"]} in #{owner}/#{name} by @#{login(node["author"])}, " <>
-        "merged #{String.slice(node["mergedAt"] || "", 0, 10)}"
+        status(node)
 
     intro = Enum.join([header | List.delete([text(node["body"])], "")], "\n\n")
     comments = entries(node, "comments", &"@#{login(&1["author"])}")
@@ -236,6 +271,12 @@ defmodule RetrievalNode.Ingest.GitHub do
     Enum.join([intro | section("Comments", comments) ++ section("Reviews", reviews)], "\n\n") <>
       "\n"
   end
+
+  defp status(%{"state" => "MERGED"} = node), do: "merged #{date(node["mergedAt"])}"
+  defp status(%{"isDraft" => true} = node), do: "draft, opened #{date(node["createdAt"])}"
+  defp status(node), do: "opened #{date(node["createdAt"])}, not merged"
+
+  defp date(time), do: String.slice(time || "", 0, 10)
 
   defp entries(node, key, who) do
     for item <- discussion(node, key),
